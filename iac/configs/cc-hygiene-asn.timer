@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Frontier weekly ASN/IP reputation audit
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+Unit=cc-hygiene-asn.service
+
+[Install]
+WantedBy=timers.target

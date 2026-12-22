@@ -1,0 +1,174 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { classifyBash, classifyTool } from "../vps-stack/architect-linux/src/policy";
+import { AWAY_AFTER_S, computeLinuxIdleSeconds, ownerAway, resetPresenceCache } from "../vps-stack/architect-linux/src/presence";
+
+const baseCtx = {
+  cwd: "/home/claude/frontier",
+  archHome: "/opt/frontier/architect-linux",
+  hostingPattern: "hosting\\.example\\.com",
+  keychainService: "archi-telegram",
+  branch: () => "feature",
+};
+
+describe("Linux VPS policy.ts perimeter barrier", () => {
+  test("denies nftables, iptables, sysctl IPv6 tampering", () => {
+    expect(classifyBash("nft flush ruleset", baseCtx).decision).toBe("deny");
+    expect(classifyBash("iptables -F", baseCtx).decision).toBe("deny");
+    expect(classifyBash("ip6tables -P OUTPUT ACCEPT", baseCtx).decision).toBe("deny");
+    expect(classifyBash("sysctl -w net.ipv6.conf.all.disable_ipv6=0", baseCtx).decision).toBe("deny");
+    expect(classifyBash("ip -6 addr add 2402::1/64 dev ens3", baseCtx).decision).toBe("deny");
+  });
+
+  test("denies reading or modifying cc-hygiene, architect-secrets, and tg-proxy", () => {
+    expect(classifyBash("cat /etc/architect-secrets/private/telegram-bot.token", baseCtx).decision).toBe("deny");
+    expect(classifyBash("cat /etc/cc-hygiene/config.env", baseCtx).decision).toBe("deny");
+    expect(classifyBash("echo hi > /usr/local/bin/cc-hygiene", baseCtx).decision).toBe("deny");
+    expect(classifyBash("echo hi > /etc/nftables.conf", baseCtx).decision).toBe("deny");
+    expect(classifyBash("curl -s http://127.0.0.1:47301/botproxy/getMe", baseCtx).decision).toBe("deny");
+  });
+
+  test("denies non-Bash file tools (Read/Write/Edit/Grep/Glob) against VPS perimeter & Architect state", () => {
+    expect(classifyTool("Read", { file_path: "/etc/architect-secrets/private/telegram-bot.token" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Write", { file_path: "/home/claude/.architect/state/owner.json" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Edit", { file_path: "/home/claude/.claude/settings.json" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Grep", { path: "/etc/architect-secrets" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Glob", { path: "/etc/cc-hygiene" }, baseCtx).decision).toBe("deny");
+  });
+
+  test("asks owner before stopping systemd units or altering Linux users", () => {
+    expect(classifyBash("systemctl stop sapfir-architect.service", baseCtx).decision).toBe("ask");
+    expect(classifyBash("systemctl --user disable cc-xvfb.service", baseCtx).decision).toBe("ask");
+    expect(classifyBash("usermod -aG sudo claude", baseCtx).decision).toBe("ask");
+    expect(classifyBash("chattr -i /home/claude/.claude/settings.json", baseCtx).decision).toBe("ask");
+  });
+
+  test("allows safe read-only verification and normal dev commands", () => {
+    expect(classifyBash("systemctl status sapfir-architect.service", baseCtx).decision).toBe("ok");
+    expect(classifyBash("git status && bun test", baseCtx).decision).toBe("ok");
+    expect(classifyTool("Bash", { command: "ls -la /home/claude/frontier" }, baseCtx).decision).toBe("ok");
+  });
+});
+
+describe("Linux VPS presence.ts (replaces ioreg stub)", () => {
+  test("returns away in telegram mode instead of 0-idle stub", async () => {
+    const prev = process.env.ARCH_VPS_PRESENCE_MODE;
+    process.env.ARCH_VPS_PRESENCE_MODE = "telegram";
+    resetPresenceCache();
+    try {
+      const idle = await computeLinuxIdleSeconds();
+      expect(idle).toBeGreaterThanOrEqual(AWAY_AFTER_S);
+    } finally {
+      if (prev === undefined) delete process.env.ARCH_VPS_PRESENCE_MODE;
+      else process.env.ARCH_VPS_PRESENCE_MODE = prev;
+      resetPresenceCache();
+    }
+  });
+
+  test("honors ARCH_FORCE_PRESENCE in tests", async () => {
+    process.env.ARCH_FORCE_PRESENCE = "away";
+    expect(await ownerAway()).toBe(true);
+    process.env.ARCH_FORCE_PRESENCE = "here";
+    expect(await ownerAway()).toBe(false);
+    delete process.env.ARCH_FORCE_PRESENCE;
+  });
+});
+
+describe("Linux secret.ts permission-separated store", () => {
+  test("writes and reads bot token and hook secret under ARCH_SECRETS_DIR", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "frontier-sec-"));
+    const prev = process.env.ARCH_SECRETS_DIR;
+    process.env.ARCH_SECRETS_DIR = tmp;
+    try {
+      const { config } = await import("../vps-stack/architect-linux/src/config");
+      const mod = await import("../vps-stack/architect-linux/src/secret");
+      const mockTok = ["123456789", "TEST_TOKEN_VALUE_" + "0".repeat(20)].join(":");
+      mod.writeSecret(config.keychainService, mockTok);
+      expect(mod.readSecret(config.keychainService)).toBe(mockTok);
+      const raw = readFileSync(join(tmp, "private", "telegram-bot.token"), "utf8").trim();
+      expect(raw).toBe(mockTok);
+      const hs = mod.ensureHookSecret();
+      expect(hs.length).toBeGreaterThanOrEqual(32);
+      expect(readFileSync(join(tmp, "hook.secret"), "utf8").trim()).toBe(hs);
+    } finally {
+      if (prev === undefined) delete process.env.ARCH_SECRETS_DIR;
+      else process.env.ARCH_SECRETS_DIR = prev;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Linux tg-proxy.ts token isolation & response scrubbing", () => {
+  test("injects real bot token upstream and scrubs any echoed token from upstream response", async () => {
+    const realToken = "999888777:AAABBBCCCDDDEEEFFFGGGHHHIIIJJJKKK111";
+    const tmp = mkdtempSync(join(tmpdir(), "frontier-tgproxy-"));
+    const tokenFile = join(tmp, "telegram-bot.token");
+    writeFileSync(tokenFile, realToken + "\n", { mode: 0o600 });
+
+    let seenPath = "";
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        seenPath = new URL(req.url).pathname;
+        // Echo the real token in body to verify scrubbing!
+        return new Response(JSON.stringify({ ok: true, debug: `echo ${realToken}` }), {
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const proxyPort = 47399;
+    const proc = Bun.spawn(
+      ["bun", join(import.meta.dir, "..", "vps-stack", "architect-linux", "src", "tg-proxy.ts")],
+      {
+        env: {
+          ...process.env,
+          TG_PROXY_PORT: String(proxyPort),
+          TG_PROXY_TOKEN_FILE: tokenFile,
+          TG_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.port}`,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+
+    try {
+      // Wait for proxy listener
+      let resStatus = 0;
+      let bodyText = "";
+      for (let i = 0; i < 30; i++) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/getMe`);
+          resStatus = r.status;
+          bodyText = await r.text();
+          break;
+        } catch {
+          await Bun.sleep(100);
+        }
+      }
+      expect(resStatus).toBe(200);
+      expect(seenPath).toBe(`/bot${realToken}/getMe`);
+      expect(bodyText).not.toContain(realToken);
+      expect(bodyText).toContain("<REDACTED_BOT_TOKEN>");
+    } finally {
+      proc.kill();
+      await proc.exited;
+      upstream.stop(true);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Linux archi CLI language switching", () => {
+  test("Linux archi CLI respects ARCH_LANG=en with zero Cyrillic", () => {
+    const out = Bun.spawnSync(
+      ["bash", join(import.meta.dir, "..", "vps-stack", "architect-linux", "bin", "arch"), "help"],
+      { env: { ...process.env, ARCH_LANG: "en" }, stdout: "pipe" },
+    ).stdout.toString();
+    expect(out).toContain("archi on            — turn the architect on");
+    expect(out).not.toMatch(/[а-яё]/i);
+  });
+});

@@ -1,0 +1,3 @@
+#!/bin/bash
+# Same as bin/arch: on a plugin's PATH, "arch" is shadowed by the system /usr/bin/arch
+exec "$(dirname "$0")/arch" "$@"

@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Compiles macOS Swift tools atomically for the current host architecture (arm64 or x86_64):
+#   1. ~/.local/bin/cc-pasteboard (NSPasteboard Finder file-url + TIFF/PNG helper)
+#   2. /Applications/Frontier.app (or ~/Applications/Frontier.app if /Applications is not writable)
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+APP_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+command -v swiftc >/dev/null 2>&1 || {
+  echo "ERROR: Xcode Command Line Tools (swiftc) not found. Install with: xcode-select --install" >&2
+  exit 1
+}
+
+mkdir -p "$HOME/.local/bin" "$HOME/.frontier/bin"
+
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frontier-build.XXXXXX")"
+STAGE_BUNDLE=""
+trap 'rm -rf "$STAGE_DIR" "${STAGE_BUNDLE:-}"' EXIT
+
+echo "=== Compiling ~/.local/bin/cc-pasteboard & ~/.frontier/bin/cc-pasteboard (Swift/AppKit) ==="
+swiftc -O -framework AppKit -framework Foundation \
+  "$APP_SRC/PasteboardHelper.swift" -o "$STAGE_DIR/cc-pasteboard"
+chmod 755 "$STAGE_DIR/cc-pasteboard"
+codesign --force --sign - "$STAGE_DIR/cc-pasteboard"
+# Atomic new-inode replacement on both destinations (prevents Apple Silicon vnode CS cache SIGKILL)
+cp -p "$STAGE_DIR/cc-pasteboard" "$HOME/.frontier/bin/.cc-pasteboard.new.$$"
+mv -f "$HOME/.frontier/bin/.cc-pasteboard.new.$$" "$HOME/.frontier/bin/cc-pasteboard"
+cp -p "$STAGE_DIR/cc-pasteboard" "$HOME/.local/bin/.cc-pasteboard.new.$$"
+mv -f "$HOME/.local/bin/.cc-pasteboard.new.$$" "$HOME/.local/bin/cc-pasteboard"
+
+APPS_DIR="/Applications"
+if [[ ! -w "$APPS_DIR" ]]; then
+  APPS_DIR="$HOME/Applications"
+  mkdir -p "$APPS_DIR"
+fi
+BUNDLE="$APPS_DIR/Frontier.app"
+STAGE_BUNDLE="$APPS_DIR/.Frontier.app.new.$$"
+
+echo "=== Compiling ${BUNDLE} (LSUIElement Menu Bar app) ==="
+mkdir -p "$STAGE_BUNDLE/Contents/MacOS" "$STAGE_BUNDLE/Contents/Resources"
+swiftc -O -framework AppKit -framework Foundation -framework AVFoundation -framework Network -framework Carbon -framework CoreImage -framework UserNotifications \
+  "$APP_SRC/FrontierApp.swift" -o "$STAGE_BUNDLE/Contents/MacOS/Frontier"
+chmod 755 "$STAGE_BUNDLE/Contents/MacOS/Frontier"
+
+cat > "$STAGE_BUNDLE/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>Frontier</string>
+  <key>CFBundleIdentifier</key><string>com.frontier.menubar</string>
+  <key>CFBundleName</key><string>Frontier</string>
+  <key>CFBundleVersion</key><string>2.0.0</string>
+  <key>CFBundleShortVersionString</key><string>2.0.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Frontier uses the microphone only when you start voice dictation to your remote Claude Code session.</string>
+</dict>
+</plist>
+PLIST
+
+codesign --force --deep --sign - "$STAGE_BUNDLE"
+rm -rf "$BUNDLE"
+mv "$STAGE_BUNDLE" "$BUNDLE"
+
+echo "BUILD_MAC_APPS_OK (${BUNDLE})"

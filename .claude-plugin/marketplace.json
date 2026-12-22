@@ -1,0 +1,16 @@
+{
+  "name": "frontier",
+  "description": "Plugins by sterneblut: run Claude Code on a dedicated Linux server as if it were local.",
+  "owner": {
+    "name": "sterneblut",
+    "url": "https://github.com/sterneblut"
+  },
+  "plugins": [
+    {
+      "name": "frontier",
+      "source": "./",
+      "description": "Run Claude Code on a Linux server as if it were local.",
+      "category": "productivity"
+    }
+  ]
+}

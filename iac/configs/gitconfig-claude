@@ -1,0 +1,21 @@
+# Frontier VPS Git config template (installed to /home/claude/.gitconfig)
+# Per-server account splits or extra keys go into ~/.gitconfig.local (never overwritten by deploys).
+
+[user]
+	name = __GIT_NAME__
+	email = __GIT_EMAIL__
+
+[core]
+	editor = nano
+	autocrlf = input
+	quotepath = false
+	sshCommand = ssh -i /home/claude/.ssh/id_ed25519_github -o IdentitiesOnly=yes
+
+[init]
+	defaultBranch = main
+
+[pull]
+	ff = only
+
+[include]
+	path = ~/.gitconfig.local

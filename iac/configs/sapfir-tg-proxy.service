@@ -1,0 +1,30 @@
+[Unit]
+Description=Frontier Telegram Bot Token Isolation Proxy (User=architect)
+After=network-online.target nftables.service
+Wants=network-online.target
+ConditionPathExists=/etc/architect-secrets/private/telegram-bot.token
+
+[Service]
+Type=simple
+User=architect
+Group=architect
+WorkingDirectory=/opt/frontier/architect-linux
+Environment=TG_PROXY_PORT=47301
+Environment=TG_PROXY_TOKEN_FILE=/etc/architect-secrets/private/telegram-bot.token
+Environment=TMPDIR=/tmp
+Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=/tmp/bun-cache
+ExecStart=/usr/local/bin/bun /opt/frontier/architect-linux/src/tg-proxy.ts
+ExecStartPost=/bin/bash -c 'for i in $(seq 1 30); do python3 -c "import socket; socket.create_connection((\"127.0.0.1\", 47301), 0.2).close()" 2>/dev/null && exit 0; sleep 0.2; done; exit 1'
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=78
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadOnlyPaths=/etc/architect-secrets/private
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

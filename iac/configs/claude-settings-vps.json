@@ -1,0 +1,108 @@
+{
+  "env": {
+    "CLAUDE_CODE_EFFORT_LEVEL": "max",
+    "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT": "1",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "872000",
+    "CLAUDE_CODE_GOAL_CHECKIN_MINUTES": "180",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+    "DISABLE_TELEMETRY": "1",
+    "DISABLE_AUTOUPDATER": "1",
+    "ARCH_DATA": "/home/claude/.architect",
+    "ARCH_CONFIG": "/home/claude/.architect/config.local.json",
+    "ARCH_SECRETS_DIR": "/etc/architect-secrets",
+    "PLAYWRIGHT_BROWSERS_PATH": "/opt/frontier/playwright-browsers",
+    "HF_HOME": "/opt/frontier/whisper-cache",
+    "DISPLAY": ":99",
+    "TZ": "__EXPECTED_TZ__"
+  },
+  "permissions": {
+    "defaultMode": "auto"
+  },
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I '/usr/local/bin/cc-prompt-guard.py'",
+            "timeout": 45
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/hook.ts'",
+            "timeout": 21600
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/anyhook.ts'",
+            "timeout": 21600
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/hook.ts'",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/anyhook.ts'",
+            "timeout": 7200
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/hook.ts'",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  },
+  "enabledPlugins": {
+    "frontend-design@claude-plugins-official": true,
+    "superpowers@claude-plugins-official": true,
+    "context7@claude-plugins-official": true,
+    "code-simplifier@claude-plugins-official": true,
+    "playwright@claude-plugins-official": true,
+    "pyright-lsp@claude-plugins-official": true,
+    "typescript-lsp@claude-plugins-official": true
+  },
+  "language": "__CLAUDE_LANGUAGE__",
+  "autoCompactWindow": 872000,
+  "tui": "fullscreen",
+  "theme": "dark",
+  "autoContinueAtUsageLimit": true,
+  "skipAutoPermissionPrompt": true
+}

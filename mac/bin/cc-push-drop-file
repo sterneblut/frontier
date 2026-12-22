@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Pushes an explicitly dropped/copied local file into VPS /home/claude/frontier/.inbox/
+# via direct stdin streaming over SSH (zero VPS pull access).
+# If the file is already inside a Mutagen-synced project registered in ~/.frontier/projects.json
+# (and not in an ignored dir), returns its mapped remote path directly.
+# With --paste, also inserts the shell-quoted remote path straight into the active attached tmux pane.
+set -euo pipefail
+
+export PATH="$HOME/.frontier/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+TARGET_ENV="$HOME/.frontier/target.env"
+# shellcheck disable=SC1090
+[[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
+
+SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+PASTE_TMUX=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --paste) PASTE_TMUX=1; shift ;;
+    --) shift; break ;;
+    -*) echo "Unknown option: $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+SRC="${1:?Usage: cc-push-drop-file [--paste] [--] <local_file_path>}"
+[[ -f "$SRC" ]] || { echo "File not found: $SRC" >&2; exit 2; }
+
+MAPPED=$(python3 - "$HOME/.frontier/projects.json" "$SRC" "${FRONTIER_SYNC_IGNORES:-}" <<'PY'
+import fnmatch, json, os, sys
+pf, src, extra_raw = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
+IGNORED = ("/.git/", "/node_modules/", "/__pycache__/", "/.venv/", "/.remote-open-cache/", "/.inbox/")
+if any(tok in src for tok in IGNORED):
+    sys.exit(0)
+extra = [p.strip() for p in extra_raw.split(",") if p.strip()]
+if os.path.isfile(pf):
+    try:
+        projs = json.load(open(pf, encoding="utf-8")).get("projects") or []
+        projs.sort(key=lambda x: len(x.get("local", "")), reverse=True)
+        for p in projs:
+            loc = os.path.realpath(p.get("local", ""))
+            rem = p.get("remote", "")
+            if loc and rem and src.startswith(loc + os.sep):
+                rel = os.path.relpath(src, loc).replace(os.sep, "/")
+                rel_parts = rel.split("/")
+                if any(fnmatch.fnmatch(rel, pat) or any(fnmatch.fnmatch(seg, pat) for seg in rel_parts) for pat in extra):
+                    sys.exit(0)
+                print(f"{rem.rstrip('/')}/{rel}")
+                sys.exit(0)
+    except Exception:
+        pass
+PY
+)
+
+if [[ -n "$MAPPED" ]]; then
+  REMOTE_RAW="$MAPPED"
+else
+  RAW_BASE="$(basename -- "$SRC")"
+  SAFE_BASE=$(python3 -c 'import re,sys; print(re.sub(r"[^A-Za-z0-9._\-\u0400-\u04FF]+", "_", sys.argv[1])[:120] or "file.bin")' "$RAW_BASE")
+  STAMP=$(python3 -c 'import secrets,time; print(f"{time.strftime(\"%Y%m%d-%H%M%S\")}-{secrets.token_hex(3)}")')
+  REMOTE_NAME="${STAMP}-${SAFE_BASE}"
+  REMOTE_RAW="/home/claude/frontier/.inbox/${REMOTE_NAME}"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" \
+    "mkdir -p /home/claude/frontier/.inbox && cat > '${REMOTE_RAW}'" < "$SRC"
+fi
+
+# Quote via Python shlex.quote (preserves UTF-8/Cyrillic cleanly on stock macOS /bin/bash 3.2)
+ESCAPED=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$REMOTE_RAW")
+
+if (( PASTE_TMUX == 1 )); then
+  printf '%s ' "$ESCAPED" | ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" '
+    set -euo pipefail
+    TARGET=$(tmux list-clients -F "#{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$2}" || true)
+    if [[ -n "$TARGET" ]]; then
+      tmux load-buffer -b frontier_drop -
+      tmux paste-buffer -d -p -b frontier_drop -t "$TARGET"
+    else
+      cat >/dev/null
+    fi
+  ' 2>/dev/null || true
+fi
+
+printf '%s\n' "$ESCAPED"

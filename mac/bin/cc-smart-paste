@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Terminal-agnostic smart paste into the active attached remote VPS tmux pane (`frontier paste`).
+# Works across Terminal.app, Ghostty, iTerm2, VS Code, Cursor, and WezTerm on macOS and Linux:
+#   - Finder / file manager file URLs -> maps synced path or uploads to .inbox/ and pastes into tmux
+#   - Clipboard image / screenshot    -> pushes PNG to VPS DISPLAY=:99 xclip and triggers Ctrl+V in tmux
+#   - UTF-8 text                      -> bracketed-pastes byte-exact UTF-8 into active tmux pane
+set -euo pipefail
+
+export PATH="$HOME/.frontier/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+TARGET_ENV="$HOME/.frontier/target.env"
+# shellcheck disable=SC1090
+[[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
+
+SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+
+paste_text_to_tmux() {
+  # Strip ESC (`\x1b`) to block bracketed-paste breakout (`\x1b[201~`) while preserving newlines/tabs
+  tr -d '\033' | ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" '
+    set -euo pipefail
+    TARGET=$(tmux list-clients -F "#{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$2}" || true)
+    if [[ -n "$TARGET" ]]; then
+      tmux load-buffer -b frontier_paste -
+      tmux paste-buffer -d -p -b frontier_paste -t "$TARGET"
+      echo "TEXT_PASTED"
+    else
+      cat >/dev/null
+      echo "NO_TMUX_CLIENT" >&2
+      exit 1
+    fi
+  '
+}
+
+trigger_image_paste_in_tmux() {
+  ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" '
+    set -euo pipefail
+    TARGET=$(tmux list-clients -F "#{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$2}" || true)
+    if [[ -n "$TARGET" ]]; then
+      tmux send-keys -t "$TARGET" C-v
+      echo "IMAGE_PASTED"
+    else
+      echo "NO_TMUX_CLIENT" >&2
+      exit 1
+    fi
+  '
+}
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  PB_BIN="$HOME/.frontier/bin/cc-pasteboard"
+  [[ -x "$PB_BIN" ]] || PB_BIN="$HOME/.local/bin/cc-pasteboard"
+  [[ -x "$PB_BIN" ]] || { echo "cc-pasteboard not found (run: frontier connect)" >&2; exit 1; }
+
+  RES="$("$PB_BIN" --mode smart-paste)"
+  if [[ "$RES" == "IMAGE_PUSHED" ]]; then
+    trigger_image_paste_in_tmux
+    exit 0
+  elif [[ "$RES" == FILES:* ]]; then
+    PATHS="${RES#FILES:}"
+    printf '%s ' "$PATHS" | paste_text_to_tmux >/dev/null
+    echo "FILES_PASTED:${PATHS}"
+    exit 0
+  else
+    CLIP_TEXT="$(LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 /usr/bin/pbpaste)"
+    if [[ -z "$CLIP_TEXT" ]]; then
+      echo "CLIPBOARD_EMPTY" >&2
+      exit 3
+    fi
+    printf '%s' "$CLIP_TEXT" | paste_text_to_tmux
+    exit 0
+  fi
+fi
+
+# Linux Wayland / X11 desktop smart paste (gate wl-paste on WAYLAND_DISPLAY so X11 falls through to xclip)
+TYPES=""
+if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; then
+  TYPES="$(wl-paste --list-types 2>/dev/null || true)"
+elif command -v xclip >/dev/null 2>&1; then
+  TYPES="$(xclip -selection clipboard -t TARGETS -o 2>/dev/null || true)"
+fi
+
+if printf '%s\n' "$TYPES" | grep -qx 'text/uri-list'; then
+  URI_RAW=""
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; then
+    URI_RAW="$(wl-paste --type text/uri-list 2>/dev/null || true)"
+  else
+    URI_RAW="$(xclip -selection clipboard -t text/uri-list -o 2>/dev/null || true)"
+  fi
+  OUT_PATHS=()
+  while IFS= read -r fpath; do
+    [[ -n "$fpath" && -f "$fpath" ]] || continue
+    p="$(cc-push-drop-file --paste -- "$fpath")"
+    OUT_PATHS+=("$p")
+  done < <(python3 - "$URI_RAW" <<'PY'
+import sys, urllib.parse
+for line in sys.argv[1].splitlines():
+    line = line.strip()
+    if line.startswith("file://"):
+        print(urllib.parse.unquote(urllib.parse.urlparse(line).path))
+PY
+)
+  if (( ${#OUT_PATHS[@]} > 0 )); then
+    echo "FILES_PASTED:${OUT_PATHS[*]}"
+    exit 0
+  fi
+fi
+
+if printf '%s\n' "$TYPES" | grep -qx 'image/png'; then
+  if cc-push-clip-image; then
+    trigger_image_paste_in_tmux
+    exit 0
+  fi
+fi
+
+if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; then
+  wl-paste --no-newline | paste_text_to_tmux
+elif command -v xclip >/dev/null 2>&1; then
+  xclip -selection clipboard -o | paste_text_to_tmux
+else
+  echo "No Linux clipboard tool found (install wl-clipboard or xclip)." >&2
+  exit 1
+fi

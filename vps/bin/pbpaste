@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# VPS-side `pbpaste` shim (reads strictly from VPS-local Xvfb DISPLAY=:99 clipboard).
+# Security boundary: NEVER pulls clipboard data from the client Mac/Linux workstation.
+set -euo pipefail
+
+export DISPLAY="${DISPLAY:-:99}"
+if ! command -v xclip >/dev/null 2>&1; then
+  echo "pbpaste: xclip not installed on server" >&2
+  exit 1
+fi
+exec xclip -selection clipboard -o

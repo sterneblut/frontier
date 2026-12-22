@@ -1,0 +1,10 @@
+{
+  "name": "frontier",
+  "displayName": "Frontier",
+  "description": "Run Claude Code on a Linux server as if it were local: one static IP, folder sync, screenshots, localhost ports and optional Telegram control.",
+  "author": { "name": "sterneblut", "url": "https://github.com/sterneblut" },
+  "homepage": "https://github.com/sterneblut/frontier",
+  "repository": "https://github.com/sterneblut/frontier",
+  "license": "MIT",
+  "keywords": ["vps", "remote", "ssh", "tmux", "mutagen", "macos", "linux"]
+}

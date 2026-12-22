@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Linux VPS CLI controller for Architect (`archi` -> /usr/local/bin/archi)
+# Manages sapfir-tg-proxy.service (UID architect, holds real token) + sapfir-architect.service (UID claude).
+set -euo pipefail
+
+SELF="$0"
+while [[ -L "$SELF" ]]; do
+  SELF_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+  SELF="$(readlink "$SELF")"
+  [[ "$SELF" != /* ]] && SELF="${SELF_DIR}/${SELF}"
+done
+ARCH="$(cd "$(dirname "$SELF")/.." && pwd)"
+BUN="$(command -v bun || echo /usr/local/bin/bun)"
+UNIT="sapfir-architect.service"
+PROXY_UNIT="sapfir-tg-proxy.service"
+STATEDIR="/home/claude/.architect/state"
+SECRETS_DIR="/etc/architect-secrets"
+export ARCH_DATA="${ARCH_DATA:-/home/claude/.architect}"
+export ARCH_CONFIG="${ARCH_CONFIG:-/home/claude/.architect/config.local.json}"
+export ARCH_SECRETS_DIR="${ARCH_SECRETS_DIR:-$SECRETS_DIR}"
+export ARCH_TG_API="${ARCH_TG_API:-http://127.0.0.1:47301}"
+
+L="${ARCH_LANG:-}"
+if [[ -z "$L" && -x "$BUN" ]]; then
+  L=$(cd "$ARCH" && "$BUN" -e 'import {config} from "./src/config"; console.log(config.lang)' 2>/dev/null || true)
+fi
+L="${L:-ru}"
+
+t() {
+  if [[ "$L" == "en" ]]; then
+    printf '%s' "$2"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+run_ctl() {
+  if [[ $(id -u) -eq 0 ]]; then
+    systemctl "$@"
+  else
+    sudo systemctl "$@"
+  fi
+}
+
+case "${1:-help}" in
+  on|start)
+    run_ctl enable --now "$PROXY_UNIT" "$UNIT"
+    sleep 2
+    run_ctl --no-pager status "$PROXY_UNIT" "$UNIT" | head -n 20 || true
+    ;;
+  off|stop)
+    run_ctl stop "$UNIT" "$PROXY_UNIT"
+    echo "$(t "Архитектор и токен-прокси остановлены." "Architect and token proxy stopped.")"
+    ;;
+  restart)
+    run_ctl restart "$PROXY_UNIT" "$UNIT"
+    sleep 2
+    run_ctl --no-pager status "$PROXY_UNIT" "$UNIT" | head -n 20 || true
+    ;;
+  status)
+    echo "=== Systemd ==="
+    echo "sapfir-tg-proxy : $(systemctl is-active "$PROXY_UNIT" 2>/dev/null || true)"
+    echo "sapfir-architect: $(systemctl is-active "$UNIT" 2>/dev/null || true)"
+    if [[ ! -r "$STATEDIR" ]]; then
+      echo "$(t "Владелец: нужен sudo для проверки ($STATEDIR)" "Owner: run with sudo to inspect ($STATEDIR)")"
+    elif [[ -f "$STATEDIR/owner.json" ]]; then
+      echo "$(t "Владелец: сопряжён" "Owner: paired")"
+    else
+      echo "$(t "Владелец: не сопряжён (sudo archi pair)" "Owner: not paired (sudo archi pair)")"
+    fi
+    if [[ ! -r "$SECRETS_DIR" ]]; then
+      echo "$(t "Токен бота: нужен sudo для проверки ($SECRETS_DIR)" "Bot token: run with sudo to inspect ($SECRETS_DIR)")"
+    elif [[ -f "$SECRETS_DIR/tg-enabled" ]]; then
+      echo "$(t "Токен бота: защищён в /etc/architect-secrets/private/ (0600 architect)" "Bot token: stored in /etc/architect-secrets/private/ (0600 architect)")"
+    else
+      echo "$(t "Токен бота: отсутствует (ssh -t frontier-vps-admin 'sudo archi token')" "Bot token: missing (ssh -t frontier-vps-admin 'sudo archi token')")"
+    fi
+    echo "$(t "— последние строки журнала —" "— last log lines —")"
+    journalctl -u "$UNIT" -n 10 --no-pager 2>/dev/null || tail -n 10 "/home/claude/.architect/logs/host.log" 2>/dev/null || true
+    ;;
+  logs)
+    if [[ "${2:-}" == "-f" ]]; then
+      exec journalctl -u "$UNIT" -u "$PROXY_UNIT" -f
+    else
+      journalctl -u "$UNIT" -u "$PROXY_UNIT" -n 60 --no-pager 2>/dev/null || true
+    fi
+    ;;
+  token)
+    if [[ $(id -u) -ne 0 ]]; then
+      echo "$(t "Для записи защищённого токена выполните: ssh -t frontier-vps-admin 'sudo archi token'" "Run with root and TTY: ssh -t frontier-vps-admin 'sudo archi token'")" >&2
+      exit 1
+    fi
+    if [[ ! -t 0 ]]; then
+      echo "$(t "ОШИБКА: нужен интерактивный TTY для скрытого ввода токена. Запустите с флагом -t: ssh -t frontier-vps-admin 'sudo archi token'" "ERROR: interactive TTY required for hidden token input. Use -t: ssh -t frontier-vps-admin 'sudo archi token'")" >&2
+      exit 1
+    fi
+    tok=""
+    prompt="$(t "Вставьте токен бота от @BotFather (ввод скрыт): " "Paste the bot token from @BotFather (input hidden): ")"
+    read -r -s -p "$prompt" tok || true
+    echo ""
+    if [[ ! "$tok" =~ ^[0-9]{5,}:[A-Za-z0-9_-]{30,}$ ]]; then
+      echo "$(t "Неверный формат токена бота." "Invalid bot token format.")" >&2
+      exit 1
+    fi
+    install -d -m 700 -o architect -g architect "$SECRETS_DIR/private"
+    tmp_tok=$(mktemp "$SECRETS_DIR/private/.token.XXXXXX")
+    chmod 600 "$tmp_tok"
+    chown architect:architect "$tmp_tok"
+    printf '%s\n' "$tok" > "$tmp_tok"
+    mv -f "$tmp_tok" "$SECRETS_DIR/private/telegram-bot.token"
+    touch "$SECRETS_DIR/tg-enabled"
+    chown root:claude "$SECRETS_DIR/tg-enabled"
+    chmod 644 "$SECRETS_DIR/tg-enabled"
+    echo "$(t "Токен сохранён (0600 architect:architect, агенту claude недоступен). Запуск служб..." "Token saved (0600 architect:architect, unreadable by claude). Starting services...")"
+    systemctl enable --now "$PROXY_UNIT" "$UNIT"
+    systemctl restart "$PROXY_UNIT" "$UNIT"
+    ;;
+  pair)
+    if [[ "$(id -un)" == "claude" ]]; then
+      code=$(cd "$ARCH" && ARCH_DATA="$ARCH_DATA" ARCH_CONFIG="$ARCH_CONFIG" ARCH_SECRETS_DIR="$SECRETS_DIR" ARCH_TG_API="$ARCH_TG_API" \
+        "$BUN" -e 'import {ensureDirs} from "./src/config"; ensureDirs(); import {createPairCode} from "./src/telegram"; console.log(createPairCode())')
+    else
+      code=$(cd "$ARCH" && sudo -H -u claude ARCH_DATA="$ARCH_DATA" ARCH_CONFIG="$ARCH_CONFIG" ARCH_SECRETS_DIR="$SECRETS_DIR" ARCH_TG_API="$ARCH_TG_API" \
+        "$BUN" -e 'import {ensureDirs} from "./src/config"; ensureDirs(); import {createPairCode} from "./src/telegram"; console.log(createPairCode())')
+    fi
+    [[ -n "$code" ]] || { echo "$(t "Ошибка генерации кода привязки." "Failed to generate pairing code.")" >&2; exit 1; }
+    echo "$(t "Код привязки Telegram (действует 30 минут)" "Telegram pairing code (valid 30 minutes)"): $code"
+    ;;
+  ask)
+    [[ -n "${2:-}" ]] || { echo "$(t 'Usage: archi ask "что сделать" ["зачем"]' 'Usage: archi ask "what to do" ["why"]')" >&2; exit 2; }
+    [[ -r "$SECRETS_DIR/hook.secret" ]] || { echo "$(t "Секрет хука недоступен ($SECRETS_DIR/hook.secret)." "Hook secret unreadable ($SECRETS_DIR/hook.secret).")" >&2; exit 1; }
+    secret=$(tr -d '\r\n' < "$SECRETS_DIR/hook.secret")
+    [[ -n "$secret" ]] || { echo "$(t "Секрет хука пуст." "Hook secret is empty.")" >&2; exit 1; }
+    hook_port="${ARCH_HOOK_PORT:-47300}"
+    body=$(SRC="${ARCH_ASK_SOURCE:-VPS}" ACT="$2" WHY="${3:-}" "$BUN" -e 'console.log(JSON.stringify({source: process.env.SRC, action: process.env.ACT, reason: process.env.WHY || undefined}))')
+    echo "$(t "Спрашиваю владельца в Telegram…" "Asking the owner in Telegram…")"
+    # Pass x-arch-secret via curl stdin config (-K -) so it never appears in /proc/<pid>/cmdline
+    d=$(printf 'header = "x-arch-secret: %s"\n' "$secret" | \
+      curl -4 -s --max-time 1900 -K - -H "content-type: application/json" -d "$body" "http://127.0.0.1:${hook_port}/hook/ask" | \
+      "$BUN" -e 'const t=await Bun.stdin.text(); try{console.log(JSON.parse(t).decision)}catch{console.log("error")}')
+    echo "$(t "Ответ" "Answer"): $d"
+    [[ "$d" == "yes" ]]
+    ;;
+  version)
+    git -C "$ARCH" log -5 --format='%h %ad %s' --date=format:"$(t '%d.%m %H:%M' '%b %d, %H:%M')" 2>/dev/null || echo "architect-linux"
+    ;;
+  run)
+    cd "$ARCH" && exec "$BUN" src/main.ts
+    ;;
+  *)
+    if [[ "$L" == "en" ]]; then
+      cat <<'H'
+archi on            — turn the architect on (systemd services)
+archi off           — stop the architect and token proxy
+archi restart       — restart the architect and token proxy
+archi status        — service status, pairing, token, recent log lines
+archi logs [-f]     — host and proxy logs
+sudo archi token    — save the @BotFather token (0600 architect, requires ssh -t)
+sudo archi pair     — generate a one-time Telegram pairing code
+archi ask "action"  — ask the owner with a confirmation button in Telegram
+archi version | run
+H
+    else
+      cat <<'H'
+archi on            — включить архитектора (службы systemd)
+archi off           — остановить архитектора и токен-прокси
+archi restart       — перезапустить архитектора и токен-прокси
+archi status        — состояние служб, сопряжение, токен, журнал
+archi logs [-f]     — журнал хоста и прокси
+sudo archi token    — сохранить токен @BotFather (0600 architect, нужен ssh -t)
+sudo archi pair     — сгенерировать одноразовый код привязки к Telegram
+archi ask "..."     — запросить подтверждение кнопкой шлагбаума в Telegram
+archi version | run
+H
+    fi
+    ;;
+esac

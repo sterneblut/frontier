@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""VPS-side desktop notification helper (`cc-notify`).
+
+Usage:
+  cc-notify "Build finished"
+  cc-notify "Frontier" "Tests passed"
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+
+SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print('Usage: cc-notify ["Title"] "Message"', file=sys.stderr)
+        return 2
+    if len(sys.argv) == 2:
+        title, body = "Frontier VPS", sys.argv[1]
+    else:
+        title, body = sys.argv[1], " ".join(sys.argv[2:])
+
+    if not os.path.exists(SOCK_PATH):
+        print(f"cc-notify: client bridge socket unavailable at {SOCK_PATH}", file=sys.stderr)
+        return 1
+
+    payload = (json.dumps({"action": "notify", "title": title, "body": body}, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(8.0)
+            s.connect(SOCK_PATH)
+            s.sendall(payload)
+            s.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                buf = s.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+            resp = json.loads(b"".join(chunks).decode("utf-8", errors="replace").strip() or "{}")
+    except Exception as exc:
+        print(f"cc-notify: {exc}", file=sys.stderr)
+        return 1
+
+    if not resp.get("ok"):
+        print(f"cc-notify: {resp.get('error', 'unknown error')}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

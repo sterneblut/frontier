@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Linux server-side "Глазами" visual inspector (APPROACH.md P2)
+# Modes:
+#   doc   <file> [out_dir]            — LibreOffice (isolated profile) + PyMuPDF 180 DPI PNGs + defect scan
+#   web   <url> [out_dir]             — Playwright Chromium (2560x1440, 1440x900) + WebKit (390x844 @2x)
+#   video <mp4|mov> [out_dir]         — ffmpeg 3x3 storyboard PNG + ffprobe metadata + rus+eng OCR
+#   diff  <base.png> <cand.png> [out] — odiff SIMD perceptual diff + side-by-side triptych PNG
+set -euo pipefail
+
+export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-/opt/frontier/playwright-browsers}"
+QA_PY="/home/claude/.local/share/cc-qa-venv/bin/python"
+[[ -x "$QA_PY" ]] || QA_PY="python3"
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  doc)
+    input="${1:?Usage: cc-visual-inspect doc <file> [out_dir]}"
+    out_dir="${2:-/tmp/cc-visual-$(date +%s)}"
+    mkdir -p "$out_dir"
+    ext="${input##*.}"
+    ext_lc=$(echo "$ext" | tr '[:upper:]' '[:lower:]')
+    pdf_path="$input"
+    if [[ "$ext_lc" != "pdf" ]]; then
+      lo_profile=$(mktemp -d /tmp/lo-profile.XXXXXX)
+      trap 'rm -rf "$lo_profile"' EXIT
+      soffice "-env:UserInstallation=file://${lo_profile}" --headless --convert-to pdf --outdir "$out_dir" "$input" >/dev/null
+      base=$(basename "${input%.*}")
+      pdf_path="$out_dir/${base}.pdf"
+    fi
+    "$QA_PY" - "$pdf_path" "$out_dir" <<'PY'
+import fitz, json, os, re, sys
+pdf_path, out_dir = sys.argv[1], sys.argv[2]
+doc = fitz.open(pdf_path)
+report = {"pdf": pdf_path, "pages": len(doc), "defects": [], "images": []}
+bad_rx = re.compile(r"(#REF!|#NAME\?|#VALUE!|#DIV/0!|###+|NaN|undefined)")
+for idx, page in enumerate(doc, start=1):
+    pix = page.get_pixmap(dpi=180)
+    img_path = os.path.join(out_dir, f"page-{idx:02d}.png")
+    pix.save(img_path)
+    report["images"].append(img_path)
+    text = page.get_text("text")
+    for m in bad_rx.finditer(text):
+        report["defects"].append({"page": idx, "match": m.group(0)})
+    if len(text.strip()) < 20 and idx == len(doc) and len(doc) > 1:
+        report["defects"].append({"page": idx, "match": "possible_orphan_page"})
+print(json.dumps(report, indent=2, ensure_ascii=False))
+PY
+    ;;
+  web)
+    url="${1:?Usage: cc-visual-inspect web <url> [out_dir]}"
+    out_dir="${2:-/tmp/cc-web-$(date +%s)}"
+    mkdir -p "$out_dir"
+    "$QA_PY" - "$url" "$out_dir" <<'PY'
+import json, os, sys
+from playwright.sync_api import sync_playwright
+
+url, out_dir = sys.argv[1], sys.argv[2]
+viewports = [
+    ("desktop-2560x1440", 2560, 1440, "chromium"),
+    ("macbook-1440x900", 1440, 900, "chromium"),
+    ("iphone-390x844-webkit", 390, 844, "webkit"),
+]
+results = []
+with sync_playwright() as p:
+    for name, w, h, eng in viewports:
+        browser = getattr(p, eng).launch(headless=True)
+        try:
+            ctx = browser.new_context(viewport={"width": w, "height": h}, device_scale_factor=2 if eng == "webkit" else 1)
+            page = ctx.new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+            resp = page.goto(url, wait_until="networkidle", timeout=30000)
+            overflow = page.evaluate("() => document.documentElement.scrollWidth > window.innerWidth")
+            shot = os.path.join(out_dir, f"{name}.png")
+            page.screenshot(path=shot, full_page=True)
+            results.append({
+                "viewport": name,
+                "engine": eng,
+                "status": resp.status if resp else None,
+                "horizontal_overflow": overflow,
+                "console_errors": errors,
+                "screenshot": shot,
+            })
+        finally:
+            browser.close()
+print(json.dumps(results, indent=2, ensure_ascii=False))
+PY
+    ;;
+  video)
+    input="${1:?Usage: cc-visual-inspect video <mp4|mov> [out_dir]}"
+    out_dir="${2:-/tmp/cc-video-$(date +%s)}"
+    mkdir -p "$out_dir"
+    board="$out_dir/storyboard-3x3.png"
+    ffmpeg -y -i "$input" -vf "fps=1/2,scale=640:-1,tile=3x3" -frames:v 1 "$board" >/dev/null 2>&1 || \
+      ffmpeg -y -i "$input" -vf "select='not(mod(n\,10))',scale=640:-1,tile=3x3" -vsync vfr -frames:v 1 "$board" >/dev/null 2>&1
+    ocr_txt=""
+    if command -v tesseract >/dev/null 2>&1 && [[ -f "$board" ]]; then
+      ocr_txt=$(tesseract "$board" stdout -l rus+eng 2>/dev/null || true)
+    fi
+    meta=$(ffprobe -v quiet -print_format json -show_format -show_streams "$input" 2>/dev/null || echo "{}")
+    python3 - "$board" "$ocr_txt" "$meta" <<'PY'
+import json, sys
+print(json.dumps({"storyboard": sys.argv[1], "ocr": sys.argv[2].strip(), "probe": json.loads(sys.argv[3])}, indent=2, ensure_ascii=False))
+PY
+    ;;
+  diff)
+    base_png="${1:?Usage: cc-visual-inspect diff <base.png> <cand.png> [out_dir]}"
+    cand_png="${2:?Usage: cc-visual-inspect diff <base.png> <cand.png> [out_dir]}"
+    out_dir="${3:-/tmp/cc-diff-$(date +%s)}"
+    mkdir -p "$out_dir"
+    diff_png="$out_dir/diff.png"
+    trip_png="$out_dir/triptych.png"
+    odiff_rc=0
+    odiff_out=""
+    if command -v odiff >/dev/null 2>&1; then
+      set +e
+      odiff_out=$(odiff "$base_png" "$cand_png" "$diff_png" --parsable-stdout 2>&1)
+      odiff_rc=$?
+      set -e
+    fi
+    if [[ -f "$diff_png" ]]; then
+      ffmpeg -y -i "$base_png" -i "$diff_png" -i "$cand_png" -filter_complex "hstack=inputs=3" "$trip_png" >/dev/null 2>&1 || true
+    else
+      ffmpeg -y -i "$base_png" -i "$cand_png" -filter_complex "hstack=inputs=2" "$trip_png" >/dev/null 2>&1 || true
+    fi
+    python3 - "$base_png" "$cand_png" "$diff_png" "$trip_png" "$odiff_rc" "$odiff_out" <<'PY'
+import json, os, sys
+base, cand, diffp, tripp, rc, out = sys.argv[1:7]
+print(json.dumps({
+    "baseline": base,
+    "candidate": cand,
+    "diffPng": diffp if os.path.exists(diffp) else None,
+    "triptychPng": tripp if os.path.exists(tripp) else None,
+    "odiffExitCode": int(rc),
+    "odiffOutput": out.strip(),
+}, indent=2, ensure_ascii=False))
+PY
+    ;;
+  *)
+    echo "Usage: cc-visual-inspect <doc|web|video|diff> ..." >&2
+    exit 2
+    ;;
+esac

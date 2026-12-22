@@ -1,0 +1,105 @@
+-- managed-by: frontier
+-- WezTerm configuration template (installed to ~/.config/wezterm/wezterm.lua)
+local wezterm = require("wezterm")
+local act = wezterm.action
+local config = wezterm.config_builder()
+local home = os.getenv("HOME") or ""
+
+config.default_prog = { home .. "/.frontier/bin/cc" }
+
+config.ssh_domains = {
+  {
+    name = "frontier-vps",
+    remote_address = "__VPS_IP__",
+    username = "claude",
+    multiplexing = "None",
+    local_echo_threshold_ms = 80,
+    default_prog = {
+      "/bin/bash",
+      "-lc",
+      "printf '\\033]0;[VPS · __CF_LOC__] frontier\\007'; cd /home/claude/frontier 2>/dev/null || cd /home/claude; exec tmux new-session -A -s frontier",
+    },
+    ssh_option = {
+      identityfile = "__SSH_KEY__",
+    },
+  },
+}
+
+config.font = wezterm.font_with_fallback({
+  "SF Mono",
+  "JetBrains Mono",
+  "Menlo",
+})
+config.font_size = 13.5
+config.line_height = 1.12
+config.color_scheme = "Catppuccin Mocha"
+config.window_decorations = "TITLE | RESIZE"
+config.use_fancy_tab_bar = true
+config.tab_bar_at_bottom = false
+config.scrollback_lines = 100000
+config.enable_csi_u_key_encoding = true
+config.enable_kitty_keyboard = false
+config.hyperlink_rules = wezterm.default_hyperlink_rules()
+
+-- Strict VPS detection: only panes whose title starts with `[VPS ·`
+local function is_vps_pane(pane)
+  local title = pane:get_title() or ""
+  return title:find("^%[VPS ·") ~= nil
+end
+
+wezterm.on("update-status", function(window, pane)
+  if is_vps_pane(pane) then
+    window:set_right_status(wezterm.format({
+      { Background = { Color = "#00c853" } },
+      { Foreground = { Color = "#000000" } },
+      { Attribute = { Intensity = "Bold" } },
+      { Text = "  VPS · __CF_LOC__  " },
+    }))
+  else
+    window:set_right_status(wezterm.format({
+      { Background = { Color = "#334155" } },
+      { Foreground = { Color = "#e2e8f0" } },
+      { Text = "  LOCAL  " },
+    }))
+  end
+end)
+
+config.launch_menu = {
+  { label = "VPS (SSH + tmux)", args = { home .. "/.frontier/bin/cc" } },
+  { label = "VPS (Mosh UDP)", args = { home .. "/.frontier/bin/cc", "--mosh" } },
+  { label = "VPS (WezTerm SSH Domain)", domain = { DomainName = "frontier-vps" } },
+  { label = "Local Shell", args = { os.getenv("SHELL") or "/bin/zsh", "-l" } },
+}
+
+local function smart_paste(window, pane)
+  if is_vps_pane(pane) then
+    local ok, out, _ = wezterm.run_child_process({
+      home .. "/.frontier/bin/cc-pasteboard",
+      "--mode",
+      "smart-paste",
+    })
+    if ok and out then
+      local trimmed = out:gsub("%s+$", "")
+      if trimmed == "IMAGE_PUSHED" then
+        -- Trigger Claude Code Linux TUI image paste (Ctrl+V reads DISPLAY=:99 xclip)
+        pane:send_text("\x16")
+        return
+      elseif trimmed:sub(1, 6) == "FILES:" then
+        pane:send_text(trimmed:sub(7))
+        return
+      end
+    end
+  end
+  window:perform_action(act.PasteFrom("Clipboard"), pane)
+end
+
+config.keys = {
+  { key = "v", mods = "SUPER", action = wezterm.action_callback(smart_paste) },
+  { key = "c", mods = "SUPER", action = act.CopyTo("Clipboard") },
+  { key = "t", mods = "SUPER", action = act.SpawnCommandInNewTab({ args = { home .. "/.frontier/bin/cc" } }) },
+  { key = "m", mods = "SUPER|SHIFT", action = act.SpawnCommandInNewTab({ args = { home .. "/.frontier/bin/cc", "--mosh" } }) },
+  { key = "t", mods = "SUPER|SHIFT", action = act.SpawnCommandInNewTab({ args = { os.getenv("SHELL") or "/bin/zsh", "-l" } }) },
+  { key = "Enter", mods = "SHIFT", action = act.SendString("\x1b\r") },
+}
+
+return config

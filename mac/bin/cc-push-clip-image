@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Streams a PNG image from macOS NSPasteboard (Cmd+Ctrl+Shift+4 / Cmd+C) or a given PNG file
+# straight into VPS DISPLAY=:99 X11 clipboard (`xclip -selection clipboard -t image/png -i`)
+# over the warm SSH ControlMaster socket.
+set -euo pipefail
+
+export PATH="$HOME/.frontier/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+TARGET_ENV="$HOME/.frontier/target.env"
+# shellcheck disable=SC1090
+[[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
+
+SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+
+TMP_PNG="$(mktemp "${TMPDIR:-/tmp}/cc-clip.XXXXXX")"
+trap 'rm -f "$TMP_PNG"' EXIT
+
+if [[ -n "${1:-}" && -f "${1:-}" ]]; then
+  cp "$1" "$TMP_PNG"
+elif [[ -x "$HOME/.frontier/bin/cc-pasteboard" ]]; then
+  if ! "$HOME/.frontier/bin/cc-pasteboard" --mode export-png --out "$TMP_PNG" 2>/dev/null; then
+    exit 3  # Clipboard does not contain an image
+  fi
+elif [[ -x "$HOME/.local/bin/cc-pasteboard" ]]; then
+  if ! "$HOME/.local/bin/cc-pasteboard" --mode export-png --out "$TMP_PNG" 2>/dev/null; then
+    exit 3
+  fi
+elif command -v pngpaste >/dev/null 2>&1; then
+  if ! pngpaste "$TMP_PNG" 2>/dev/null; then
+    exit 3
+  fi
+elif [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; then
+  if ! wl-paste --type image/png > "$TMP_PNG" 2>/dev/null; then
+    exit 3
+  fi
+elif command -v xclip >/dev/null 2>&1; then
+  if ! xclip -selection clipboard -t image/png -o > "$TMP_PNG" 2>/dev/null; then
+    exit 3
+  fi
+else
+  exit 3
+fi
+
+if [[ ! -s "$TMP_PNG" ]]; then
+  exit 3
+fi
+
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" '
+  set -euo pipefail
+  CLIP_DIR="/run/user/$(id -u)/cc-clip"
+  mkdir -p "$CLIP_DIR" && chmod 700 "$CLIP_DIR"
+  cat > "$CLIP_DIR/latest.png"
+  chmod 600 "$CLIP_DIR/latest.png"
+  DISPLAY=:99 setsid -f xclip -selection clipboard -t image/png -i "$CLIP_DIR/latest.png" </dev/null >/dev/null 2>&1
+  sleep 0.15
+' < "$TMP_PNG"

@@ -1,0 +1,143 @@
+<div align="center">
+
+# Frontier
+
+**Run Claude Code on a Linux server as if it were local.**
+
+Sessions stay alive on one static IPv4 server while your computer keeps native clipboard, screenshots, local files, `open`, `code .`, `localhost` ports and voice input.
+
+[![CI](https://github.com/sterneblut/frontier/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sterneblut/frontier/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-MIT-555?labelColor=333)](LICENSE)
+[![Linux x86_64 & ARM64](https://img.shields.io/badge/server-Linux_x86__64_%7C_ARM64-555?labelColor=333)](#quick-start)
+[![macOS & Linux client](https://img.shields.io/badge/client-macOS_%7C_Linux-555?labelColor=333)](#quick-start)
+
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Commands](#commands) · [Security](#security) · [Русский](README.ru.md)
+
+</div>
+
+You move Claude Code to a Linux server so every request to Anthropic leaves from one static IPv4 and long runs survive closing the lid. Plain SSH breaks the feel right away: terminals freeze after Wi-Fi switches, screenshots do not paste, `open report.pdf` fails, `localhost:3000` stays stuck on the server, and forgotten browser extensions on your computer keep contacting Anthropic from a second IP.
+
+Frontier wires the server and your computer together using the official native Claude Code binary and standard SSH, Mosh, `tmux`, Mutagen and `nftables`.
+
+## What you get
+
+- **One static IP for Anthropic.** All Anthropic traffic leaves from your server's IPv4 address. Before `claude` starts, the server checks its egress IP, IPv6 lock, DNS, timezone, environment and settings file. If anything drifted, `claude` refuses to start.
+- **Sign in without touching your main browser.** `frontier login` and `frontier browser` open a separate Chromium profile routed through the server's SSH tunnel. If the tunnel drops, the browser refuses to open. Your everyday browser and VPN stay as they are.
+- **Pause local Claude extensions in one command.** `frontier quarantine on` finds Claude browser extensions and URL handlers across installed browsers and puts them aside reversibly (`frontier quarantine off` brings them back), so your computer does not mix a second IP into the account.
+- **Open any project with one word.** `cd` into a folder and run `cc` (or `frontier shell`). If the folder is not synced yet, Frontier asks once, starts two-way sync and drops you straight into Claude Code on the server. When you wake your laptop or switch Wi-Fi, the tunnel heals on its own.
+- **Screenshots, local files and voice work in any terminal.** Copy a screenshot and press `Ctrl+Option+V` (or `Cmd+V` in WezTerm / `Ctrl+V`) to paste it into the remote prompt. Drag a file into your terminal — if it is outside synced folders, a local dialog asks you to confirm (with Cancel as the default button) and uploads it right away. Press `Ctrl+Option+D` to dictate from your mic using offline Whisper on the server. Server `pbcopy` and `tmux` selection copy UTF-8 back to your computer even in Apple `Terminal.app`.
+- **`open`, `code .` and `localhost` feel local.** Running `open report.pdf`, `code src/app.ts:42` or `cursor .` on the server opens the file or editor locally. Any dev port opened by Claude appears on `localhost:<port>` automatically, and a QR code lets you open it on your phone over local Wi-Fi.
+- **Menu bar app on macOS.** `Frontier.app` shows server status, lets you pick project folders to sync, open live dev ports as QR codes, toggle local extension quarantine and drop files onto the icon.
+- **Optional 24/7 Telegram control.** Includes a Linux port of [Architect](https://github.com/sternblut/architect) with the bot token isolated under a separate system user behind a local proxy.
+- **Safe updates, rollback and server moves.** `frontier update` deploys only commits that passed GitHub Actions CI, `frontier rollback` returns to the previous version, and `frontier migrate <new-ip>` backs up transcripts with `age`, signs out cleanly on the old host and rebuilds on the new server.
+
+## Quick start
+
+You need a fresh Ubuntu 24.04/26.04 LTS or Debian server (x86_64 or ARM64) and a Mac (macOS 12+) or Linux workstation.
+
+**1. Install the plugin.** In Claude Code:
+
+```
+/plugin install frontier --marketplace sterneblut/frontier
+```
+
+**2. Connect your server.** In Claude Code:
+
+```
+/frontier:connect
+```
+
+Claude walks you through entering your server IP, copying your SSH key if needed, hardening the server, installing the local client and pausing local browser extensions.
+
+**3. Sign in and work.** Run `frontier login` to complete OAuth in the isolated browser, then `cc` (or `frontier shell`) inside any project folder. Make sure `~/.local/bin` comes before `/usr/bin` in your shell `PATH` so `cc` runs Frontier instead of the system C compiler.
+
+`/frontier:off` stops local services while server sessions keep running.
+
+### From source
+
+Required if you plan to deploy server updates with `frontier update` or customize the repository:
+
+```sh
+git clone https://github.com/sterneblut/frontier.git
+cd frontier
+./bin/frontier connect 203.0.113.10
+```
+
+`frontier connect` detects the server's CPU architecture, country and timezone automatically, offers to install missing Homebrew tools on macOS, copies your SSH key if the server still uses a password, sets up the server and client, and offers to pause local browser extensions.
+
+To connect the optional Telegram bot on the server:
+
+```sh
+ssh -t frontier-vps-admin 'sudo archi token && sudo archi pair'
+```
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph laptop ["Your computer (macOS / Linux)"]
+        cli["cc · frontier CLI<br>Terminal / WezTerm / Ghostty"]
+        app["Frontier.app (macOS)<br>menu bar, QR, hotkeys"]
+        bridge["Local bridge<br>reverse Unix socket"]
+        browser["Isolated browser<br>SSH SOCKS5 :10880"]
+    end
+
+    subgraph vps ["Your Linux server (IPv4 only)"]
+        hyg["cc-hygiene (root)<br>pre-flight check"]
+        cc["Official Claude Code<br>tmux + hooks"]
+        tools["Playwright · LibreOffice<br>Typst · DuckDB · Whisper"]
+        arch["Architect (optional)<br>isolated bot proxy"]
+    end
+
+    anthropic(["Anthropic<br>single static IPv4"])
+
+    cli <-->|"SSH / Mosh"| cc
+    cc -->|"open · code · pbcopy"| bridge
+    browser -->|"SOCKS5 tunnel"| vps
+    hyg --> cc
+    cc --> anthropic
+    cc <--> arch
+```
+
+- **Separated accounts.** Server setup runs under your admin account (`ubuntu` by default). Claude Code runs as an unprivileged `claude` user with no `sudo`. If you turn on the Telegram bot, its token belongs to a separate `architect` user (`0600`) behind a local proxy.
+- **Locked settings.** `/home/claude/.claude/settings.json` is owned by `root:claude` with `chattr +i`, and `cc-hygiene` checks its hash before every launch.
+- **Controlled client bridge.** The reverse socket lets the server open synced files, safe documents, URLs, VS Code/Cursor and clipboard text locally. Executables, `.html` and `.svg` are refused; Anthropic domains always open in the isolated SOCKS5 browser; out-of-project files require an explicit click on a confirmation dialog with Cancel as the default button.
+- **Personal values stay out of Git.** Server IP, country, timezone, synced folders and bot config live in `~/.frontier/target.env`, `~/.frontier/projects.json` and `/home/claude/.architect/config.local.json`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `frontier connect [ip]` | Guided setup for a new server and this computer |
+| `cc` or `frontier shell` | Open Claude Code on the server in the current folder (`--mosh`, `--shell`) |
+| `frontier on` / `off` | Start or stop local services (server sessions keep running) |
+| `frontier login` | Sign in to Claude Code through the isolated server browser |
+| `frontier browser [url]` | Open `claude.ai` or billing through the server IP |
+| `frontier sync add [dir]` | Add a project folder to two-way sync (`list`, `flush`, `rm <name>`) |
+| `frontier status [--json]` | Show latency, egress check, sync, mirrored ports and sessions |
+| `frontier quarantine [status\|on\|off]` | Check, pause or restore local browser Claude extensions |
+| `frontier preview <port>` | Share a server dev port on local Wi-Fi with a QR code |
+| `frontier push <file...>` | Upload a file to the server and paste its path into `tmux` |
+| `frontier update` / `rollback` | Deploy a CI-verified update or roll back to the previous release |
+| `frontier backup` / `migrate <ip>` | Save an `age`-encrypted backup or move cleanly to a new server |
+
+Additional commands (`frontier dictate`, `frontier paste`, `frontier reconnect`, `frontier hygiene`, `frontier ssh-key`, `frontier doctor`, `frontier completion`, `frontier uninstall`) are covered in [docs/guide.md](docs/guide.md).
+
+## Security
+
+- Uses only the official native Claude Code binary — no third-party OAuth proxies, browser spoofing or CAPTCHA automation.
+- The `claude` user cannot edit `cc-hygiene`, firewall rules or `settings.json`, read the Telegram bot token or reach cloud metadata (`169.254.0.0/16`).
+- Local `.claude.json` device IDs are hashed with a random salt during setup so accidental cloning onto the server is blocked.
+- The server cannot silently read files from your computer: out-of-project uploads are limited to user folders, exclude dotfiles, symlinks and synced directories, and always require clicking Share in a local dialog whose default button is Cancel.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## Docs
+
+- [User guide (English)](docs/guide.md) · [Подробная инструкция (Русский)](docs/guide.ru.md)
+- [1-page guide (PDF)](docs/cheatsheet.pdf) · [Памятка на 1 страницу (PDF)](docs/cheatsheet.ru.pdf)
+- [Contributing](CONTRIBUTING.md)
+
+## License
+
+[MIT](LICENSE)

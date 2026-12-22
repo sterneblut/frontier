@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Isolated fail-closed per-profile Chromium launcher for rare Anthropic web visits
+# (OAuth sign-in, 2FA, billing). Routes strictly through VPS SOCKS5 without touching
+# the user's daily browser profile or system-wide VPN routes.
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+TARGET_ENV="$HOME/.frontier/target.env"
+# shellcheck disable=SC1090
+[[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
+
+SOCKS_PORT="${CC_AUTH_SOCKS_PORT:-10880}"
+EXPECTED_IP="${CC_EXPECTED_IPV4:-}"
+EXPECTED_LOC="${CC_EXPECTED_CF_LOC:-}"
+EXPECTED_TZ="${CC_EXPECTED_TZ:-UTC}"
+PROFILE_DIR="${CC_AUTH_PROFILE_DIR:-$HOME/.frontier/chrome-auth-profile}"
+
+if [[ -z "$EXPECTED_IP" ]]; then
+  echo "FAIL-CLOSED: CC_EXPECTED_IPV4 is not set in $TARGET_ENV. Run: frontier connect <vps_ip>" >&2
+  exit 77
+fi
+
+detect_browser() {
+  if [[ -n "${CC_CHROME_BIN:-}" && -x "${CC_CHROME_BIN}" ]]; then
+    printf '%s\n' "$CC_CHROME_BIN"
+    return 0
+  fi
+  local candidates=(
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+    "/Applications/Chromium.app/Contents/MacOS/Chromium"
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+  )
+  local c
+  for c in "${candidates[@]}"; do
+    if [[ -x "$c" ]]; then
+      printf '%s\n' "$c"
+      return 0
+    fi
+  done
+  for c in google-chrome google-chrome-stable chromium chromium-browser brave-browser; do
+    if command -v "$c" >/dev/null 2>&1; then
+      command -v "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TARGET_URL="${1:-https://claude.ai}"
+SELF_TEST=0
+if [[ "$TARGET_URL" == "--self-test" ]]; then
+  SELF_TEST=1
+elif [[ ! "$TARGET_URL" =~ ^https?:// ]]; then
+  echo "FAIL-CLOSED: URL must start with http:// or https:// (got: $TARGET_URL)" >&2
+  exit 2
+fi
+
+verify_socks() {
+  local port="$1"
+  local trace
+  trace=$(curl -fsS --max-time 6 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+  if [[ -z "$trace" ]]; then
+    echo "FAIL-CLOSED: SOCKS5 127.0.0.1:${port} is unreachable (tunnel down). Refusing to launch browser." >&2
+    return 77
+  fi
+  local got_ip got_loc
+  got_ip=$(printf '%s\n' "$trace" | awk -F= '$1=="ip"{print $2; exit}')
+  got_loc=$(printf '%s\n' "$trace" | awk -F= '$1=="loc"{print $2; exit}')
+  if [[ "$got_ip" != "$EXPECTED_IP" ]] || [[ -n "$EXPECTED_LOC" && "$got_loc" != "$EXPECTED_LOC" ]]; then
+    echo "FAIL-CLOSED: SOCKS5 egress mismatch (got ip=${got_ip:-NONE} loc=${got_loc:-NONE}, expected ${EXPECTED_IP}/${EXPECTED_LOC:-ANY})." >&2
+    return 77
+  fi
+  echo "AUTH_SOCKS_OK ip=${got_ip} loc=${got_loc} tz=${EXPECTED_TZ}"
+  return 0
+}
+
+if ! verify_socks "$SOCKS_PORT"; then
+  if (( SELF_TEST == 0 )); then
+    # Attempt one forced tunnel heal (never fall back to /usr/bin/cc C compiler!)
+    if [[ -x "$HOME/.frontier/bin/cc" ]]; then
+      "$HOME/.frontier/bin/cc" --reconnect --force >/dev/null 2>&1 || true
+    elif [[ -x "$SCRIPT_DIR/cc" ]]; then
+      "$SCRIPT_DIR/cc" --reconnect --force >/dev/null 2>&1 || true
+    elif [[ -x "$HOME/.local/bin/cc" ]]; then
+      "$HOME/.local/bin/cc" --reconnect --force >/dev/null 2>&1 || true
+    fi
+    sleep 2
+    verify_socks "$SOCKS_PORT"
+  else
+    exit 77
+  fi
+fi
+
+if (( SELF_TEST == 1 )); then
+  if curl -fsS --max-time 3 --socks5-hostname "127.0.0.1:10899" https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1; then
+    echo "FAIL: dead SOCKS5 port unexpectedly fell back!" >&2
+    exit 1
+  fi
+  echo "FAIL_CLOSED_DEAD_PROXY_OK"
+  exit 0
+fi
+
+CHROME_BIN="$(detect_browser || true)"
+if [[ -z "$CHROME_BIN" ]]; then
+  echo "ERROR: No Chromium-based browser found (set CC_CHROME_BIN to override)." >&2
+  exit 1
+fi
+
+mkdir -p "$PROFILE_DIR"
+chmod 700 "$PROFILE_DIR"
+
+EGRESS_SIG="${EXPECTED_IP}|${EXPECTED_TZ}|${SOCKS_PORT}"
+EGRESS_FILE="${PROFILE_DIR}/.frontier-egress"
+if ps auxww | grep -F -- "--user-data-dir=${PROFILE_DIR}" | grep -v grep >/dev/null 2>&1; then
+  PREV_SIG="$(cat "$EGRESS_FILE" 2>/dev/null || true)"
+  if [[ "$PREV_SIG" != "$EGRESS_SIG" ]]; then
+    echo "FAIL-CLOSED: isolated auth browser is already running with missing or stale egress (${PREV_SIG:-UNKNOWN} != ${EGRESS_SIG}). Close that browser window first." >&2
+    exit 77
+  fi
+fi
+printf '%s\n' "$EGRESS_SIG" > "$EGRESS_FILE"
+chmod 600 "$EGRESS_FILE"
+
+nohup env TZ="$EXPECTED_TZ" "$CHROME_BIN" \
+  --user-data-dir="$PROFILE_DIR" \
+  --proxy-server="socks5://127.0.0.1:${SOCKS_PORT}" \
+  --proxy-bypass-list="<-loopback>" \
+  --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
+  --webrtc-ip-handling-policy=disable_non_proxied_udp \
+  --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
+  --enforce-webrtc-ip-permission-check \
+  --disable-quic \
+  --disable-extensions \
+  --disable-sync \
+  --disable-background-networking \
+  --no-pings \
+  --no-first-run \
+  --no-default-browser-check \
+  -- "$TARGET_URL" >/dev/null 2>&1 &

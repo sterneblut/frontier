@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""VPS-side `code` / `cursor` shim (`vps/bin/code`, symlinked to `/usr/local/bin/cursor`).
+
+Typing `code .`, `code src/app.ts:42`, `code -g src/app.ts:42:5`, or `cursor .` on the Linux VPS
+opens the exact file or folder in local VS Code / Cursor over Remote-SSH via the client bridge.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import sys
+from pathlib import Path
+
+SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
+ALLOWED_ROOT = Path(os.environ.get("FRONTIER_IDE_ALLOW_ROOT") or "/home/claude").resolve()
+GOTO_RE = re.compile(r"^(.*):(\d+)(?::(\d+))?$")
+
+
+def send_request(payload: dict) -> dict:
+    if not os.path.exists(SOCK_PATH):
+        raise RuntimeError(f"Client bridge socket unavailable at {SOCK_PATH}")
+    raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(12.0)
+        s.connect(SOCK_PATH)
+        s.sendall(raw)
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            buf = s.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+    resp_text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    return json.loads(resp_text) if resp_text else {"ok": False, "error": "empty response"}
+
+
+def parse_args(argv: list[str]) -> tuple[str, int | None, int | None]:
+    goto_mode = False
+    target = "."
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-g", "--goto"):
+            goto_mode = True
+            i += 1
+        elif a in ("-r", "--reuse-window", "-n", "--new-window", "-w", "--wait"):
+            i += 1
+        elif a == "--":
+            if i + 1 < len(argv):
+                target = argv[i + 1]
+            break
+        elif a.startswith("-"):
+            i += 1
+        else:
+            target = a
+            break
+
+    line: int | None = None
+    col: int | None = None
+    m = GOTO_RE.match(target)
+    if m and (goto_mode or not Path(target).expanduser().exists()):
+        target = m.group(1) or "."
+        line = int(m.group(2))
+        col = int(m.group(3)) if m.group(3) else None
+    return target, line, col
+
+
+def main() -> int:
+    editor = "cursor" if os.path.basename(sys.argv[0]) == "cursor" else "code"
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(f"Usage: {editor} [path] | {editor} -g <file[:line[:col]]>")
+        return 0
+
+    raw_target, line, col = parse_args(sys.argv[1:])
+    p = Path(raw_target).expanduser()
+    resolved = (Path.cwd() / p).resolve(strict=False) if not p.is_absolute() else p.resolve(strict=False)
+    try:
+        resolved.relative_to(ALLOWED_ROOT)
+    except ValueError:
+        print(f"{editor}: path must be inside {ALLOWED_ROOT}: {resolved}", file=sys.stderr)
+        return 1
+
+    target_type = "dir" if resolved.is_dir() else "file"
+    payload: dict = {
+        "action": "open_ide",
+        "editor": editor,
+        "target_type": target_type,
+        "remote_path": str(resolved),
+    }
+    if line is not None and target_type == "file":
+        payload["line"] = line
+        if col is not None:
+            payload["col"] = col
+
+    try:
+        res = send_request(payload)
+    except Exception as exc:
+        print(f"{editor}: {exc}", file=sys.stderr)
+        return 1
+
+    if not res.get("ok"):
+        print(f"{editor}: {res.get('error', 'unknown error')}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

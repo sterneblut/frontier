@@ -1,0 +1,57 @@
+{
+  "SessionStart": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python3 -I '/opt/frontier/owner-mechanisms/hooks/session_memory.py'",
+          "timeout": 30
+        }
+      ]
+    }
+  ],
+  "UserPromptSubmit": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python3 -I '/opt/frontier/owner-mechanisms/hooks/owner_prompt.py'",
+          "timeout": 30
+        }
+      ]
+    }
+  ],
+  "Stop": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python3 -I '/opt/frontier/owner-mechanisms/hooks/stop_chain.py'",
+          "timeout": 7200
+        }
+      ]
+    }
+  ],
+  "SubagentStart": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python3 -I '/opt/frontier/owner-mechanisms/hooks/session_memory.py'",
+          "timeout": 30
+        }
+      ]
+    }
+  ],
+  "SubagentStop": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python3 -I '/opt/frontier/owner-mechanisms/hooks/stop_gate.py'",
+          "timeout": 30
+        }
+      ]
+    }
+  ]
+}

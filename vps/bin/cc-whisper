@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Linux CPU voice transcription helper (`faster-whisper` int8) for Telegram Architect
+# and Mac-to-VPS CLI dictation (`frontier dictate` / Frontier.app).
+# Installed to /usr/local/bin/cc-whisper (root:root 0755).
+set -euo pipefail
+
+export HF_HOME="${HF_HOME:-/opt/frontier/whisper-cache}"
+QA_PY="/home/claude/.local/share/cc-qa-venv/bin/python"
+[[ -x "$QA_PY" ]] || QA_PY="python3"
+
+AUDIO=""
+MODEL="small"
+LANG_ARG=""
+PROMPT=""
+OUT_DIR=""
+OUT_NAME="voice"
+PRINT_STDOUT=0
+TMP_DIR=""
+trap '[[ -n "$TMP_DIR" ]] && rm -rf "$TMP_DIR"' EXIT
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model) MODEL="${2:?Missing --model}"; shift 2 ;;
+    --language) LANG_ARG="${2:?Missing --language}"; shift 2 ;;
+    --initial-prompt) PROMPT="${2:?Missing --initial-prompt}"; shift 2 ;;
+    --output-dir) OUT_DIR="${2:?Missing --output-dir}"; shift 2 ;;
+    --output-name) OUT_NAME="${2:?Missing --output-name}"; shift 2 ;;
+    --stdout) PRINT_STDOUT=1; shift ;;
+    --output-format|--verbose) shift 2 ;;
+    -)
+      AUDIO="-"
+      shift
+      ;;
+    *)
+      if [[ -z "$AUDIO" ]]; then
+        AUDIO="$1"
+      elif [[ -z "$LANG_ARG" && "$1" =~ ^[a-z]{2}$ ]]; then
+        LANG_ARG="$1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ "$AUDIO" == "-" ]]; then
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cc-whisper.XXXXXX")"
+  chmod 700 "$TMP_DIR"
+  AUDIO="$TMP_DIR/stdin.wav"
+  # Cap streamed audio at 100 MiB to prevent disk exhaustion
+  head -c 104857600 > "$AUDIO"
+fi
+
+[[ -n "$AUDIO" && -f "$AUDIO" ]] || { echo "cc-whisper: missing audio file" >&2; exit 2; }
+if [[ -z "$PROMPT" && "$PRINT_STDOUT" -eq 1 ]]; then
+  PROMPT="Claude Code, /goal, Git, TypeScript, Python, Bash, Linux, macOS, tmux, Docker"
+fi
+if [[ "$PRINT_STDOUT" -eq 0 ]]; then
+  if [[ -z "$OUT_DIR" ]]; then
+    PRINT_STDOUT=1
+  else
+    mkdir -p "$OUT_DIR"
+  fi
+fi
+
+"$QA_PY" - "$AUDIO" "$MODEL" "$LANG_ARG" "$PROMPT" "${OUT_DIR}/${OUT_NAME}.txt" "$PRINT_STDOUT" <<'PY'
+import os, subprocess, sys, tempfile
+import numpy as np
+from faster_whisper import WhisperModel
+
+audio, model_name, lang, prompt, out_path, print_stdout = sys.argv[1:7]
+if "/" in model_name and "mlx" in model_name:
+    model_name = "small"
+# Decode strictly local file (protocol_whitelist=file blocks SSRF/HLS/concat) and cap duration at 30 min
+pcm_bytes = subprocess.check_output(
+    [
+        "ffmpeg", "-nostdin", "-v", "error",
+        "-protocol_whitelist", "file",
+        "-i", audio,
+        "-t", "1800",
+        "-ar", "16000", "-ac", "1", "-f", "f32le", "-",
+    ],
+    stdin=subprocess.DEVNULL,
+)
+pcm = np.frombuffer(pcm_bytes, dtype=np.float32)
+offline = os.environ.get("HF_HUB_OFFLINE") == "1"
+model = WhisperModel(model_name, device="cpu", compute_type="int8", local_files_only=offline)
+segments, _ = model.transcribe(pcm, language=lang or None, initial_prompt=prompt or None, beam_size=3)
+text = " ".join(s.text.strip() for s in segments).strip()
+if print_stdout == "1":
+    print(text)
+else:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out_path) or ".", prefix=".whisper.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+        os.replace(tmp, out_path)
+    except Exception:
+        os.unlink(tmp)
+        raise
+PY

@@ -1,0 +1,8 @@
+[Unit]
+Description=Frontier cc-hygiene periodic perimeter check
+After=network-online.target nftables.service chrony.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cc-hygiene verify

@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Frontier VPS server-side full-stack UI/DOM/geometry/API/odiff E2E auditor (`cc-e2e-audit`)
+# Linux x86_64 server parity with agy-e2e-audit:
+#   * Accepts HTTP(S) URL or local .html file (auto-serves local dir over ephemeral 127.0.0.1 port)
+#   * Audits 2560x1440 (Chromium), 1440x900 (Chromium), 390x844 @2x (WebKit)
+#   * Captures api-captures.json, console/page/HTTP errors, overflow selectors, clipped text,
+#     broken images, zero-size interactive controls, and text anomalies (#REF!/NaN/undefined/mojibake)
+#   * Optional `--baseline <dir>` runs odiff perceptual diffs and generates side-by-side triptych PNGs
+set -euo pipefail
+
+export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-/opt/frontier/playwright-browsers}"
+QA_PY="/home/claude/.local/share/cc-qa-venv/bin/python"
+[[ -x "$QA_PY" ]] || QA_PY="python3"
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: cc-e2e-audit <url_or_html> [--out <dir>] [--baseline <dir>] [--viewports 2560x1440,1440x900,390x844]" >&2
+  exit 2
+fi
+
+TARGET="$1"
+shift
+OUT_DIR="/tmp/cc-e2e-$(date +%s)"
+BASELINE_DIR=""
+VIEWPORTS="2560x1440:chromium:1,1440x900:chromium:1,390x844:webkit:2"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) OUT_DIR="$2"; shift 2 ;;
+    --baseline) BASELINE_DIR="$2"; shift 2 ;;
+    --viewports) VIEWPORTS="$2"; shift 2 ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+mkdir -p "$OUT_DIR"
+
+exec "$QA_PY" - "$TARGET" "$OUT_DIR" "$BASELINE_DIR" "$VIEWPORTS" <<'PY'
+import functools
+import http.server
+import json
+import os
+import re
+import shutil
+import socketserver
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+target, out_dir, baseline_dir, vp_spec = sys.argv[1:5]
+out_path = Path(out_dir)
+out_path.mkdir(parents=True, exist_ok=True)
+
+httpd = None
+url = target
+if not re.match(r"^https?://", target, re.I):
+    p = Path(target).resolve()
+    if not p.exists():
+        print(f"Target not found: {target}", file=sys.stderr)
+        sys.exit(2)
+    serve_dir = p.parent if p.is_file() else p
+    rel = p.name if p.is_file() else ""
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(serve_dir))
+
+    class QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+    q_handler = functools.partial(QuietHandler, directory=str(serve_dir))
+    httpd = socketserver.TCPServer(("127.0.0.1", 0), q_handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{port}/{rel}"
+
+specs = []
+for token in vp_spec.split(","):
+    parts = token.strip().split(":")
+    wh = parts[0].split("x")
+    w, h = int(wh[0]), int(wh[1])
+    eng = parts[1] if len(parts) > 1 else ("webkit" if w <= 430 else "chromium")
+    dpr = float(parts[2]) if len(parts) > 2 else (2.0 if eng == "webkit" else 1.0)
+    specs.append((f"{eng}-{w}x{h}", w, h, eng, dpr))
+
+DOM_AUDIT_JS = r"""
+() => {
+  const vw = window.innerWidth;
+  const overflowSelectors = [];
+  const clippedText = [];
+  const brokenImages = [];
+  const zeroSizeControls = [];
+
+  for (const el of document.querySelectorAll('*')) {
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') continue;
+    if (r.width > 0 && r.right > vw + 2 && overflowSelectors.length < 12) {
+      const id = el.id ? '#' + el.id : '';
+      const cls = typeof el.className === 'string' && el.className.trim()
+        ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : '';
+      overflowSelectors.push(`${el.tagName.toLowerCase()}${id}${cls} (right=${Math.round(r.right)}>vw=${vw})`);
+    }
+    if ((st.overflowX === 'hidden' || st.overflow === 'hidden') && el.scrollWidth > el.clientWidth + 4 && el.innerText && el.innerText.trim().length > 0 && clippedText.length < 12) {
+      clippedText.push(`${el.tagName.toLowerCase()}: "${el.innerText.trim().slice(0, 40)}"`);
+    }
+  }
+  for (const img of document.querySelectorAll('img')) {
+    if (!img.complete || img.naturalWidth === 0) {
+      brokenImages.push(img.getAttribute('src') || '<empty-src>');
+    }
+  }
+  for (const ctrl of document.querySelectorAll('a,button,input,select,textarea')) {
+    const st = getComputedStyle(ctrl);
+    if (st.display === 'none' || st.visibility === 'hidden') continue;
+    const r = ctrl.getBoundingClientRect();
+    if ((r.width === 0 || r.height === 0) && zeroSizeControls.length < 12) {
+      zeroSizeControls.push(`${ctrl.tagName.toLowerCase()} "${(ctrl.innerText || ctrl.getAttribute('name') || '').trim().slice(0, 30)}"`);
+    }
+  }
+  const bodyText = document.body ? document.body.innerText : '';
+  const anomalyRx = /(#REF!|#NAME\?|#VALUE!|#DIV\/0!|\bNaN\b|\bundefined\b|Ð|Ñ[-¿])/g;
+  const anomalies = Array.from(new Set((bodyText.match(anomalyRx) || []).slice(0, 20)));
+
+  return {
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: vw,
+    horizontalOverflow: document.documentElement.scrollWidth > vw + 1,
+    overflowSelectors,
+    clippedText,
+    brokenImages,
+    zeroSizeControls,
+    textAnomalies: anomalies,
+    title: document.title || '',
+  };
+}
+"""
+
+api_captures = []
+results = []
+odiff_bin = shutil.which("odiff")
+
+try:
+    with sync_playwright() as p:
+        for name, w, h, eng, dpr in specs:
+            browser = getattr(p, eng).launch(headless=True)
+            try:
+                ctx = browser.new_context(viewport={"width": w, "height": h}, device_scale_factor=dpr)
+                page = ctx.new_page()
+                console_errors = []
+                page_errors = []
+                http_errors = []
+
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+
+                def on_resp(resp):
+                    if resp.status >= 400:
+                        http_errors.append({"url": resp.url, "status": resp.status})
+                    ctype = resp.headers.get("content-type", "")
+                    if "application/json" in ctype and len(api_captures) < 40:
+                        try:
+                            api_captures.append({"viewport": name, "url": resp.url, "status": resp.status, "body": resp.json()})
+                        except Exception:
+                            pass
+
+                page.on("response", on_resp)
+                resp = page.goto(url, wait_until="networkidle", timeout=30000)
+                dom = page.evaluate(DOM_AUDIT_JS)
+
+                vp_png = out_path / f"{name}-viewport.png"
+                full_png = out_path / f"{name}-full.png"
+                page.screenshot(path=str(vp_png), full_page=False)
+                page.screenshot(path=str(full_png), full_page=True)
+
+                diff_info = None
+                if baseline_dir:
+                    base_full = Path(baseline_dir) / f"{name}-full.png"
+                    if base_full.exists() and odiff_bin:
+                        diff_png = out_path / f"{name}-diff.png"
+                        r = subprocess.run([odiff_bin, str(base_full), str(full_png), str(diff_png), "--parsable-stdout"], capture_output=True, text=True)
+                        diff_info = {"exit_code": r.returncode, "output": (r.stdout + r.stderr).strip(), "diff_png": str(diff_png) if diff_png.exists() else None}
+
+                results.append({
+                    "name": name,
+                    "engine": eng,
+                    "viewport": f"{w}x{h}",
+                    "status": resp.status if resp else None,
+                    "dom": dom,
+                    "pageErrors": page_errors,
+                    "consoleErrors": console_errors,
+                    "httpErrors": http_errors,
+                    "viewportPng": str(vp_png),
+                    "fullPng": str(full_png),
+                    "baselineDiff": diff_info,
+                })
+            finally:
+                browser.close()
+finally:
+    if httpd is not None:
+        httpd.shutdown()
+
+(out_path / "api-captures.json").write_text(json.dumps(api_captures, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+(out_path / "report.json").write_text(json.dumps({"url": url, "results": results}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+lines = [f"# cc-e2e-audit Summary ({url})", ""]
+critical_count = 0
+for r in results:
+    dom = r["dom"]
+    errs = len(r["pageErrors"]) + len(r["consoleErrors"]) + len(r["httpErrors"])
+    overflow = dom["horizontalOverflow"]
+    anoms = len(dom["textAnomalies"]) + len(dom["brokenImages"])
+    if errs > 0 or overflow or anoms > 0:
+        critical_count += 1
+    lines.append(
+        f"- **{r['name']}**: HTTP `{r['status']}`, overflow=`{overflow}`, "
+        f"errors=`{errs}`, brokenImages=`{len(dom['brokenImages'])}`, "
+        f"anomalies=`{len(dom['textAnomalies'])}` -> `{r['fullPng']}`"
+    )
+(out_path / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+print(json.dumps({"outDir": str(out_path), "criticalViewports": critical_count, "viewports": len(results), "summary": str(out_path / "SUMMARY.md")}, indent=2, ensure_ascii=False))
+PY

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Frontier cc-hygiene verify every 5 minutes
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=5min
+Unit=cc-hygiene-monitor.service
+
+[Install]
+WantedBy=timers.target

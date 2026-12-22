@@ -1,0 +1,32 @@
+[Unit]
+Description=Frontier Architect 24/7 Telegram Control Host (User=claude via tg-proxy)
+After=network-online.target nftables.service sapfir-tg-proxy.service
+Wants=network-online.target sapfir-tg-proxy.service
+ConditionPathExists=/etc/architect-secrets/private/telegram-bot.token
+
+[Service]
+Type=simple
+User=claude
+Group=claude
+WorkingDirectory=/opt/frontier/architect-linux
+Environment=HOME=/home/claude
+Environment=ARCH_DATA=/home/claude/.architect
+Environment=ARCH_CONFIG=/home/claude/.architect/config.local.json
+Environment=ARCH_TG_API=http://127.0.0.1:47301
+Environment=ARCH_SECRETS_DIR=/etc/architect-secrets
+Environment=ARCH_VPS_PRESENCE_MODE=auto
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers
+Environment=HF_HOME=/opt/frontier/whisper-cache
+Environment=TZ=__EXPECTED_TZ__
+Environment=LANG=__VPS_LOCALE__
+Environment=PATH=/usr/local/bin:/home/claude/.local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/bun /opt/frontier/architect-linux/src/main.ts
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=78
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

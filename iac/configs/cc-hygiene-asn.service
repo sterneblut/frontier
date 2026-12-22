@@ -1,0 +1,7 @@
+[Unit]
+Description=Frontier weekly IP/ASN reputation watch
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cc-hygiene asn-watch

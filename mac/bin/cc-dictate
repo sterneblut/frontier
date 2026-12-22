@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Mac-to-VPS voice dictation via offline server faster-whisper (`cc-whisper`).
+# Records from Mac microphone (or transcribes --file <audio>), strips control bytes,
+# copies UTF-8 text to clipboard, and injects into the active attached remote tmux pane unless --no-paste.
+# Usage: cc-dictate [--lang <code>] [--file <audio>] [--no-paste]
+set -euo pipefail
+
+export PATH="$HOME/.frontier/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+TARGET_ENV="$HOME/.frontier/target.env"
+# shellcheck disable=SC1090
+[[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
+
+SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+LANG_CODE=""
+AUDIO_FILE=""
+PASTE_TMUX=1
+TMP_DIR=""
+REC_PID=""
+
+cleanup() {
+  if [[ -n "$REC_PID" ]]; then
+    kill -INT "$REC_PID" 2>/dev/null || true
+    wait "$REC_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --lang) LANG_CODE="${2:?Missing --lang}"; shift 2 ;;
+    --file) AUDIO_FILE="${2:?Missing --file}"; shift 2 ;;
+    --no-paste) PASTE_TMUX=0; shift ;;
+    -h|--help)
+      echo "Usage: frontier dictate [--lang <code>] [--file <audio>] [--no-paste]"
+      exit 0
+      ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -n "$LANG_CODE" && ! "$LANG_CODE" =~ ^[a-z]{2}$ ]]; then
+  echo "Invalid language code: $LANG_CODE (expected 2-letter ISO code like en or ru)" >&2
+  exit 2
+fi
+
+if [[ -z "$AUDIO_FILE" ]]; then
+  if [[ ! -t 0 ]]; then
+    echo "Interactive TTY required for microphone recording (or pass --file <audio>)." >&2
+    exit 2
+  fi
+  command -v ffmpeg >/dev/null 2>&1 || {
+    echo "ffmpeg is required for CLI microphone recording (brew install ffmpeg), or use Frontier.app menu bar dictation." >&2
+    exit 1
+  }
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frontier-dictate.XXXXXX")"
+  chmod 700 "$TMP_DIR"
+  AUDIO_FILE="$TMP_DIR/audio.wav"
+  echo "Recording from microphone (16 kHz mono WAV). Press Enter to stop and transcribe..." >&2
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    ffmpeg -nostdin -loglevel error -f avfoundation -i ":default" -ac 1 -ar 16000 -y "$AUDIO_FILE" &
+  else
+    ffmpeg -nostdin -loglevel error -f pulse -i default -ac 1 -ar 16000 -y "$AUDIO_FILE" &
+  fi
+  REC_PID=$!
+  IFS= read -r _ || true
+  kill -INT "$REC_PID" 2>/dev/null || true
+  wait "$REC_PID" 2>/dev/null || true
+  REC_PID=""
+fi
+
+[[ -s "$AUDIO_FILE" ]] || { echo "No audio recorded (empty file)." >&2; exit 1; }
+
+REMOTE_ARGS="--stdout -"
+if [[ -n "$LANG_CODE" ]]; then
+  REMOTE_ARGS="--language ${LANG_CODE} --stdout -"
+fi
+
+RAW_TEXT=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" \
+  "HF_HUB_OFFLINE=1 /usr/local/bin/cc-whisper ${REMOTE_ARGS}" < "$AUDIO_FILE")
+
+# Strip ASCII control / ESC bytes to prevent bracketed-paste breakout (`\x1b[201~`) in remote tmux
+TEXT=$(printf '%s' "$RAW_TEXT" | tr -d '\000-\037\177' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+
+if [[ -z "$TEXT" ]]; then
+  echo "No speech detected." >&2
+  exit 3
+fi
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  printf '%s' "$TEXT" | LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 /usr/bin/pbcopy
+elif [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-copy >/dev/null 2>&1; then
+  printf '%s' "$TEXT" | wl-copy
+elif command -v xclip >/dev/null 2>&1; then
+  printf '%s' "$TEXT" | xclip -selection clipboard
+fi
+
+if (( PASTE_TMUX == 1 )); then
+  PASTE_RES=$(printf '%s' "$TEXT" | ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" '
+    set -euo pipefail
+    TARGET=$(tmux list-clients -F "#{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$2}" || true)
+    if [[ -n "$TARGET" ]]; then
+      tmux load-buffer -b frontier_voice -
+      tmux paste-buffer -d -p -b frontier_voice -t "$TARGET"
+      echo "PASTED"
+    else
+      cat >/dev/null
+      echo "CLIPBOARD_ONLY"
+    fi
+  ' 2>/dev/null || echo "CLIPBOARD_ONLY")
+  if [[ "$PASTE_RES" != "PASTED" ]]; then
+    echo "(copied to clipboard; no attached tmux client found)" >&2
+  fi
+fi
+
+printf '%s\n' "$TEXT"

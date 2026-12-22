@@ -1,0 +1,86 @@
+name: ci
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install shellcheck, nftables, actionlint & hurl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck nftables
+          curl -4 -fsSL "https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash" | bash -s -- latest /tmp
+          sudo install -m 755 /tmp/actionlint /usr/local/bin/actionlint
+          if apt-cache show hurl >/dev/null 2>&1; then
+            sudo apt-get install -y -qq hurl
+          else
+            sudo apt-get install -y -qq libxml2 || true
+            HURL_TAG=$(curl -4 -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/Orange-OpenSource/hurl/releases/latest | awk -F/ '{print $NF}')
+            curl -4 -fsSL "https://github.com/Orange-OpenSource/hurl/releases/download/${HURL_TAG}/hurl-${HURL_TAG}-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/hurl.tar.gz
+            mkdir -p /tmp/hurl_ext && tar -xzf /tmp/hurl.tar.gz -C /tmp/hurl_ext
+            sudo install -m 755 "$(find /tmp/hurl_ext -type f -name hurl | head -n1)" /usr/local/bin/hurl
+          fi
+
+      - name: Lint GitHub workflows (actionlint) & ShellCheck
+        run: |
+          actionlint .github/workflows/*.yml
+          shellcheck -S warning \
+            bin/frontier \
+            iac/*.sh iac/configs/*.sh \
+            linux/setup-linux-client.sh \
+            mac/setup-mac.sh mac/app/build-apps.sh \
+            mac/bin/cc mac/bin/cc-auth-browser mac/bin/cc-dictate mac/bin/cc-smart-paste mac/bin/cc-mac-quarantine.sh \
+            mac/bin/cc-push-clip-image mac/bin/cc-push-drop-file \
+            vps/bin/pbpaste vps/bin/cc-visual-inspect vps/bin/cc-e2e-audit vps/bin/cc-whisper \
+            tests/verify_live_vps.sh
+
+      - name: Validate nftables IPv4 firewall ruleset syntax
+        run: sudo nft -c -f iac/configs/nftables.conf
+
+      - name: Python syntax & unit/security/race/hooks tests
+        run: |
+          python3 -m py_compile mac/bin/cc-mac-bridge.py mac/bin/cc-port-watcher.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py tests/contracts/run_hurl_contracts.py tests/check_repo_hygiene.py
+          python3 tests/test_stop_race.py
+          python3 tests/test_hygiene_and_bridge.py
+          python3 vps-stack/owner-mechanisms/tests/test_hooks.py
+
+      - name: Bun Linux Architect typecheck & unit tests (all files, isolated)
+        run: |
+          (cd vps-stack/architect-linux && bun install --frozen-lockfile && bun run check)
+          for f in tests/*.test.ts; do
+            bun test "$f" || exit 1
+          done
+          (cd vps-stack/architect-linux && for f in test/*.test.ts; do bun test "$f" || exit 1; done)
+
+      - name: Deterministic Hurl HTTP/API contract suite
+        run: python3 tests/contracts/run_hurl_contracts.py
+
+      - name: Validate Linux workstation client setup (dry-run)
+        run: |
+          TMP_HOME=$(mktemp -d)
+          HOME="$TMP_HOME" ./linux/setup-linux-client.sh --dry-run 203.0.113.10 DE Europe/Berlin
+          test -f "$TMP_HOME/.frontier/target.env"
+          test -f "$TMP_HOME/.config/systemd/user/frontier-mac-bridge.service"
+          test -f "$TMP_HOME/.config/systemd/user/frontier-vps-link.service"
+          test -f "$TMP_HOME/.config/systemd/user/frontier-port-watcher.service"
+          grep -q "ControlPath ~/.frontier/cm-%r@%h:%p" "$TMP_HOME/.ssh/config"
+          rm -rf "$TMP_HOME"
+
+      - name: Repository hygiene and secret scan
+        run: python3 tests/check_repo_hygiene.py

@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Pre-commit guard for Frontier.
+# Blocks secrets, private keys, local configs, hardcoded public IPs, personal /Users/<name> paths,
+# artifact links, hardware parochialism, AI-slop phrases, Co-Authored-By: Claude, and forbidden wording.
+
+staged=()
+while IFS= read -r -d '' f; do
+  staged+=("$f")
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+if (( ${#staged[@]} == 0 )); then
+  exit 0
+fi
+
+# 1. Block private/local paths, backups, local configs, and secret files
+for f in "${staged[@]}"; do
+  base="$(basename "$f")"
+  case "$f" in
+    *mac-quarantine-backup*|*vps-backups*|*config.local.json|*CLAUDE.local.md)
+      echo "BLOCKED: private/local path must not be tracked: $f" >&2
+      exit 1
+      ;;
+  esac
+  case "$base" in
+    *.secret|*.key|*.pem|*.p12|*.age|.env|.env.*|*.env|id_ed25519*|id_rsa*|cc-pasteboard)
+      if [[ "$base" != *.template ]]; then
+        echo "BLOCKED: secret, key, env, or compiled binary must not be tracked: $f" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+# 2. Stream text-only staged diffs into a temp file (avoids bash null-byte & SIGPIPE warnings on PDFs/images)
+TMP_ALL="$(mktemp /tmp/frontier-precommit-all.XXXXXX)"
+TMP_AUTH="$(mktemp /tmp/frontier-precommit-auth.XXXXXX)"
+trap 'rm -f "$TMP_ALL" "$TMP_AUTH"' EXIT
+
+git diff --cached -U0 -- . ':!.githooks/pre-commit' ':!.github/workflows/ci.yml' ':!tests/check_repo_hygiene.py' ':!tests/test_linux_architect.test.ts' ':!tests/contracts/run_hurl_contracts.py' ':!vps-stack/owner-mechanisms/tests/test_hooks.py' ':!vps-stack/architect-linux/test/*' ':!*.pdf' ':!*.png' ':!*.jpg' ':!*.jpeg' ':!*.webp' \
+  | grep -E '^\+[^+]' > "$TMP_ALL" || true
+
+if grep -qE '(sk-ant-[A-Za-z0-9_-]{10,}|sk-proj-[A-Za-z0-9_-]{10,}|AGE-SECRET-KEY-1[A-Z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}|BEGIN (OPENSSH |RSA |EC )?PRIVATE KEY)' "$TMP_ALL"; then
+  echo "BLOCKED: possible secret or credential detected in staged changes." >&2
+  exit 1
+fi
+
+if grep -qiE 'password\s*[:=]\s*["'\'']?[A-Za-z0-9!@#$%^&*_-]{8,}' "$TMP_ALL"; then
+  echo "BLOCKED: plaintext password assignment detected in staged changes." >&2
+  exit 1
+fi
+
+if grep -qiE '^\+\s*Co-Authored-By:.*Claude' "$TMP_ALL"; then
+  echo "BLOCKED: Co-Authored-By: Claude is forbidden in repository commits." >&2
+  exit 1
+fi
+
+if grep -qiE 'claude\.ai/artifact/' "$TMP_ALL"; then
+  echo "BLOCKED: private Claude artifact URL detected in staged changes." >&2
+  exit 1
+fi
+
+# 3. Structural scan on authored files: real /Users/<name> paths, non-RFC5737 public IPv4s, AI-slop, forbidden root
+authored=()
+for f in "${staged[@]}"; do
+  case "$f" in
+    vps-stack/*|.githooks/pre-commit|.github/workflows/ci.yml|tests/check_repo_hygiene.py|*.pdf|*.png|*.jpg|*.jpeg|*.webp) ;;
+    *) authored+=("$f") ;;
+  esac
+done
+
+if (( ${#authored[@]} > 0 )); then
+  git diff --cached -U0 -- "${authored[@]}" | grep -E '^\+[^+]' > "$TMP_AUTH" || true
+  python3 - "$TMP_AUTH" <<'PY'
+import ipaddress, pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore")
+for m in re.finditer(r'/Users/([A-Za-z0-9._-]+)/', text):
+    if m.group(1) not in {"you", "alice", "bob", "user", "x"}:
+        sys.exit(f"BLOCKED: personal macOS home path /Users/{m.group(1)}/ in staged changes.")
+ALLOWED_NETS = [
+    ipaddress.ip_network(n) for n in (
+        "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16",
+        "172.16.0.0/12", "192.0.2.0/24", "192.168.0.0/16",
+        "198.51.100.0/24", "203.0.113.0/24",
+    )
+]
+ALLOWED_IPS = {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112"}
+for m in re.finditer(r'(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9.])', text):
+    s = m.group(1)
+    try:
+        ip = ipaddress.ip_address(s)
+    except ValueError:
+        continue
+    if s in ALLOWED_IPS or any(ip in net for net in ALLOWED_NETS):
+        continue
+    sys.exit(f"BLOCKED: non-documentation public IPv4 {s} in staged changes (use RFC 5737 203.0.113.x / 198.51.100.x).")
+if re.search(r"mac\s*m[1-9]|macos\s*m[1-9]|\bsota\b|фронтирн|флагман|под ключ|золотой фонд|двухплоскост|однопробн|механическ[а-яё ]*сторож|retina\s+qr|поповер|ip\s+whiplash|в\s+этом\s+же\s+ходе", text, re.I):
+    sys.exit("BLOCKED: hardware parochialism or AI-slop phrase detected in staged authored files.")
+if re.search(r"г[оo]т[оo]в", text, re.I):
+    sys.exit("BLOCKED: forbidden Russian completion root detected in staged authored files.")
+PY
+fi
+
+# 4. Optional local-only personal blocklist (never committed to Git)
+if [[ -f "$HOME/.frontier/personal-blocklist.txt" ]]; then
+  if grep -qif "$HOME/.frontier/personal-blocklist.txt" "$TMP_ALL"; then
+    echo "BLOCKED: matched local ~/.frontier/personal-blocklist.txt entry." >&2
+    exit 1
+  fi
+fi
+
+exit 0

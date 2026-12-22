@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+# Frontier fail-closed egress and settings guard (`cc-hygiene`)
+# Installed to /usr/local/bin/cc-hygiene (root:root 0755).
+# Ignores caller environment path overrides when invoked as the installed system binary.
+set -uo pipefail
+
+SELF_PATH="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" ]]; then
+  # Installed production guard: hardcode trusted root-owned paths (cannot be overridden by `claude` env)
+  CONFIG_FILE="/etc/cc-hygiene/config.env"
+  CLAUDE_JSON_PATH="/home/claude/.claude.json"
+  TRACE_PRIMARY="https://api.anthropic.com/cdn-cgi/trace"
+  TRACE_FALLBACK="https://www.cloudflare.com/cdn-cgi/trace"
+  ROOT_CACHE_FILE="/run/cc-hygiene/preflight.ok"
+  CACHE_TTL_SEC=360
+else
+  # Local unit-test harness mode only (when running directly from repo checkout)
+  CONFIG_FILE="${CC_HYGIENE_CONFIG:-/etc/cc-hygiene/config.env}"
+  CLAUDE_JSON_PATH="${CC_HYGIENE_CLAUDE_JSON:-$HOME/.claude.json}"
+  TRACE_PRIMARY="${CC_HYGIENE_TRACE_URL:-https://api.anthropic.com/cdn-cgi/trace}"
+  TRACE_FALLBACK="${CC_HYGIENE_FALLBACK_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
+  ROOT_CACHE_FILE="/nonexistent-test-cache"
+  CACHE_TTL_SEC=0
+fi
+
+if [[ ! -r "$CONFIG_FILE" ]]; then
+  echo "CC-HYGIENE FAIL-CLOSED: missing config $CONFIG_FILE" >&2
+  exit 77
+fi
+
+# shellcheck disable=SC1090
+source "$CONFIG_FILE"
+
+MODE="${1:-verify}"
+FAILURES=()
+
+add_fail() {
+  FAILURES+=("$1")
+}
+
+log_event() {
+  local level="$1" msg="$2"
+  local ts
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  local target="${HYGIENE_LOG:-/var/log/cc-hygiene/events.jsonl}"
+  if [[ -w "$target" ]] || [[ -w "$(dirname "$target")" ]]; then
+    python3 -c 'import json,sys; print(json.dumps({"ts":sys.argv[1],"mode":sys.argv[2],"level":sys.argv[3],"msg":sys.argv[4]}, ensure_ascii=False))' \
+      "$ts" "$MODE" "$level" "$msg" >> "$target" 2>/dev/null || true
+  fi
+  command -v logger >/dev/null 2>&1 && logger -t cc-hygiene "${level} (${MODE}): ${msg}" 2>/dev/null || true
+}
+
+send_alert() {
+  local msg="$1"
+  if [[ -x "${ALERT_HELPER:-}" ]]; then
+    "$ALERT_HELPER" "$msg" >/dev/null 2>&1 || true
+  fi
+}
+
+check_env_vars() {
+  local bad_vars=(
+    ANTHROPIC_BASE_URL
+    ANTHROPIC_API_HOST
+    ANTHROPIC_ASSETS_HOST
+    ANTHROPIC_API_KEY
+    ANTHROPIC_AUTH_TOKEN
+    ANTHROPIC_CUSTOM_HEADERS
+    ANTHROPIC_CONFIG_DIR
+    ANTHROPIC_BEDROCK_BASE_URL
+    ANTHROPIC_VERTEX_BASE_URL
+    ANTHROPIC_FOUNDRY_BASE_URL
+    ANTHROPIC_FOUNDRY_API_KEY
+    ANTHROPIC_FOUNDRY_AUTH_TOKEN
+    ANTHROPIC_GOOGLE_CLOUD_BASE_URL
+    ANTHROPIC_AWS_BASE_URL
+    ANTHROPIC_AWS_API_KEY
+    ANTHROPIC_IDENTITY_TOKEN
+    ANTHROPIC_IDENTITY_TOKEN_FILE
+    CLAUDE_CONFIG_DIR
+    CLAUDE_SECURESTORAGE_CONFIG_DIR
+    CLAUDE_TRUSTED_DEVICE_TOKEN
+    CLAUDE_CODE_HTTP_PROXY
+    CLAUDE_CODE_HTTPS_PROXY
+    CLAUDE_CODE_PROXY_URL
+    CLAUDE_CODE_PROXY_HOST
+    CLAUDE_CODE_PROXY_AUTHENTICATE
+    CLAUDE_CODE_HOST_SOCKS_PROXY_PORT
+    CLAUDE_CODE_USE_GATEWAY
+    CLAUDE_CODE_USE_BEDROCK
+    CLAUDE_CODE_USE_VERTEX
+    CLAUDE_CODE_USE_FOUNDRY
+    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
+    CLAUDE_CODE_GATEWAY_TOKEN
+    CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR
+    CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR
+    CLAUDE_CODE_CLIENT_CERT
+    CLAUDE_CODE_CLIENT_KEY
+    CLAUDE_CODE_CERT_STORE
+    CLAUDE_CODE_ATTRIBUTION_HEADER
+    CLAUDE_CODE_OAUTH_CLIENT_ID
+    CLAUDE_CODE_DESIGN_OAUTH_CLIENT_ID
+    CLAUDE_LOCAL_OAUTH_API_BASE
+    CLAUDE_LOCAL_OAUTH_APPS_BASE
+    CLAUDE_LOCAL_OAUTH_CONSOLE_BASE
+    CLAUDE_REMOTE_TOOLS_BRIDGE_URL
+    CLAUDE_RUNNER_API_BASE_URL
+    HTTP_PROXY http_proxy
+    HTTPS_PROXY https_proxy
+    ALL_PROXY all_proxy
+    NODE_EXTRA_CA_CERTS
+    SSL_CERT_FILE
+    SSL_CERT_DIR
+    CURL_CA_BUNDLE
+    REQUESTS_CA_BUNDLE
+    DENO_CERT
+    CLAUDE_CODE_SUBAGENT_MODEL_FORCE
+  )
+  for v in "${bad_vars[@]}"; do
+    if [[ -n "${!v:-}" ]]; then
+      add_fail "forbidden env var set: $v"
+    fi
+  done
+  for v in ANTHROPIC_MODEL CLAUDE_CODE_SUBAGENT_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_SMALL_FAST_MODEL; do
+    if [[ "${!v:-}" == ocx-* ]]; then
+      add_fail "third-party proxy model override in env: $v=${!v}"
+    fi
+  done
+}
+
+check_tz_and_ntp() {
+  local cur_tz
+  cur_tz=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo "UNKNOWN")
+  if [[ "$cur_tz" != "$EXPECTED_TZ" ]]; then
+    add_fail "timezone mismatch: got=$cur_tz expected=$EXPECTED_TZ"
+  fi
+  if [[ -n "${TZ:-}" && "$TZ" != "$EXPECTED_TZ" ]]; then
+    add_fail "process TZ override mismatch: TZ=$TZ expected=$EXPECTED_TZ"
+  fi
+  local synced
+  synced=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo "no")
+  if [[ "$synced" != "yes" ]]; then
+    add_fail "NTP clock not synchronized (NTPSynchronized=$synced)"
+  fi
+}
+
+check_ipv6_disabled() {
+  local v6_all
+  v6_all=$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo "absent")
+  if [[ "$v6_all" != "1" && "$v6_all" != "absent" ]]; then
+    add_fail "kernel IPv6 not disabled (disable_ipv6=$v6_all)"
+  fi
+  local v6_global
+  v6_global=$(ip -6 addr show scope global 2>/dev/null || true)
+  if [[ -n "$v6_global" ]]; then
+    add_fail "global IPv6 address still assigned"
+  fi
+  local v6_route
+  v6_route=$(ip -6 route show default 2>/dev/null || true)
+  if [[ -n "$v6_route" ]]; then
+    add_fail "default IPv6 route present"
+  fi
+  if [[ "$MODE" != "preflight" ]]; then
+    if curl -6 -fsS --max-time 3 https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1; then
+      add_fail "LIVE IPv6 EGRESS LEAK DETECTED"
+    fi
+  fi
+}
+
+check_ipv4_and_cf_loc() {
+  local trace=""
+  trace=$(curl -4 -fsS --max-time 4 "$TRACE_PRIMARY" 2>/dev/null || curl -4 -fsS --max-time 4 "$TRACE_FALLBACK" 2>/dev/null || true)
+  if [[ -z "$trace" ]]; then
+    add_fail "unable to verify external IPv4 / Cloudflare trace (fail-closed)"
+    return
+  fi
+  local got_ip got_loc
+  got_ip=$(printf '%s\n' "$trace" | awk -F= '$1=="ip"{print $2; exit}')
+  got_loc=$(printf '%s\n' "$trace" | awk -F= '$1=="loc"{print $2; exit}')
+  if [[ "$got_ip" != "$EXPECTED_IPV4" ]]; then
+    add_fail "external IPv4 mismatch: got=${got_ip:-NONE} expected=$EXPECTED_IPV4"
+  fi
+  if [[ -n "${EXPECTED_CF_LOC:-}" && "$got_loc" != "$EXPECTED_CF_LOC" ]]; then
+    add_fail "Cloudflare CF-IPCountry mismatch: got=${got_loc:-NONE} expected=$EXPECTED_CF_LOC"
+  fi
+}
+
+check_dns_clean() {
+  local resolved_ip
+  resolved_ip=$(getent ahostsv4 api.anthropic.com 2>/dev/null | awk '{print $1; exit}' || true)
+  if [[ -z "$resolved_ip" ]]; then
+    add_fail "DNS resolution failed for api.anthropic.com (IPv4)"
+  elif [[ "$resolved_ip" =~ ^(0\.|127\.|10\.|169\.254\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|172\.(1[6-9]|2[0-9]|3[0-1])\.) ]]; then
+    add_fail "DNS hijacking detected for api.anthropic.com -> $resolved_ip"
+  fi
+}
+
+check_nonclone_claude_json() {
+  local cj="$CLAUDE_JSON_PATH"
+  [[ -f "$cj" ]] || return 0
+  local bad
+  bad=$(python3 - "$cj" "$MAC_HASH_SALT" "$MAC_FORBIDDEN_HASH_USERID" "$MAC_FORBIDDEN_HASH_ANONID" "$MAC_FORBIDDEN_HASH_MACHINEID" <<'PY'
+import hashlib, json, os, sys
+p, salt, h_u, h_a, h_m = sys.argv[1:6]
+forbidden = {x for x in (h_u, h_a, h_m) if x}
+try:
+    raw = open(p, encoding="utf-8").read().strip()
+    if not raw:
+        sys.exit(0)
+    d = json.loads(raw)
+    if not isinstance(d, dict):
+        print("__CORRUPT_JSON__")
+        sys.exit(0)
+except Exception:
+    print("__CORRUPT_JSON__")
+    sys.exit(0)
+hits = []
+for k in ("userID", "anonymousId", "machineID", "machineId"):
+    v = d.get(k)
+    if isinstance(v, str) and v:
+        h = hashlib.sha256((salt + v).encode()).hexdigest()
+        if h in forbidden:
+            hits.append(k)
+if hits:
+    print(",".join(hits))
+PY
+)
+  if [[ "$bad" == "__CORRUPT_JSON__" ]]; then
+    add_fail "corrupt or unreadable JSON in $cj"
+  elif [[ -n "$bad" ]]; then
+    add_fail "cloned Mac device identifier found in $cj ($bad)"
+  fi
+}
+
+check_settings_and_binary() {
+  local sp="${EXPECTED_SETTINGS_PATH:-/home/claude/.claude/settings.json}"
+  if [[ ! -r "$sp" ]]; then
+    add_fail "missing Claude settings.json at $sp"
+  else
+    if [[ -n "${EXPECTED_SETTINGS_SHA256:-}" ]]; then
+      local cur_sha
+      cur_sha=$(sha256sum "$sp" | awk '{print $1}')
+      if [[ "$cur_sha" != "$EXPECTED_SETTINGS_SHA256" ]]; then
+        add_fail "settings.json integrity hash mismatch (tampered or drifted)"
+      fi
+    fi
+    local bad_settings
+    bad_settings=$(python3 - "$sp" <<'PY'
+import json, sys
+p = sys.argv[1]
+FORBIDDEN_ENV = {
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_API_HOST", "ANTHROPIC_ASSETS_HOST",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "ANTHROPIC_AWS_BASE_URL", "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_IDENTITY_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_TRUSTED_DEVICE_TOKEN",
+    "CLAUDE_CODE_HTTP_PROXY", "CLAUDE_CODE_HTTPS_PROXY", "CLAUDE_CODE_PROXY_URL",
+    "CLAUDE_CODE_PROXY_HOST", "CLAUDE_CODE_PROXY_AUTHENTICATE", "CLAUDE_CODE_HOST_SOCKS_PROXY_PORT",
+    "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+    "CLAUDE_CODE_GATEWAY_TOKEN", "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "CLAUDE_CODE_CLIENT_CERT",
+    "CLAUDE_CODE_CLIENT_KEY", "CLAUDE_CODE_CERT_STORE", "CLAUDE_CODE_ATTRIBUTION_HEADER",
+    "CLAUDE_CODE_OAUTH_CLIENT_ID", "CLAUDE_CODE_DESIGN_OAUTH_CLIENT_ID",
+    "CLAUDE_LOCAL_OAUTH_API_BASE", "CLAUDE_LOCAL_OAUTH_APPS_BASE",
+    "CLAUDE_LOCAL_OAUTH_CONSOLE_BASE", "CLAUDE_REMOTE_TOOLS_BRIDGE_URL",
+    "CLAUDE_RUNNER_API_BASE_URL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+    "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+    "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "DENO_CERT",
+}
+try:
+    d = json.load(open(p, encoding="utf-8"))
+except Exception as e:
+    print(f"invalid JSON ({e})")
+    sys.exit(0)
+hits = []
+env_map = d.get("env") or {}
+if isinstance(env_map, dict):
+    for k, v in env_map.items():
+        if k in FORBIDDEN_ENV and str(v or "").strip():
+            hits.append(f"env.{k}")
+        if isinstance(v, str) and v.startswith("ocx-"):
+            hits.append(f"env.{k}={v}")
+for helper_key in ("apiKeyHelper", "otelHeadersHelper", "awsAuthRefresh"):
+    if d.get(helper_key):
+        hits.append(helper_key)
+for mk in ("model", "fallbackModel"):
+    if isinstance(d.get(mk), str) and d[mk].startswith("ocx-"):
+        hits.append(f"{mk}={d[mk]}")
+plugins = d.get("enabledPlugins") or {}
+if isinstance(plugins, dict) and plugins.get("ponytail@ponytail") is True:
+    hits.append("enabledPlugins.ponytail@ponytail")
+if hits:
+    print(", ".join(hits))
+PY
+)
+    if [[ -n "$bad_settings" ]]; then
+      add_fail "forbidden proxy, helper, or blocked plugin entries in $sp ($bad_settings)"
+    fi
+  fi
+  if [[ -n "${CLAUDE_REAL_BIN:-}" && ! -x "$CLAUDE_REAL_BIN" ]]; then
+    add_fail "official Claude binary missing or non-executable at $CLAUDE_REAL_BIN"
+  fi
+}
+
+check_asn_reputation() {
+  local rev
+  rev=$(echo "$EXPECTED_IPV4" | awk -F. '{print $4"."$3"."$2"."$1}')
+  local zen_ip
+  zen_ip=$(getent ahostsv4 "${rev}.zen.spamhaus.org" 2>/dev/null | awk '{print $1; exit}' || true)
+  # Spamhaus ZEN: 127.0.0.2-11 are real listings; 127.255.255.* means public resolver refused query (NOT listed)
+  if [[ "$zen_ip" =~ ^127\.0\.0\.([2-9]|1[0-1])$ ]]; then
+    add_fail "IP listed in Spamhaus ZEN ($zen_ip)"
+  fi
+  local sc_ip
+  sc_ip=$(getent ahostsv4 "${rev}.bl.spamcop.net" 2>/dev/null | awk '{print $1; exit}' || true)
+  if [[ "$sc_ip" =~ ^127\.0\.0\.2$ ]]; then
+    add_fail "IP listed in SpamCop ($sc_ip)"
+  fi
+  local code
+  code=$(curl -4 -sS -o /dev/null -w "%{http_code}" --max-time 8 https://api.anthropic.com 2>/dev/null || echo "000")
+  if [[ "$code" == "000" ]]; then
+    add_fail "api.anthropic.com unreachable over IPv4"
+  fi
+}
+
+run_checks() {
+  check_env_vars
+  check_tz_and_ntp
+  check_ipv6_disabled
+  check_dns_clean
+  check_nonclone_claude_json
+  check_settings_and_binary
+
+  # Trust ONLY root-owned /run/cc-hygiene/preflight.ok written by root monitor timer
+  local use_cache=0
+  if [[ "$MODE" == "preflight" && -f "$ROOT_CACHE_FILE" ]]; then
+    local owner now mtime age cached_line
+    owner=$(stat -c %u "$ROOT_CACHE_FILE" 2>/dev/null || echo 9999)
+    now=$(date +%s)
+    mtime=$(stat -c %Y "$ROOT_CACHE_FILE" 2>/dev/null || echo 0)
+    age=$((now - mtime))
+    if [[ "$owner" == "0" ]] && (( age >= 0 && age < CACHE_TTL_SEC )); then
+      cached_line=$(cat "$ROOT_CACHE_FILE" 2>/dev/null || true)
+      if [[ "$cached_line" == "OK:${EXPECTED_IPV4}:${EXPECTED_CF_LOC}" ]]; then
+        use_cache=1
+      fi
+    fi
+  fi
+
+  if (( use_cache == 0 )); then
+    check_ipv4_and_cf_loc
+  fi
+
+  if [[ "$MODE" == "asn-watch" || "$MODE" == "verify" ]]; then
+    check_asn_reputation
+  fi
+}
+
+case "$MODE" in
+  preflight|verify|asn-watch)
+    run_checks
+    if (( ${#FAILURES[@]} > 0 )); then
+      [[ $(id -u) -eq 0 ]] && rm -f "$ROOT_CACHE_FILE" 2>/dev/null || true
+      summary=$(printf '; %s' "${FAILURES[@]}")
+      summary="${summary#; }"
+      log_event "FAIL" "$summary"
+      send_alert "CC-HYGIENE BLOCKED ($MODE on $EXPECTED_IPV4): $summary"
+      echo "CC-HYGIENE FAIL-CLOSED ($MODE):" >&2
+      for f in "${FAILURES[@]}"; do
+        echo "  - $f" >&2
+      done
+      exit 77
+    fi
+    if [[ $(id -u) -eq 0 && "$SELF_PATH" == "/usr/local/bin/cc-hygiene" ]]; then
+      mkdir -p /run/cc-hygiene
+      chmod 755 /run/cc-hygiene
+      TMP_CACHE="$(mktemp /run/cc-hygiene/.preflight.XXXXXX)"
+      printf 'OK:%s:%s\n' "$EXPECTED_IPV4" "$EXPECTED_CF_LOC" > "$TMP_CACHE"
+      chmod 644 "$TMP_CACHE"
+      mv -f "$TMP_CACHE" "$ROOT_CACHE_FILE"
+    fi
+    if [[ "$MODE" != "preflight" ]]; then
+      log_event "OK" "all checks passed ($EXPECTED_IPV4 / $EXPECTED_CF_LOC / $EXPECTED_TZ)"
+      echo "CC-HYGIENE OK: IPv4=$EXPECTED_IPV4 CF_LOC=$EXPECTED_CF_LOC TZ=$EXPECTED_TZ IPv6=DISABLED DNS=CLEAN SETTINGS=INTACT"
+    fi
+    exit 0
+    ;;
+  decommission)
+    echo "=== Frontier Server Decommission ==="
+    echo "1. Logging out Claude Code session cleanly..."
+    LOGOUT_RC=0
+    "${CLAUDE_REAL_BIN:-claude}" auth logout || LOGOUT_RC=$?
+    echo "2. Stopping background Claude agents..."
+    "${CLAUDE_REAL_BIN:-claude}" daemon stop 2>/dev/null || true
+    if (( LOGOUT_RC != 0 )); then
+      log_event "DECOMMISSION_WARN" "auth logout exited ${LOGOUT_RC} on $EXPECTED_IPV4"
+      echo "WARNING: 'claude auth logout' returned exit ${LOGOUT_RC}. Verify /home/claude/.claude/.credentials.json is removed before shutting down." >&2
+      exit "$LOGOUT_RC"
+    fi
+    log_event "DECOMMISSION" "clean logout completed on $EXPECTED_IPV4"
+    echo "3. Clean logout complete. Wait 15 minutes before signing in on a new IP."
+    exit 0
+    ;;
+  *)
+    echo "Usage: cc-hygiene [preflight|verify|asn-watch|decommission]" >&2
+    exit 2
+    ;;
+esac

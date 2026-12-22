@@ -1,0 +1,37 @@
+# Local instance configs & overrides
+config.local.json
+*.local.json
+CLAUDE.local.md
+
+# Local caches, runtime artifacts, staging scratch
+.remote-open-cache/
+.inbox/
+.playwright-cli/
+.mutagen-probe*
+scratch/
+node_modules/
+__pycache__/
+*.pyc
+*.stats.csv
+mac/bin/cc-pasteboard
+.venv/
+.DS_Store
+
+# Secrets, keys, credentials, encrypted backups
+*.secret
+*.key
+*.pem
+*.p12
+*.age
+*.env
+!iac/configs/*.template
+.env
+.env.*
+*credentials*
+*token*
+id_ed25519*
+id_rsa*
+mac-quarantine-backup/
+vps-backups/
+state/
+logs/

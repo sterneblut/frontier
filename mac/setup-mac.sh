@@ -1,0 +1,409 @@
+#!/usr/bin/env bash
+# Frontier macOS client setup (works on both Apple Silicon and Intel Macs).
+# Usage: ./mac/setup-mac.sh <vps_ip> [cf_country_code] [iana_timezone]
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# Preserve caller-supplied env overrides before sourcing ~/.frontier/target.env
+CLI_ADMIN_USER="${FRONTIER_ADMIN_USER:-}"
+CLI_SSH_KEY="${FRONTIER_SSH_KEY:-}"
+
+TARGET_ENV="$HOME/.frontier/target.env"
+# shellcheck disable=SC1090
+[[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
+
+VPS_IP="${1:-${CC_EXPECTED_IPV4:-}}"
+EXPECTED_CF_LOC="${2:-${CC_EXPECTED_CF_LOC:-VPS}}"
+EXPECTED_TZ="${3:-${CC_EXPECTED_TZ:-UTC}}"
+ADMIN_USER="${CLI_ADMIN_USER:-${FRONTIER_ADMIN_USER:-ubuntu}}"
+SSH_KEY="${CLI_SSH_KEY:-${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}}"
+
+if [[ -z "$VPS_IP" ]]; then
+  echo "Usage: $0 <vps_ip> [cf_country_code] [iana_timezone]" >&2
+  exit 2
+fi
+[[ "$VPS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid IPv4: $VPS_IP" >&2; exit 2; }
+[[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid admin user: $ADMIN_USER" >&2; exit 2; }
+
+command -v swiftc >/dev/null 2>&1 || {
+  echo "ERROR: Xcode Command Line Tools (swiftc) not found. Install with: xcode-select --install" >&2
+  exit 1
+}
+
+chmod +x "$REPO_ROOT/bin/frontier" "$SCRIPT_DIR"/bin/* "$SCRIPT_DIR"/app/build-apps.sh
+
+# 1. Symlink CLI for terminal use AND install TCC-safe copies into ~/.frontier/{bin,docs,completions} for LaunchAgents/Frontier.app
+mkdir -p "$HOME/.local/bin" "$HOME/.frontier" "$HOME/.frontier/bin" "$HOME/.frontier/docs" "$HOME/.frontier/completions" "$HOME/.config/wezterm" "$HOME/.config/ghostty" "$HOME/.ssh" "$HOME/Library/LaunchAgents"
+chmod 700 "$HOME/.frontier" "$HOME/.ssh"
+
+ln -sf "$REPO_ROOT/bin/frontier" "$HOME/.local/bin/frontier"
+install -m 755 "$REPO_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
+"$REPO_ROOT/bin/frontier" completion zsh > "$HOME/.frontier/completions/_frontier" 2>/dev/null || true
+"$REPO_ROOT/bin/frontier" completion bash > "$HOME/.frontier/completions/frontier.bash" 2>/dev/null || true
+for f in cc cc-auth-browser cc-dictate cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
+  ln -sf "$SCRIPT_DIR/bin/$f" "$HOME/.local/bin/$f"
+  install -m 755 "$SCRIPT_DIR/bin/$f" "$HOME/.frontier/bin/$f"
+done
+install -m 755 "$REPO_ROOT/iac/backup-logs.sh" "$HOME/.frontier/bin/cc-backup-logs"
+ln -sf "$SCRIPT_DIR/bin/cc-mac-quarantine.sh" "$HOME/.local/bin/cc-mac-quarantine"
+for pdf in cheatsheet.pdf cheatsheet.ru.pdf; do
+  if [[ -f "$REPO_ROOT/docs/$pdf" ]]; then
+    install -m 644 "$REPO_ROOT/docs/$pdf" "$HOME/.frontier/docs/$pdf"
+  fi
+done
+
+DOMAIN="gui/$(id -u)"
+launchctl bootout "$DOMAIN/com.frontier.menubar" 2>/dev/null || true
+"$SCRIPT_DIR/app/build-apps.sh"
+if [[ -w /Applications && -x /Applications/Frontier.app/Contents/MacOS/Frontier ]]; then
+  APP_BIN="/Applications/Frontier.app/Contents/MacOS/Frontier"
+elif [[ -x "$HOME/Applications/Frontier.app/Contents/MacOS/Frontier" ]]; then
+  APP_BIN="$HOME/Applications/Frontier.app/Contents/MacOS/Frontier"
+else
+  APP_BIN="/Applications/Frontier.app/Contents/MacOS/Frontier"
+fi
+
+# 2. Merge target parameters safely into ~/.frontier/target.env (atomic 0600, shlex-quoted)
+python3 - "$TARGET_ENV" "$VPS_IP" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$REPO_ROOT" "$ADMIN_USER" "$SSH_KEY" <<'PY'
+import os, shlex, sys, tempfile
+path, ip, loc, tz, repo, admin, key = sys.argv[1:8]
+updates = {
+    "CC_EXPECTED_IPV4": ip,
+    "CC_EXPECTED_CF_LOC": loc,
+    "CC_EXPECTED_TZ": tz,
+    "FRONTIER_REPO_PATH": repo,
+    "FRONTIER_ADMIN_USER": admin,
+    "FRONTIER_SSH_KEY": key,
+}
+for k, v in updates.items():
+    if "\n" in v or "\r" in v:
+        sys.exit(f"Invalid newline in {k}")
+lines = []
+seen = set()
+if os.path.exists(path):
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            key_name = line.split("=", 1)[0].strip() if "=" in line else ""
+            if key_name in updates:
+                lines.append(f"{key_name}={shlex.quote(updates[key_name])}\n")
+                seen.add(key_name)
+            else:
+                lines.append(line)
+for k, v in updates.items():
+    if k not in seen:
+        lines.append(f"{k}={shlex.quote(v)}\n")
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".target.env.")
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    os.replace(tmp, path)
+except Exception:
+    os.unlink(tmp)
+    raise
+PY
+
+# 3. Render WezTerm and Ghostty configs safely (never overwrite an existing non-Frontier user config)
+mkdir -p "$HOME/.frontier/configs"
+python3 - "$SCRIPT_DIR/configs/wezterm.lua" "$HOME/.frontier/configs/wezterm.lua" "$VPS_IP" "$EXPECTED_CF_LOC" "$SSH_KEY" <<'PY'
+import sys
+src, dst, ip, loc, key = sys.argv[1:6]
+txt = open(src, encoding="utf-8").read()
+txt = txt.replace("__VPS_IP__", ip).replace("__CF_LOC__", loc).replace("__SSH_KEY__", key)
+open(dst, "w", encoding="utf-8").write(txt)
+PY
+WEZ_DST="$HOME/.config/wezterm/wezterm.lua"
+if [[ ! -f "$WEZ_DST" ]] || grep -q 'managed-by: frontier' "$WEZ_DST" 2>/dev/null; then
+  cp "$HOME/.frontier/configs/wezterm.lua" "$WEZ_DST"
+fi
+
+python3 - "$SCRIPT_DIR/configs/ghostty.config" "$HOME/.frontier/configs/ghostty.config" "$HOME" "$EXPECTED_CF_LOC" <<'PY'
+import sys
+src, dst, home_dir, loc = sys.argv[1:5]
+txt = open(src, encoding="utf-8").read()
+txt = txt.replace("__HOME__", home_dir).replace("__CF_LOC__", loc)
+open(dst, "w", encoding="utf-8").write(txt)
+PY
+GHOSTTY_DST="$HOME/.config/ghostty/config"
+if [[ ! -f "$GHOSTTY_DST" ]] || grep -q 'managed-by: frontier' "$GHOSTTY_DST" 2>/dev/null; then
+  cp "$HOME/.frontier/configs/ghostty.config" "$GHOSTTY_DST"
+fi
+
+# 4. Pin VPS Ed25519 host key into ~/.frontier/known_hosts (preserve existing pin unless FRONTIER_REFRESH_HOST_KEY=1)
+KNOWN_HOSTS="$HOME/.frontier/known_hosts"
+touch "$KNOWN_HOSTS" && chmod 600 "$KNOWN_HOSTS"
+if [[ "${FRONTIER_REFRESH_HOST_KEY:-0}" == "1" ]] || ! ssh-keygen -F "$VPS_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1; then
+  SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null || true)
+  if [[ -n "$SCANNED_KEY" ]]; then
+    ssh-keygen -R "$VPS_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1 || true
+    printf '%s\n' "$SCANNED_KEY" >> "$KNOWN_HOSTS"
+  fi
+fi
+
+SSH_CFG="$HOME/.ssh/config"
+touch "$SSH_CFG" && chmod 600 "$SSH_CFG"
+python3 - "$SSH_CFG" "$VPS_IP" "$SSH_KEY" "$KNOWN_HOSTS" "$ADMIN_USER" <<'PY'
+import re, sys
+cfg_path, ip, key, kh, admin = sys.argv[1:6]
+text = open(cfg_path, encoding="utf-8").read()
+block = f"""# >>> FRONTIER VPS START >>>
+Host frontier-vps
+    HostName {ip}
+    User claude
+    IdentityFile {key}
+    IdentitiesOnly yes
+    UserKnownHostsFile {kh}
+    StrictHostKeyChecking yes
+    ForwardAgent no
+    AddressFamily inet
+    ControlMaster auto
+    ControlPath ~/.frontier/cm-%r@%h:%p
+    ControlPersist 24h
+    ServerAliveInterval 10
+    ServerAliveCountMax 3
+    TCPKeepAlive yes
+    IPQoS ef
+
+Host frontier-vps-admin
+    HostName {ip}
+    User {admin}
+    IdentityFile {key}
+    IdentitiesOnly yes
+    UserKnownHostsFile {kh}
+    StrictHostKeyChecking yes
+    ForwardAgent no
+    AddressFamily inet
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
+    IPQoS ef
+# <<< FRONTIER VPS END <<<
+"""
+pattern = re.compile(r"# >>> FRONTIER VPS START >>>.*?# <<< FRONTIER VPS END <<<\n?", re.S)
+if pattern.search(text):
+    text = pattern.sub(block, text)
+else:
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += "\n" + block
+open(cfg_path, "w", encoding="utf-8").write(text)
+PY
+
+CLAUDE_UID=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no frontier-vps 'id -u' 2>/dev/null || echo "1001")
+LAUNCH_PATH="${HOME}/.frontier/bin:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+# 5. LaunchAgent 1: Push-only client bridge daemon
+BRIDGE_PLIST="$HOME/Library/LaunchAgents/com.frontier.mac-bridge.plist"
+cat > "$BRIDGE_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.frontier.mac-bridge</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string>
+    <string>${HOME}/.frontier/bin/cc-mac-bridge.py</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>${LAUNCH_PATH}</string>
+    <key>HOME</key><string>${HOME}</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>${HOME}/.frontier/mac-bridge.out.log</string>
+  <key>StandardErrorPath</key><string>${HOME}/.frontier/mac-bridge.err.log</string>
+</dict></plist>
+PLIST
+
+# 6. LaunchAgent 2: Direct-SSH reverse bridge + SOCKS5 127.0.0.1:10880
+LINK_PLIST="$HOME/Library/LaunchAgents/com.frontier.vps-link.plist"
+cat > "$LINK_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.frontier.vps-link</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/ssh</string>
+    <string>-N</string>
+    <string>-o</string><string>BatchMode=yes</string>
+    <string>-o</string><string>ControlMaster=no</string>
+    <string>-o</string><string>ControlPath=none</string>
+    <string>-o</string><string>ServerAliveInterval=10</string>
+    <string>-o</string><string>ServerAliveCountMax=3</string>
+    <string>-o</string><string>ExitOnForwardFailure=yes</string>
+    <string>-R</string><string>/run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock</string>
+    <string>-D</string><string>127.0.0.1:10880</string>
+    <string>frontier-vps</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>${LAUNCH_PATH}</string>
+    <key>HOME</key><string>${HOME}</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>3</integer>
+  <key>StandardOutPath</key><string>${HOME}/.frontier/vps-link.out.log</string>
+  <key>StandardErrorPath</key><string>${HOME}/.frontier/vps-link.err.log</string>
+</dict></plist>
+PLIST
+
+# 7. LaunchAgent 3: Status probe & automatic localhost port forwarder
+PORT_PLIST="$HOME/Library/LaunchAgents/com.frontier.port-watcher.plist"
+cat > "$PORT_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.frontier.port-watcher</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string>
+    <string>${HOME}/.frontier/bin/cc-port-watcher.py</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>${LAUNCH_PATH}</string>
+    <key>HOME</key><string>${HOME}</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>${HOME}/.frontier/port-watcher.out.log</string>
+  <key>StandardErrorPath</key><string>${HOME}/.frontier/port-watcher.err.log</string>
+</dict></plist>
+PLIST
+
+# 8. LaunchAgent 4: Menu Bar App (Frontier.app, LSUIElement=true)
+MENU_PLIST="$HOME/Library/LaunchAgents/com.frontier.menubar.plist"
+cat > "$MENU_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.frontier.menubar</string>
+  <key>ProgramArguments</key><array>
+    <string>${APP_BIN}</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>${LAUNCH_PATH}</string>
+    <key>HOME</key><string>${HOME}</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>${HOME}/.frontier/menubar.out.log</string>
+  <key>StandardErrorPath</key><string>${HOME}/.frontier/menubar.err.log</string>
+</dict></plist>
+PLIST
+
+launchctl bootout "$DOMAIN/com.frontier.mac-bridge" 2>/dev/null || true
+launchctl bootstrap "$DOMAIN" "$BRIDGE_PLIST"
+
+VPS_REACHABLE=0
+if ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no frontier-vps true 2>/dev/null; then
+  VPS_REACHABLE=1
+  launchctl bootout "$DOMAIN/com.frontier.vps-link" 2>/dev/null || true
+  while IFS= read -r stale_pid; do
+    if [[ -n "$stale_pid" ]] && ps -p "$stale_pid" -o command= 2>/dev/null | grep -Eq 'ssh.*(frontier-vps|10880)'; then
+      kill "$stale_pid" 2>/dev/null || true
+    fi
+  done < <(lsof -tiTCP:10880 -sTCP:LISTEN 2>/dev/null || true)
+  sleep 1
+  : > "$HOME/.frontier/vps-link.err.log"
+  launchctl bootstrap "$DOMAIN" "$LINK_PLIST"
+  sleep 2
+  ssh -o BatchMode=yes frontier-vps true >/dev/null 2>&1 || true
+
+  launchctl bootout "$DOMAIN/com.frontier.port-watcher" 2>/dev/null || true
+  launchctl bootstrap "$DOMAIN" "$PORT_PLIST"
+  sleep 1
+else
+  echo "WARNING: frontier-vps (${VPS_IP}) is currently unreachable over SSH; run 'frontier on' once the server is online." >&2
+fi
+
+launchctl bootstrap "$DOMAIN" "$MENU_PLIST"
+
+# 9. Configure VS Code and Cursor Remote-SSH + pin anthropic.claude-code strictly to remote workspace (string-aware JSONC)
+for editor_dir in "$HOME/Library/Application Support/Code/User" "$HOME/Library/Application Support/Cursor/User"; do
+  if [[ -d "$(dirname "$editor_dir")" ]]; then
+    mkdir -p "$editor_dir"
+    python3 - "$editor_dir/settings.json" <<'PY'
+import datetime, json, os, shutil, sys
+p = sys.argv[1]
+
+def strip_jsonc(text: str) -> str:
+    out, i, n, in_str = [], 0, len(text), False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1]); i += 2; continue
+            if ch == '"': in_str = False
+            i += 1
+        elif ch == '"':
+            in_str = True; out.append(ch); i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n": i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"): i += 1
+            i += 2
+        else:
+            out.append(ch); i += 1
+    s = "".join(out)
+    res, j, m, in_s = [], 0, len(s), False
+    while j < m:
+        ch = s[j]
+        if in_s:
+            res.append(ch)
+            if ch == "\\" and j + 1 < m:
+                res.append(s[j + 1]); j += 2; continue
+            if ch == '"': in_s = False
+            j += 1
+        elif ch == '"':
+            in_s = True; res.append(ch); j += 1
+        elif ch == ",":
+            k = j + 1
+            while k < m and s[k] in " \t\r\n": k += 1
+            if k < m and s[k] in "}]":
+                j += 1; continue
+            res.append(ch); j += 1
+        else:
+            res.append(ch); j += 1
+    return "".join(res)
+
+d = {}
+if os.path.exists(p):
+    raw = open(p, encoding="utf-8").read()
+    if raw.strip():
+        try:
+            d = json.loads(raw)
+        except Exception:
+            try:
+                d = json.loads(strip_jsonc(raw))
+                stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+                shutil.copy2(p, f"{p}.bak.{stamp}")
+            except Exception:
+                print(f"WARNING: skipping non-JSON settings file {p} (left untouched)", file=sys.stderr)
+                sys.exit(0)
+        if not isinstance(d, dict):
+            print(f"WARNING: skipping non-object settings file {p} (left untouched)", file=sys.stderr)
+            sys.exit(0)
+
+if not isinstance(d.get("remote.SSH.remotePlatform"), dict):
+    d["remote.SSH.remotePlatform"] = {}
+d["remote.SSH.remotePlatform"]["frontier-vps"] = "linux"
+d["remote.SSH.useLocalServer"] = True
+d["remote.SSH.connectTimeout"] = 30
+if not isinstance(d.get("remote.extensionKind"), dict):
+    d["remote.extensionKind"] = {}
+d["remote.extensionKind"]["anthropic.claude-code"] = ["workspace"]
+open(p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+PY
+  fi
+done
+
+if [[ "$(command -v cc 2>/dev/null || true)" == "/usr/bin/cc" ]] || [[ ":${PATH}:" != *":${HOME}/.local/bin:"* ]]; then
+  echo "NOTE: Put ~/.local/bin first in your shell PATH (export PATH=\"\$HOME/.local/bin:\$PATH\" in ~/.zshrc) so 'frontier' works and 'cc' runs Frontier instead of /usr/bin/cc (or use 'frontier shell')."
+fi
+
+echo "MAC_SETUP_OK (CLAUDE_UID=${CLAUDE_UID}, TARGET=${VPS_IP}/${EXPECTED_CF_LOC}/${EXPECTED_TZ}, VPS_REACHABLE=${VPS_REACHABLE})"
