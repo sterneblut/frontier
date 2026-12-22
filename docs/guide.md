@@ -52,7 +52,7 @@ By default, Mutagen skips `.git`, `node_modules`, `__pycache__`, `.venv`, `.DS_S
   2. Copy a file in Finder (`Cmd+C`) and press `Ctrl+Option+V`, or drop it onto the menu bar icon.
   3. Run `frontier push <file>`.
 - **Voice input:** press `Ctrl+Option+D` (or click **Dictate to Claude** in `Frontier.app`, or run `frontier dictate`) to record from your mic, transcribe offline on the server via Whisper and paste into the active `tmux` prompt.
-- **Opening files, editors and ports:** on the server, `open report.pdf` opens locally, `code .` or `cursor src/app.ts:42` opens local VS Code or Cursor over Remote-SSH at that exact file and line, and `cc-notify "Title" "Text"` sends a local notification. Dev ports opened by Claude appear on `localhost:<port>` within seconds.
+- **Opening files, editors and ports:** on the server, `open report.pdf` opens locally, `code .`, `code src/app.ts:42`, `code -d old.ts new.ts` or `cursor .` opens local VS Code or Cursor over Remote-SSH at that exact file, line or side-by-side diff, and `cc-notify "Title" "Text"` sends a local notification. Dev ports opened by Claude appear on `localhost:<port>` within seconds.
 - **Phone preview:** click **Ports → Phone Preview :3000 (QR)…** in `Frontier.app` for a QR window (closes its LAN tunnel when dismissed), or run `frontier preview 3000` in a terminal. Traffic stays on your local Wi-Fi; your phone never contacts Anthropic.
 
 ## 4. Keeping one static IP and signing in
@@ -78,6 +78,7 @@ Your folders, sites and GitHub settings stay in `/home/claude/.architect/config.
 - **Update the server:** from a git checkout, push to `main`, wait for GitHub Actions CI to pass, then run `frontier update` (alias: `deploy`). Releases unpack under `/opt/frontier/releases/<sha>/` and swap `/opt/frontier/current` atomically; if a post-swap check fails, it rolls back automatically.
 - **Roll back:** `frontier rollback` returns to the previous release and re-verifies `cc-hygiene`.
 - **Back up transcripts:** `frontier backup` saves `~/.claude/projects`, `history.jsonl` and `~/.architect/state` into an `age`-encrypted archive under `~/.frontier/backups` and verifies decryption.
+- **Change locked server settings:** `frontier settings --theme light --effort high --mode plan` updates `/home/claude/.claude/settings.json` over your admin SSH account, refreshes its integrity hash and re-locks the file. Run `frontier settings` with no flags to inspect current values.
 - **Move to a new server:** `frontier migrate 198.51.100.20` checks SSH access to the new server first, backs up transcripts, signs out cleanly on the old host, sets up the new host and restores history without `.claude.json` or credentials. If the old server is unreachable and you already have a local backup, pass `--offline-old` and keep the old host powered off. Wait 15 minutes before running `frontier login` on the new IP so the two IPs do not overlap.
 
 ## 7. Troubleshooting

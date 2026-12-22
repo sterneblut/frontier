@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """VPS-side `code` / `cursor` shim (`vps/bin/code`, symlinked to `/usr/local/bin/cursor`).
 
-Typing `code .`, `code src/app.ts:42`, `code -g src/app.ts:42:5`, or `cursor .` on the Linux VPS
-opens the exact file or folder in local VS Code / Cursor over Remote-SSH via the client bridge.
+Supports:
+  - `code .` / `cursor .`
+  - `code src/a.ts src/b.ts` (multi-file)
+  - `code -g src/app.ts:42:5` / `code src/app.ts:42`
+  - `code -d old.ts new.ts` / `code --diff old.ts new.ts` (side-by-side local diff over Remote-SSH)
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ from pathlib import Path
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
 ALLOWED_ROOT = Path(os.environ.get("FRONTIER_IDE_ALLOW_ROOT") or "/home/claude").resolve()
 GOTO_RE = re.compile(r"^(.*):(\d+)(?::(\d+))?$")
+VALUE_FLAGS = {"--user-data-dir", "--extensions-dir", "--locale", "--log", "-a", "--add", "--profile"}
 
 
 def send_request(payload: dict) -> dict:
@@ -37,29 +41,10 @@ def send_request(payload: dict) -> dict:
     return json.loads(resp_text) if resp_text else {"ok": False, "error": "empty response"}
 
 
-def parse_args(argv: list[str]) -> tuple[str, int | None, int | None]:
-    goto_mode = False
-    target = "."
-    i = 0
-    while i < len(argv):
-        a = argv[i]
-        if a in ("-g", "--goto"):
-            goto_mode = True
-            i += 1
-        elif a in ("-r", "--reuse-window", "-n", "--new-window", "-w", "--wait"):
-            i += 1
-        elif a == "--":
-            if i + 1 < len(argv):
-                target = argv[i + 1]
-            break
-        elif a.startswith("-"):
-            i += 1
-        else:
-            target = a
-            break
-
+def parse_target(raw: str, goto_mode: bool) -> tuple[str, int | None, int | None]:
     line: int | None = None
     col: int | None = None
+    target = raw
     m = GOTO_RE.match(target)
     if m and (goto_mode or not Path(target).expanduser().exists()):
         target = m.group(1) or "."
@@ -68,43 +53,117 @@ def parse_args(argv: list[str]) -> tuple[str, int | None, int | None]:
     return target, line, col
 
 
-def main() -> int:
-    editor = "cursor" if os.path.basename(sys.argv[0]) == "cursor" else "code"
-    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
-        print(f"Usage: {editor} [path] | {editor} -g <file[:line[:col]]>")
-        return 0
+def parse_args(argv: list[str]) -> tuple[tuple[str, str] | None, list[tuple[str, int | None, int | None]]]:
+    goto_mode = False
+    diff_mode = False
+    raw_targets: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-g", "--goto"):
+            goto_mode = True
+            i += 1
+        elif a in ("-d", "--diff"):
+            diff_mode = True
+            i += 1
+        elif a in ("-r", "--reuse-window", "-n", "--new-window", "-w", "--wait"):
+            i += 1
+        elif a in VALUE_FLAGS:
+            i += 2
+        elif a == "--":
+            raw_targets.extend(argv[i + 1 :])
+            break
+        elif a.startswith("-"):
+            i += 1
+        else:
+            raw_targets.append(a)
+            i += 1
 
-    raw_target, line, col = parse_args(sys.argv[1:])
+    if diff_mode:
+        if len(raw_targets) < 2:
+            raise ValueError("Usage: code --diff <file1> <file2>")
+        return (raw_targets[0], raw_targets[1]), []
+
+    if not raw_targets:
+        raw_targets = ["."]
+    return None, [parse_target(t, goto_mode) for t in raw_targets]
+
+
+def resolve_checked(raw_target: str, editor: str) -> Path:
     p = Path(raw_target).expanduser()
     resolved = (Path.cwd() / p).resolve(strict=False) if not p.is_absolute() else p.resolve(strict=False)
     try:
         resolved.relative_to(ALLOWED_ROOT)
-    except ValueError:
-        print(f"{editor}: path must be inside {ALLOWED_ROOT}: {resolved}", file=sys.stderr)
-        return 1
+    except ValueError as exc:
+        raise ValueError(f"{editor}: path must be inside {ALLOWED_ROOT}: {resolved}") from exc
+    return resolved
 
-    target_type = "dir" if resolved.is_dir() else "file"
-    payload: dict = {
-        "action": "open_ide",
-        "editor": editor,
-        "target_type": target_type,
-        "remote_path": str(resolved),
-    }
-    if line is not None and target_type == "file":
-        payload["line"] = line
-        if col is not None:
-            payload["col"] = col
+
+def main() -> int:
+    editor = "cursor" if os.path.basename(sys.argv[0]) == "cursor" else "code"
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(f"Usage: {editor} [path...] | {editor} -g <file[:line[:col]]> | {editor} -d <file1> <file2>")
+        return 0
 
     try:
-        res = send_request(payload)
-    except Exception as exc:
-        print(f"{editor}: {exc}", file=sys.stderr)
-        return 1
+        diff_pair, targets = parse_args(sys.argv[1:])
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
 
-    if not res.get("ok"):
-        print(f"{editor}: {res.get('error', 'unknown error')}", file=sys.stderr)
-        return 1
-    return 0
+    if diff_pair is not None:
+        try:
+            r1 = resolve_checked(diff_pair[0], editor)
+            r2 = resolve_checked(diff_pair[1], editor)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        payload = {
+            "action": "open_ide",
+            "editor": editor,
+            "target_type": "file",
+            "remote_path": str(r1),
+            "diff_remote_path": str(r2),
+        }
+        try:
+            res = send_request(payload)
+        except Exception as exc:
+            print(f"{editor}: {exc}", file=sys.stderr)
+            return 1
+        if not res.get("ok"):
+            print(f"{editor}: {res.get('error', 'unknown error')}", file=sys.stderr)
+            return 1
+        return 0
+
+    rc = 0
+    for raw_target, line, col in targets:
+        try:
+            resolved = resolve_checked(raw_target, editor)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            rc = 1
+            continue
+        target_type = "dir" if resolved.is_dir() else "file"
+        payload = {
+            "action": "open_ide",
+            "editor": editor,
+            "target_type": target_type,
+            "remote_path": str(resolved),
+        }
+        if line is not None and target_type == "file":
+            payload["line"] = line
+            if col is not None:
+                payload["col"] = col
+        try:
+            res = send_request(payload)
+        except Exception as exc:
+            print(f"{editor}: {exc}", file=sys.stderr)
+            rc = 1
+            continue
+        if not res.get("ok"):
+            print(f"{editor}: {res.get('error', 'unknown error')}", file=sys.stderr)
+            rc = 1
+    return rc
 
 
 if __name__ == "__main__":

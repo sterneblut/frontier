@@ -43,6 +43,13 @@ swiftc -O -framework AppKit -framework Foundation -framework AVFoundation -frame
   "$APP_SRC/FrontierApp.swift" -o "$STAGE_BUNDLE/Contents/MacOS/Frontier"
 chmod 755 "$STAGE_BUNDLE/Contents/MacOS/Frontier"
 
+if [[ -f "$APP_SRC/IconGen.swift" ]] && command -v iconutil >/dev/null 2>&1; then
+  swiftc -O -framework AppKit -framework CoreGraphics -framework Foundation \
+    "$APP_SRC/IconGen.swift" -o "$STAGE_DIR/icongen"
+  "$STAGE_DIR/icongen" "$STAGE_DIR/AppIcon.iconset"
+  iconutil -c icns "$STAGE_DIR/AppIcon.iconset" -o "$STAGE_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
+
 cat > "$STAGE_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -51,8 +58,9 @@ cat > "$STAGE_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>Frontier</string>
   <key>CFBundleIdentifier</key><string>com.frontier.menubar</string>
   <key>CFBundleName</key><string>Frontier</string>
-  <key>CFBundleVersion</key><string>2.0.0</string>
-  <key>CFBundleShortVersionString</key><string>2.0.0</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleVersion</key><string>2.1.0</string>
+  <key>CFBundleShortVersionString</key><string>2.1.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>LSUIElement</key><true/>

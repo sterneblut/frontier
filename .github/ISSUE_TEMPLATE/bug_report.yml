@@ -1,0 +1,32 @@
+name: Bug report
+description: Something does not work as described
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+  - type: textarea
+    id: status
+    attributes:
+      label: frontier status
+      description: Output of `frontier status`. Remove your server IP or anything private.
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Client OS (macOS/Linux), server distro + arch, `frontier version`
+    validations:
+      required: true

@@ -354,6 +354,7 @@ _frontier() {
     'ssh-key:Copy the server GitHub SSH key'
     'reconnect:Reconnect tunnel, bridge and folder sync'
     'quarantine:Audit or pause local Anthropic channels'
+    'settings:Update locked server Claude Code preferences'
     'update:Deploy a CI-verified update to the server'
     'deploy:Alias for update'
     'rollback:Roll back the server to the previous version'
@@ -385,7 +386,7 @@ _frontier_completions() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   if [[ "$COMP_CWORD" -eq 1 ]]; then
-    words="connect up on off shell status hygiene login browser sync preview push paste dictate ssh-key reconnect quarantine update deploy rollback backup migrate doctor completion uninstall help"
+    words="connect up on off shell status hygiene login browser sync preview push paste dictate ssh-key reconnect quarantine settings update deploy rollback backup migrate doctor completion uninstall help"
     # shellcheck disable=SC2207
     COMPREPLY=($(compgen -W "$words" -- "$cur"))
   else
@@ -619,6 +620,75 @@ case "$cmd" in
   quarantine)
     exec "$(helper_bin cc-mac-quarantine.sh)" "${1:-status}"
     ;;
+  settings)
+    SET_THEME=""
+    SET_EFFORT=""
+    SET_MODE=""
+    SET_TUI=""
+    SET_REHASH=0
+    while (( $# > 0 )); do
+      case "$1" in
+        --theme) SET_THEME="${2:?Missing --theme (dark|light)}"; shift 2 ;;
+        --effort) SET_EFFORT="${2:?Missing --effort (low|medium|high|max)}"; shift 2 ;;
+        --mode) SET_MODE="${2:?Missing --mode (default|plan|auto)}"; shift 2 ;;
+        --tui) SET_TUI="${2:?Missing --tui (fullscreen|inline)}"; shift 2 ;;
+        --rehash) SET_REHASH=1; shift ;;
+        -h|--help)
+          echo "Usage: frontier settings [--theme dark|light] [--effort low|medium|high|max] [--mode default|plan|auto] [--tui fullscreen|inline] [--rehash]"
+          exit 0
+          ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+      esac
+    done
+    [[ -z "$SET_THEME" || "$SET_THEME" =~ ^(dark|light)$ ]] || { echo "Invalid --theme: $SET_THEME" >&2; exit 2; }
+    [[ -z "$SET_EFFORT" || "$SET_EFFORT" =~ ^(low|medium|high|max)$ ]] || { echo "Invalid --effort: $SET_EFFORT" >&2; exit 2; }
+    [[ -z "$SET_MODE" || "$SET_MODE" =~ ^(default|plan|auto)$ ]] || { echo "Invalid --mode: $SET_MODE" >&2; exit 2; }
+    [[ -z "$SET_TUI" || "$SET_TUI" =~ ^(fullscreen|inline)$ ]] || { echo "Invalid --tui: $SET_TUI" >&2; exit 2; }
+    if [[ -z "$SET_THEME" && -z "$SET_EFFORT" && -z "$SET_MODE" && -z "$SET_TUI" ]] && (( SET_REHASH == 0 )); then
+      ssh -o BatchMode=yes frontier-vps 'python3 -c '\''import json; d=json.load(open("/home/claude/.claude/settings.json",encoding="utf-8")); print("theme :", d.get("theme","—")); print("tui   :", d.get("tui","—")); print("effort:", (d.get("env") or {}).get("CLAUDE_CODE_EFFORT_LEVEL","—")); print("mode  :", (d.get("permissions") or {}).get("defaultMode","default")); print("lang  :", d.get("language","—"))'\'''
+      exit 0
+    fi
+    SET_ARGS_Q=$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' \
+      "$SET_THEME" "$SET_EFFORT" "$SET_MODE" "$SET_TUI")
+    ssh -o BatchMode=yes frontier-vps-admin \
+      "SUDO=''; [ \$(id -u) -eq 0 ] || SUDO=sudo; exec \$SUDO bash -s -- ${SET_ARGS_Q}" <<'REMOTE_SETTINGS'
+set -euo pipefail
+THEME="$1"; EFFORT="$2"; MODE="$3"; TUI="$4"
+SP="/home/claude/.claude/settings.json"
+chattr -i "$SP" 2>/dev/null || true
+python3 - "$SP" "$THEME" "$EFFORT" "$MODE" "$TUI" <<'PY'
+import json, sys
+sp, theme, effort, mode, tui = sys.argv[1:6]
+d = json.load(open(sp, encoding="utf-8"))
+if theme:
+    d["theme"] = theme
+if tui:
+    d["tui"] = tui
+if effort:
+    env = d.setdefault("env", {})
+    env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
+if mode:
+    if mode == "default":
+        perms = d.get("permissions")
+        if isinstance(perms, dict):
+            perms.pop("defaultMode", None)
+            if not perms:
+                d.pop("permissions", None)
+        d.pop("skipAutoPermissionPrompt", None)
+    else:
+        perms = d.setdefault("permissions", {})
+        perms["defaultMode"] = mode
+open(sp, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+PY
+chown root:claude "$SP"
+chmod 644 "$SP"
+NEW_SHA=$(sha256sum "$SP" | awk '{print $1}')
+sed -i "s|^EXPECTED_SETTINGS_SHA256=.*|EXPECTED_SETTINGS_SHA256=\"${NEW_SHA}\"|" /etc/cc-hygiene/config.env
+chattr +i "$SP" 2>/dev/null || true
+/usr/local/bin/cc-hygiene verify
+echo "SETTINGS_UPDATED_OK (sha256=${NEW_SHA:0:12})"
+REMOTE_SETTINGS
+    ;;
   update|deploy)
     exec "$REPO_ROOT/iac/deploy-release.sh" "$@"
     ;;
@@ -655,6 +725,7 @@ case "$cmd" in
         done
         systemctl --user daemon-reload 2>/dev/null || true
       fi
+      rm -f "$HOME/.local/share/applications/frontier.desktop"
     fi
     rm -rf "$HOME/.frontier/bin" "$HOME/.frontier/docs" "$HOME/.frontier/completions" "$HOME/.frontier/cm-"* "$HOME/.frontier/mirrored-ports.json"
     for cfg in "$HOME/.config/wezterm/wezterm.lua" "$HOME/.config/ghostty/config"; do
@@ -783,6 +854,8 @@ $(t "Команды:" "Commands:")
   frontier ssh-key                    $(t "Показать и скопировать GitHub SSH-ключ сервера" "Print and copy the server GitHub SSH key")
   frontier reconnect [--force]        $(t "Переподнять туннель, мост и синхронизацию" "Reconnect tunnel, bridge and folder sync")
   frontier quarantine [status|on|off] $(t "Поставить на паузу или вернуть локальные плагины Claude" "Pause or restore local browser Claude channels")
+  frontier settings [--theme|--effort|--mode|--tui|--rehash]
+      $(t "Изменить защищённые настройки Claude Code на сервере" "Update locked Claude Code preferences on the server")
   frontier update                     $(t "Обновить сервер до проверенной CI версии (алиас: deploy)" "Deploy a CI-verified update to the server (alias: deploy)")
   frontier rollback                   $(t "Откатить сервер на предыдущую версию" "Roll back the server to the previous version")
   frontier backup                     $(t "Зашифрованный бэкап транскриптов и состояния" "Save an encrypted backup of transcripts and state")

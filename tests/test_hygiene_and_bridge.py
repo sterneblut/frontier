@@ -460,6 +460,9 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIn("ControlPath ~/.frontier/cm-%r@%h:%p", ssh_cfg)
             self.assertTrue((td_p / ".frontier" / "completions" / "_frontier").is_file())
             self.assertTrue((td_p / ".frontier" / "completions" / "frontier.bash").is_file())
+            desktop_file = td_p / ".local" / "share" / "applications" / "frontier.desktop"
+            self.assertTrue(desktop_file.is_file())
+            self.assertIn("Exec=", desktop_file.read_text(encoding="utf-8"))
 
     def test_bridge_open_ide_validation_and_code_shim_over_socket(self):
         os.environ["CC_BRIDGE_DRY_RUN"] = "1"
@@ -485,11 +488,24 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertTrue(ok_cur["ok"], ok_cur)
         self.assertEqual(ok_cur["route"], "ide-cursor")
 
+        ok_diff = bridge.handle_payload({
+            "action": "open_ide",
+            "editor": "code",
+            "target_type": "file",
+            "remote_path": "/home/claude/projects/api/a.ts",
+            "diff_remote_path": "/home/claude/projects/api/b.ts",
+        })
+        self.assertTrue(ok_diff["ok"], ok_diff)
+        self.assertIn("--diff", ok_diff["argv"])
+        self.assertEqual(ok_diff["argv"][-2:], ["/home/claude/projects/api/a.ts", "/home/claude/projects/api/b.ts"])
+
         for bad_req in (
             {"action": "open_ide", "editor": "vim", "target_type": "file", "remote_path": "/home/claude/a"},
             {"action": "open_ide", "editor": "code", "target_type": "file", "remote_path": "/etc/passwd"},
             {"action": "open_ide", "editor": "code", "target_type": "file", "remote_path": "/home/claude2/a"},
             {"action": "open_ide", "editor": "code", "target_type": "file", "remote_path": "/home/claude/../etc/passwd"},
+            {"action": "open_ide", "editor": "code", "target_type": "file", "remote_path": "/home/claude/a", "diff_remote_path": "/etc/passwd"},
+            {"action": "open_ide", "editor": "code", "target_type": "file", "remote_path": "/home/claude/a", "diff_remote_path": "-n"},
             {"action": "open_ide", "editor": "code", "target_type": "file", "remote_path": "-n"},
             {"action": "open_ide", "editor": "code", "target_type": "file", "remote_path": "/home/claude/a\nb"},
             {"action": "open_ide", "editor": "code", "target_type": "file", "remote_path": "/home/claude/a", "line": 0},
@@ -498,7 +514,7 @@ EXPECTED_SETTINGS_SHA256=""
             res = bridge.handle_payload(bad_req)
             self.assertFalse(res["ok"], f"Should reject {bad_req}")
 
-        # End-to-end vps/bin/code over Unix socket with dry-run bridge
+        # End-to-end vps/bin/code over Unix socket with dry-run bridge (goto, --diff, multi-file, value flags)
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             sock = td_p / "bridge.sock"
@@ -506,6 +522,8 @@ EXPECTED_SETTINGS_SHA256=""
             proj.mkdir()
             app_file = proj / "app.py"
             app_file.write_text("print('hi')\n", encoding="utf-8")
+            other_file = proj / "other.py"
+            other_file.write_text("print('bye')\n", encoding="utf-8")
             srv_env = {
                 **os.environ,
                 "CC_MAC_BRIDGE_LOCAL_SOCK": str(sock),
@@ -533,6 +551,22 @@ EXPECTED_SETTINGS_SHA256=""
                     capture_output=True,
                 )
                 self.assertEqual(p.returncode, 0, p.stderr)
+
+                p_diff = subprocess.run(
+                    ["python3", str(REPO / "vps" / "bin" / "code"), "-d", str(app_file), str(other_file)],
+                    env=cli_env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(p_diff.returncode, 0, p_diff.stderr)
+
+                p_multi = subprocess.run(
+                    ["python3", str(REPO / "vps" / "bin" / "code"), "--locale", "en-US", str(app_file), str(other_file)],
+                    env=cli_env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(p_multi.returncode, 0, p_multi.stderr)
             finally:
                 srv.terminate()
                 srv.wait(timeout=5)
@@ -660,6 +694,41 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIn(marker, p.stdout)
             self.assertIn("connect", p.stdout)
             self.assertIn("quarantine", p.stdout)
+            self.assertIn("settings", p.stdout)
+
+    def test_bridge_auth_browser_error_propagation_and_repo_templates(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_auth = Path(td) / "fake-auth-browser"
+            fake_auth.write_text("#!/bin/sh\necho 'FAIL-CLOSED: SOCKS5 tunnel down' >&2\nexit 77\n", encoding="utf-8")
+            fake_auth.chmod(0o755)
+            prev_dry = os.environ.get("CC_BRIDGE_DRY_RUN")
+            prev_auth = os.environ.get("CC_AUTH_BROWSER")
+            os.environ["CC_BRIDGE_DRY_RUN"] = "0"
+            os.environ["CC_AUTH_BROWSER"] = str(fake_auth)
+            try:
+                res = bridge.handle_payload({"action": "open_url", "url": "https://claude.ai/oauth/authorize"})
+                self.assertFalse(res["ok"])
+                self.assertIn("SOCKS5 tunnel down", res["error"])
+            finally:
+                if prev_dry is None:
+                    os.environ.pop("CC_BRIDGE_DRY_RUN", None)
+                else:
+                    os.environ["CC_BRIDGE_DRY_RUN"] = prev_dry
+                if prev_auth is None:
+                    os.environ.pop("CC_AUTH_BROWSER", None)
+                else:
+                    os.environ["CC_AUTH_BROWSER"] = prev_auth
+
+        # Governance templates & safe public settings defaults
+        self.assertTrue((REPO / ".github" / "PULL_REQUEST_TEMPLATE.md").is_file())
+        for name in ("bug_report.yml", "feature_request.yml", "config.yml"):
+            self.assertTrue((REPO / ".github" / "ISSUE_TEMPLATE" / name).is_file())
+        vps_cfg = json.loads((REPO / "iac" / "configs" / "claude-settings-vps.json").read_text(encoding="utf-8"))
+        self.assertNotIn("skipAutoPermissionPrompt", vps_cfg)
+        self.assertNotIn("permissions", vps_cfg)
+        owner_cfg = json.loads((REPO / "iac" / "configs" / "claude-settings-owner.json").read_text(encoding="utf-8"))
+        self.assertTrue(owner_cfg.get("skipAutoPermissionPrompt"))
+        self.assertEqual((owner_cfg.get("permissions") or {}).get("defaultMode"), "auto")
 
 
 if __name__ == "__main__":

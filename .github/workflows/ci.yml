@@ -1,5 +1,8 @@
 name: ci
 
+permissions:
+  contents: read
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
@@ -17,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: oven-sh/setup-bun@v2
 
@@ -80,6 +83,7 @@ jobs:
           test -f "$TMP_HOME/.config/systemd/user/frontier-vps-link.service"
           test -f "$TMP_HOME/.config/systemd/user/frontier-port-watcher.service"
           grep -q "ControlPath ~/.frontier/cm-%r@%h:%p" "$TMP_HOME/.ssh/config"
+          test -f "$TMP_HOME/.local/share/applications/frontier.desktop"
           rm -rf "$TMP_HOME"
 
       - name: Repository hygiene and secret scan

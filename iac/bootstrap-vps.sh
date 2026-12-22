@@ -20,6 +20,8 @@ EXPECTED_CF_LOC="${2:-${FRONTIER_CF_LOC:-}}"
 EXPECTED_TZ="${3:-${FRONTIER_TZ:-}}"
 SSH_KEY="${CLI_SSH_KEY:-${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}}"
 ADMIN_USER="${CLI_ADMIN_USER:-${FRONTIER_ADMIN_USER:-ubuntu}}"
+FRONTIER_PROFILE="${FRONTIER_PROFILE:-auto}"
+[[ "$FRONTIER_PROFILE" =~ ^(auto|full|core)$ ]] || { echo "Invalid FRONTIER_PROFILE: $FRONTIER_PROFILE (expected auto, full, or core)" >&2; exit 2; }
 
 if [[ -z "$VPS_IP" ]]; then
   echo "Usage: $0 <vps_ip> [cf_country_code] [iana_timezone]" >&2
@@ -166,7 +168,7 @@ GIT_EMAIL_B64=$(printf '%s' "$GIT_USER_EMAIL" | base64 | tr -d '\r\n')
 
 REMOTE_ARGS_Q=$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' \
   "$VPS_IP" "$ADMIN_USER" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$VPS_LOCALE" "$CLAUDE_LANGUAGE" \
-  "$GIT_NAME_B64" "$GIT_EMAIL_B64" "$MAC_HASH_SALT" "$MAC_HASH_USERID" "$MAC_HASH_ANONID" "$MAC_HASH_MACHINEID" "$STAGE")
+  "$GIT_NAME_B64" "$GIT_EMAIL_B64" "$MAC_HASH_SALT" "$MAC_HASH_USERID" "$MAC_HASH_ANONID" "$MAC_HASH_MACHINEID" "$STAGE" "$FRONTIER_PROFILE")
 
 ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" \
   "SUDO=''; [ \$(id -u) -eq 0 ] || SUDO=sudo; exec \$SUDO bash -s -- ${REMOTE_ARGS_Q}" <<'REMOTE_EOF'
@@ -185,9 +187,22 @@ MAC_HASH_USERID="${10}"
 MAC_HASH_ANONID="${11}"
 MAC_HASH_MACHINEID="${12}"
 STAGE="${13}"
+REQ_PROFILE="${14:-auto}"
 TOOL_TMP="$(mktemp -d /root/.frontier-tools.XXXXXX)"
 chmod 700 "$TOOL_TMP"
 trap 'rm -rf "$STAGE" "$TOOL_TMP"' EXIT
+
+MEM_MB=$(awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 4096)
+if [[ "$REQ_PROFILE" == "auto" ]]; then
+  if (( MEM_MB < 3500 )); then
+    RESOLVED_PROFILE="core"
+    echo "--- Low-RAM server (${MEM_MB} MiB): using 'core' profile (set FRONTIER_PROFILE=full to install LibreOffice/Playwright/Whisper) ---"
+  else
+    RESOLVED_PROFILE="full"
+  fi
+else
+  RESOLVED_PROFILE="$REQ_PROFILE"
+fi
 
 UNAME_M=$(uname -m)
 case "$UNAME_M" in
@@ -223,17 +238,22 @@ systemctl enable --now cc-ipv6-lock.service
 install -m 644 "$STAGE/iac/configs/resolved-99-frontier.conf" /etc/systemd/resolved.conf.d/99-frontier.conf
 systemctl restart systemd-resolved 2>/dev/null || true
 
-echo "--- [2/8] APT packages (core + mosh + chrony + QA + LibreOffice + fonts) ---"
+echo "--- [2/8] APT packages (profile=${RESOLVED_PROFILE}, core + mosh + chrony + QA tools) ---"
 apt-get update -qq
 APT_PKGS=(
   chrony nftables tmux mosh autossh xvfb xclip wl-clipboard qrencode age git gh rsync
   dbus-user-session systemd-resolved
-  ripgrep fd-find jq ffmpeg tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng
+  ripgrep fd-find jq ffmpeg tesseract-ocr tesseract-ocr-eng
   qpdf pandoc shellcheck btop bat fzf
-  libreoffice-writer libreoffice-calc libreoffice-impress
   fonts-noto-core fonts-liberation fonts-dejavu-core
   python3-venv python3-pip unzip xz-utils curl ca-certificates locales acl
 )
+if [[ "$RESOLVED_PROFILE" == "full" || "$CLAUDE_LANGUAGE" == "russian" ]]; then
+  APT_PKGS+=(tesseract-ocr-rus)
+fi
+if [[ "$RESOLVED_PROFILE" == "full" ]]; then
+  APT_PKGS+=(libreoffice-writer libreoffice-calc libreoffice-impress)
+fi
 for opt_pkg in hurl git-delta; do
   if apt-cache show "$opt_pkg" >/dev/null 2>&1; then
     APT_PKGS+=("$opt_pkg")
@@ -281,7 +301,7 @@ fi
 
 CLAUDE_UID=$(id -u claude)
 loginctl enable-linger claude || true
-install -d -m 700 -o claude -g claude /home/claude/.ssh /home/claude/.frontier /home/claude/projects /home/claude/frontier /home/claude/.architect /home/claude/.architect/state /home/claude/.architect/logs
+install -d -m 700 -o claude -g claude /home/claude/.ssh /home/claude/.frontier /home/claude/.frontier/inbox /home/claude/projects /home/claude/frontier /home/claude/.architect /home/claude/.architect/state /home/claude/.architect/logs
 cat "$STAGE/client.pub" >> /home/claude/.ssh/authorized_keys
 sort -u /home/claude/.ssh/authorized_keys -o /home/claude/.ssh/authorized_keys
 chown claude:claude /home/claude/.ssh/authorized_keys
@@ -387,7 +407,7 @@ if [[ ! -x /usr/local/bin/odiff ]]; then
   npm install -g --prefix /usr/local odiff-bin >/dev/null 2>&1 || true
 fi
 
-if [[ ! -x /usr/local/bin/lighthouse ]]; then
+if [[ "$RESOLVED_PROFILE" == "full" && ! -x /usr/local/bin/lighthouse ]]; then
   npm install -g --prefix /usr/local lighthouse >/dev/null 2>&1 || true
 fi
 
@@ -401,7 +421,7 @@ if [[ ! -x /usr/local/bin/lightpanda ]]; then
   rm -f "$TOOL_TMP/lightpanda"
 fi
 
-echo "--- [6/8] Python 3.12 QA/Playwright/Whisper/MarkItDown venv + Official root-protected Claude Code ---"
+echo "--- [6/8] Python 3.12 QA venv + Root-staged Official Claude Code binary ---"
 install -d -m 755 /opt/frontier/playwright-browsers /opt/frontier/whisper-cache /usr/local/lib/frontier
 chown claude:claude /opt/frontier/playwright-browsers /opt/frontier/whisper-cache
 
@@ -416,41 +436,45 @@ fi
 if ! "$HOME/.local/share/cc-qa-venv/bin/python" -c "import fitz, playwright, faster_whisper, markitdown, openpyxl, docx" 2>/dev/null; then
   uv pip install --python "$HOME/.local/share/cc-qa-venv/bin/python" pymupdf playwright faster-whisper markitdown openpyxl python-docx
 fi
-if [[ ! -x /usr/local/lib/frontier/claude-real && ! -x "$HOME/.local/bin/claude-real" && ! -x "$HOME/.local/bin/claude" ]]; then
-  curl -4 -fsSL https://claude.ai/install.sh | bash
-fi
 '
 ln -sf /home/claude/.local/share/cc-qa-venv/bin/markitdown /usr/local/bin/markitdown 2>/dev/null || true
 
+# Install the official native Claude Code binary inside an isolated root-owned 0700 stage
+# (root never copies or follows symlinks inside the unprivileged claude home directory)
 if [[ ! -x /usr/local/lib/frontier/claude-real ]]; then
-  SRC_CLAUDE=""
-  if [[ -x /home/claude/.local/bin/claude-real ]]; then
-    SRC_CLAUDE=$(realpath /home/claude/.local/bin/claude-real)
-  elif [[ -x /home/claude/.local/bin/claude ]]; then
-    SRC_CLAUDE=$(realpath /home/claude/.local/bin/claude)
-  fi
-  if [[ -n "$SRC_CLAUDE" && -f "$SRC_CLAUDE" ]]; then
-    install -m 755 -o root -g root "$SRC_CLAUDE" /usr/local/lib/frontier/claude-real
-    rm -f /home/claude/.local/bin/claude /home/claude/.local/bin/claude-real
+  CLAUDE_STAGE_HOME="$TOOL_TMP/claude-home"
+  mkdir -p "$CLAUDE_STAGE_HOME"
+  chmod 700 "$CLAUDE_STAGE_HOME"
+  curl -4 -fsSL https://claude.ai/install.sh | env HOME="$CLAUDE_STAGE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" bash
+  CANDIDATE="$CLAUDE_STAGE_HOME/.local/bin/claude"
+  if [[ -e "$CANDIDATE" ]]; then
+    SRC_CLAUDE=$(realpath "$CANDIDATE")
+    if [[ "$SRC_CLAUDE" == "$CLAUDE_STAGE_HOME/"* && -f "$SRC_CLAUDE" && ! -L "$SRC_CLAUDE" ]]; then
+      python3 -c 'import sys; d=open(sys.argv[1],"rb").read(4); assert d == b"\x7fELF", "not an ELF binary"' "$SRC_CLAUDE"
+      install -m 755 -o root -g root "$SRC_CLAUDE" /usr/local/lib/frontier/claude-real
+    fi
   fi
 fi
+rm -f /home/claude/.local/bin/claude /home/claude/.local/bin/claude-real
 
-if [[ ! -x /usr/local/lib/frontier/claude-real ]]; then
-  echo "ERROR: Official native Claude Code binary failed to install at /usr/local/lib/frontier/claude-real" >&2
+if [[ ! -x /usr/local/lib/frontier/claude-real ]] || ! /usr/local/lib/frontier/claude-real --version >/dev/null 2>&1; then
+  echo "ERROR: Official native Claude Code binary failed verification at /usr/local/lib/frontier/claude-real" >&2
   exit 1
 fi
 
-PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers \
-  /home/claude/.local/share/cc-qa-venv/bin/playwright install-deps chromium webkit >/dev/null 2>&1 || true
-sudo -u claude -H env PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers \
-  /home/claude/.local/share/cc-qa-venv/bin/playwright install chromium webkit >/dev/null 2>&1 || true
+if [[ "$RESOLVED_PROFILE" == "full" ]]; then
+  PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers \
+    /home/claude/.local/share/cc-qa-venv/bin/playwright install-deps chromium webkit >/dev/null 2>&1 || true
+  sudo -u claude -H env PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers \
+    /home/claude/.local/share/cc-qa-venv/bin/playwright install chromium webkit >/dev/null 2>&1 || true
 
-sudo -u claude -H env HF_HOME=/opt/frontier/whisper-cache \
-  /home/claude/.local/share/cc-qa-venv/bin/python -c '
+  sudo -u claude -H env HF_HOME=/opt/frontier/whisper-cache \
+    /home/claude/.local/share/cc-qa-venv/bin/python -c '
 from faster_whisper import WhisperModel
 WhisperModel("small", device="cpu", compute_type="int8")
 print("WHISPER_MODEL_CACHED_OK")
 ' >/dev/null 2>&1 || true
+fi
 
 echo "--- [7/8] Install owner-mechanisms, architect-linux, VPS helpers & immutable settings.json ---"
 install -d -m 755 /opt/frontier /opt/frontier/releases /usr/local/libexec /var/log/cc-hygiene /etc/cc-hygiene /run/cc-hygiene

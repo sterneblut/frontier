@@ -102,6 +102,21 @@ func resolveHelper(_ name: String) -> String {
     return "\(HOME)/.local/bin/\(name)"
 }
 
+func unquoteShellValue(_ raw: String) -> String {
+    let s = raw.trimmingCharacters(in: .whitespaces)
+    if s.count >= 2 && s.hasPrefix("'") && s.hasSuffix("'") {
+        let inner = String(s.dropFirst().dropLast())
+        return inner.replacingOccurrences(of: "'\"'\"'", with: "'")
+            .replacingOccurrences(of: "'\\''", with: "'")
+    }
+    if s.count >= 2 && s.hasPrefix("\"") && s.hasSuffix("\"") {
+        let inner = String(s.dropFirst().dropLast())
+        return inner.replacingOccurrences(of: "\\\"", with: "\"")
+            .replacingOccurrences(of: "\\\\", with: "\\")
+    }
+    return s
+}
+
 func readTargetEnv() -> [String: String] {
     guard let text = try? String(contentsOfFile: TARGET_ENV_FILE, encoding: .utf8) else { return [:] }
     var out: [String: String] = [:]
@@ -111,8 +126,7 @@ func readTargetEnv() -> [String: String] {
         let parts = s.split(separator: "=", maxSplits: 1)
         if parts.count == 2 {
             let k = String(parts[0]).trimmingCharacters(in: .whitespaces)
-            let v = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-            out[k] = v
+            out[k] = unquoteShellValue(String(parts[1]))
         }
     }
     return out
@@ -126,16 +140,16 @@ func loadProjects() -> [FrontierProject] {
     return pf.projects
 }
 
-let IS_RU: Bool = {
+func isRu() -> Bool {
     let env = readTargetEnv()
-    if let l = env["FRONTIER_LANG"]?.lowercased() {
+    if let l = env["FRONTIER_LANG"]?.lowercased(), !l.isEmpty {
         return l == "ru"
     }
     return Locale.preferredLanguages.first?.lowercased().hasPrefix("ru") ?? false
-}()
+}
 
 func tr(_ ru: String, _ en: String) -> String {
-    return IS_RU ? ru : en
+    return isRu() ? ru : en
 }
 
 func shellQuote(_ s: String) -> String {
@@ -840,6 +854,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             fItem.representedObject = proj.local
             sub.addItem(fItem)
 
+            sub.addItem(NSMenuItem.separator())
+            let rmItem = makeItem(tr("Остановить синхронизацию", "Stop Syncing"), action: #selector(removeProjectSync(_:)))
+            rmItem.representedObject = proj.name
+            sub.addItem(rmItem)
+
             let pItem = NSMenuItem(title: proj.name, action: nil, keyEquivalent: "")
             pItem.submenu = sub
             projMenu.addItem(pItem)
@@ -1359,6 +1378,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         DispatchQueue.global().async { _ = runProcess("/usr/bin/open", args: [dir]) }
     }
 
+    @objc func removeProjectSync(_ sender: NSMenuItem) {
+        guard let projName = sender.representedObject as? String, !projName.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (rc, _) = runProcess(resolveHelper("frontier"), args: ["sync", "rm", projName], timeoutSec: 20.0)
+            DispatchQueue.main.async {
+                self.rebuildMenu(status: self.latest)
+            }
+            if rc == 0 {
+                self.notify("Frontier", tr("Синхронизация «\(projName)» остановлена", "Stopped syncing “\(projName)”"))
+                self.manualRefresh()
+            } else {
+                self.notify("Frontier", tr("Не удалось остановить синхронизацию «\(projName)»", "Could not stop syncing “\(projName)”"))
+            }
+        }
+    }
+
     @objc func openMoshTerminal() {
         let defaultDir = loadProjects().first?.local
         DispatchQueue.global().async { openCommandInTerminal("\(shellQuote(resolveHelper("cc"))) --mosh", cwd: defaultDir) }
@@ -1387,7 +1422,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func openCheatSheet() {
         DispatchQueue.global().async {
-            let fileName = IS_RU ? "cheatsheet.ru.pdf" : "cheatsheet.pdf"
+            let fileName = isRu() ? "cheatsheet.ru.pdf" : "cheatsheet.pdf"
             let tccSafePdf = "\(HOME)/.frontier/docs/\(fileName)"
             if FileManager.default.fileExists(atPath: tccSafePdf) {
                 _ = runProcess("/usr/bin/open", args: [tccSafePdf])

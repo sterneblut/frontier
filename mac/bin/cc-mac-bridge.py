@@ -369,7 +369,16 @@ def handle_payload(req: dict) -> dict:
         if is_anthropic_host(host):
             if dry_run:
                 return {"ok": True, "route": "cc-auth-browser", "url": url}
-            spawn_detached([str(resolve_auth_browser()), url])
+            auth_bin = resolve_auth_browser()
+            if not auth_bin.is_file():
+                return {"ok": False, "error": f"isolated browser helper missing: {auth_bin}"}
+            try:
+                r = subprocess.run([str(auth_bin), url], capture_output=True, text=True, timeout=14)
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "error": "isolated browser preflight timed out"}
+            if r.returncode != 0:
+                msg = (r.stderr or r.stdout or f"isolated browser exited {r.returncode}").strip().splitlines()[-1][:240]
+                return {"ok": False, "error": msg}
             return {"ok": True, "route": "cc-auth-browser"}
 
         if is_local_or_loopback_host(host):
@@ -472,22 +481,35 @@ def handle_payload(req: dict) -> dict:
         editor = str(req.get("editor") or "").strip().lower()
         if editor not in ("code", "cursor"):
             return {"ok": False, "error": f"unsupported editor: {editor}"}
-        remote_path = req.get("remote_path")
-        if (
-            not isinstance(remote_path, str)
-            or not remote_path
-            or remote_path.startswith("-")
-            or any(ord(c) < 32 or ord(c) == 127 for c in remote_path)
-        ):
-            return {"ok": False, "error": "invalid remote path"}
-        pp = PurePosixPath(remote_path)
-        if ".." in pp.parts or not pp.is_absolute():
-            return {"ok": False, "error": "path traversal refused"}
+        def validate_ide_remote_path(val: object) -> tuple[str | None, str | None]:
+            if (
+                not isinstance(val, str)
+                or not val
+                or val.startswith("-")
+                or any(ord(c) < 32 or ord(c) == 127 for c in val)
+            ):
+                return None, "invalid remote path"
+            pp_obj = PurePosixPath(val)
+            if ".." in pp_obj.parts or not pp_obj.is_absolute():
+                return None, "path traversal refused"
+            try:
+                pp_obj.relative_to(allowed_ide_root)
+            except ValueError:
+                return None, f"remote path must be inside {allowed_ide_root}"
+            return str(pp_obj), None
+
         allowed_ide_root = PurePosixPath(os.environ.get("FRONTIER_IDE_ALLOW_ROOT") or "/home/claude")
-        try:
-            pp.relative_to(allowed_ide_root)
-        except ValueError:
-            return {"ok": False, "error": f"remote path must be inside {allowed_ide_root}"}
+        norm_path, path_err = validate_ide_remote_path(req.get("remote_path"))
+        if path_err or norm_path is None:
+            return {"ok": False, "error": path_err or "invalid remote path"}
+
+        diff_raw = req.get("diff_remote_path")
+        norm_diff_path: str | None = None
+        if diff_raw is not None:
+            norm_diff_path, diff_err = validate_ide_remote_path(diff_raw)
+            if diff_err or norm_diff_path is None:
+                return {"ok": False, "error": diff_err or "invalid diff path"}
+
         target_type = str(req.get("target_type") or "file")
         if target_type not in ("dir", "file"):
             return {"ok": False, "error": "invalid target_type"}
@@ -502,8 +524,9 @@ def handle_payload(req: dict) -> dict:
         if not cli_bin and not dry_run:
             return {"ok": False, "error": f"{editor} CLI not found on client"}
         cli_cmd = cli_bin or editor
-        norm_path = str(pp)
-        if target_type == "file" and line is not None:
+        if norm_diff_path is not None:
+            argv = [cli_cmd, "--remote", f"ssh-remote+{SSH_ALIAS}", "--diff", norm_path, norm_diff_path]
+        elif target_type == "file" and line is not None:
             argv = [cli_cmd, "--remote", f"ssh-remote+{SSH_ALIAS}", "--goto", f"{norm_path}:{line}:{col or 1}"]
         else:
             argv = [cli_cmd, "--remote", f"ssh-remote+{SSH_ALIAS}", norm_path]

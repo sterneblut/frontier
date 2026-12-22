@@ -310,4 +310,16 @@ if [[ "$(command -v cc 2>/dev/null || true)" == "/usr/bin/cc" ]] || [[ ":${PATH}
   echo "NOTE: Put ~/.local/bin first in your shell PATH (export PATH=\"\$HOME/.local/bin:\$PATH\") so 'frontier' works and 'cc' runs Frontier instead of /usr/bin/cc (or use 'frontier shell')."
 fi
 
+# 7. Install Freedesktop desktop launcher for GNOME/KDE app menus
+mkdir -p "$HOME/.local/share/applications"
+cat > "$HOME/.local/share/applications/frontier.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Frontier (Claude Code)
+Comment=Open Claude Code on your Frontier Linux server
+Exec=${HOME}/.local/bin/cc
+Terminal=true
+Categories=Development;Utility;
+DESKTOP
+
 echo "LINUX_CLIENT_SETUP_OK (DRY_RUN=${DRY_RUN}, CLAUDE_UID=${CLAUDE_UID}, TARGET=${VPS_IP}/${EXPECTED_CF_LOC}/${EXPECTED_TZ}, VPS_REACHABLE=${VPS_REACHABLE})"

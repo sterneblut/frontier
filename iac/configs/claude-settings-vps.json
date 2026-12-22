@@ -15,9 +15,6 @@
     "DISPLAY": ":99",
     "TZ": "__EXPECTED_TZ__"
   },
-  "permissions": {
-    "defaultMode": "auto"
-  },
   "attribution": {
     "commit": "",
     "pr": ""
@@ -103,6 +100,5 @@
   "autoCompactWindow": 872000,
   "tui": "fullscreen",
   "theme": "dark",
-  "autoContinueAtUsageLimit": true,
-  "skipAutoPermissionPrompt": true
+  "autoContinueAtUsageLimit": true
 }
