@@ -5,13 +5,6 @@ set -euo pipefail
 umask 077
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 || {
-  echo "ERROR: 'age' is required for encrypted backups (brew install age / apt install age)." >&2
-  exit 1
-}
-TARGET_ENV="$HOME/.frontier/target.env"
-# shellcheck disable=SC1090
-[[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
 
 case "${1:-}" in
   -h|--help)
@@ -25,6 +18,14 @@ if [[ "$VPS_HOST" == -* || ! "$VPS_HOST" =~ ^[A-Za-z0-9._@-]+$ ]]; then
   echo "Invalid SSH host alias: $VPS_HOST" >&2
   exit 2
 fi
+
+command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 || {
+  echo "ERROR: 'age' is required for encrypted backups (brew install age / apt install age)." >&2
+  exit 1
+}
+TARGET_ENV="$HOME/.frontier/target.env"
+# shellcheck disable=SC1090
+[[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
 BACKUP_ROOT="${FRONTIER_BACKUP_DIR:-$HOME/.frontier/backups}"
 KEY_FILE="${FRONTIER_AGE_KEY:-$HOME/.frontier/backup-age.key}"
 mkdir -p "$BACKUP_ROOT" "$HOME/.frontier"
