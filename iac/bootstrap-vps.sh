@@ -35,9 +35,13 @@ TMP_PUB_KEY=""
 CTRL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frontier-boot-cm.XXXXXX")"
 chmod 700 "$CTRL_DIR"
 cleanup_bootstrap() {
+  local rc=$?
   ssh -o ControlPath="$CTRL_DIR/cm" -O exit "${ADMIN_USER}@${VPS_IP}" >/dev/null 2>&1 || true
   rm -rf "$CTRL_DIR"
-  [[ -n "$TMP_PUB_KEY" ]] && rm -f "$TMP_PUB_KEY"
+  if [[ -n "$TMP_PUB_KEY" ]]; then
+    rm -f "$TMP_PUB_KEY"
+  fi
+  return "$rc"
 }
 trap cleanup_bootstrap EXIT
 if [[ -f "${SSH_KEY}.pub" ]]; then

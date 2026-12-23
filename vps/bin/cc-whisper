@@ -17,7 +17,14 @@ OUT_DIR=""
 OUT_NAME="voice"
 PRINT_STDOUT=0
 TMP_DIR=""
-trap '[[ -n "$TMP_DIR" ]] && rm -rf "$TMP_DIR"' EXIT
+cleanup_whisper() {
+  local rc=$?
+  if [[ -n "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+  return "$rc"
+}
+trap cleanup_whisper EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
