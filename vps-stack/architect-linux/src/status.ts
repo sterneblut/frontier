@@ -40,9 +40,10 @@ const sinceNb = (t: number) => (dayOf(t) === dayOf(Date.now()) ? tr(`с${NB}${hm
 export async function checkSite(name: string, url: string): Promise<SiteState> {
   const t = Date.now();
   try {
-    const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(15_000), headers: { "user-agent": "architect/1 (status)" } });
+    const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(15_000), headers: { "user-agent": "architect/1 (status)" } });
     await res.body?.cancel().catch(() => {});
-    return { name, url, code: res.status, ok: res.ok || res.status === 401, ms: Date.now() - t };
+    const isSafeRedirect = res.status >= 300 && res.status < 400;
+    return { name, url, code: res.status, ok: res.ok || res.status === 401 || isSafeRedirect, ms: Date.now() - t };
   } catch (e) {
     return { name, url, code: null, ok: false, err: clip(String(e), 120) };
   }

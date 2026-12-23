@@ -46,8 +46,8 @@
   inset: (x: 5pt, y: 3.3pt),
   stroke: (x: none, y: 0.4pt + rgb("#e2e8f0")),
   align: left + horizon,
-  [*Start working*], [`cd` into any folder and run #mono("claude") (or #mono("cc")). Native flags and pipes work on the server with `.git` synced; `/usr/bin/cc` stays untouched. Use #mono("cc --shell") for bash or #mono("cc --mosh") on flaky Wi-Fi.],
-  [*Menu bar (macOS)*], [`Frontier.app` shows server status and latency. Open *Projects → Add Project Folder…* to pick a folder visually, or drag any file onto the icon to upload it.],
+  [*Start working*], [`cd` into any folder and run #mono("claude") (or #mono("cc")). Project folders and subfolders under `~/Desktop` or `~/Documents` sync automatically; `/usr/bin/cc` stays untouched. Use #mono("cc --shell") for bash or #mono("cc --mosh") on flaky Wi-Fi.],
+  [*Menu bar (macOS)*], [`Frontier.app` shows live server/quarantine status, opens Claude Code in your active terminal, connects folders (*Projects → Add Folder…*), shows non-activating HUD pills and accepts dropped files or folders on its icon.],
   [*VS Code & Cursor*], [Run #mono("code .") or #mono("cursor src/app.ts:42") on the server to open your local editor over Remote-SSH at that exact file and line. `anthropic.claude-code` stays pinned to the server.],
   [*Pause / resume*], [#mono("frontier off") stops local services and tunnels while server sessions keep running; #mono("frontier on") brings them back.],
 )
@@ -58,17 +58,17 @@
   inset: (x: 5pt, y: 3.3pt),
   stroke: (x: none, y: 0.4pt + rgb("#e2e8f0")),
   align: left + horizon,
-  [*Text & voice*], [Normal #mono("Cmd+C") / #mono("Cmd+V") work both ways (server `pbcopy` and `tmux` copy work even in `Terminal.app`). Newline: #mono("Shift+Enter"). Dictate via server Whisper: #mono("Ctrl+Option+D") or #mono("frontier dictate").],
-  [*Screenshots*], [Take a screenshot and press #mono("Ctrl+Option+V") (#mono("frontier paste")) in any terminal, #mono("Cmd+V") in WezTerm, or #mono("Ctrl+V"). Only pure images mirror automatically — never text or passwords.],
-  [*Local files*], [Drag a file into your terminal (outside synced folders, a confirmation dialog asks before uploading right away), copy in Finder + #mono("Ctrl+Option+V"), drop on the menu bar icon, or run #mono("frontier push <file>").],
-  [*`open` & `localhost`*], [On the server, #mono("open report.pdf") and #mono("cc-notify") open locally (executables, `.html` and `.svg` refused). Dev ports opened by Claude appear on `localhost:<port>` automatically.],
+  [*Text & voice*], [Normal #mono("Cmd+C") / #mono("Cmd+V") work both ways (server `pbcopy` and `tmux` copy work even in `Terminal.app`). Newline: #mono("Shift+Enter"). Voice input via local `mlx-whisper` (or server Whisper): *Voice Input* (#mono("Ctrl+Option+D")) or #mono("frontier dictate").],
+  [*Screenshots*], [Take a screenshot and press #mono("Cmd+V") or #mono("Ctrl+V") directly in `Terminal.app`, Ghostty, iTerm2 or WezTerm. Uploads run strictly on demand — zero background clipboard mirroring.],
+  [*Local files*], [Drag 1–20 files from Finder straight into the terminal (paths rewrite to `~/.frontier/inbox/` automatically; dotfiles/secrets refused), copy in Finder + #mono("Cmd+V"), drop on the menu bar icon, or run #mono("frontier push <file>").],
+  [*`open` & `localhost`*], [On the server, #mono("open report.pdf"), #mono("open .") and #mono("cc-notify") run locally (flushing sync first; executables, `.html` and `.svg` refused). Dev ports opened by Claude appear on `localhost:<port>` automatically.],
   [*Phone preview*], [Click *Ports → Phone Preview :3000 (QR)…* in `Frontier.app` for a QR window, or run #mono("frontier preview 3000"). Stays on your Wi-Fi; your phone does not contact Anthropic.],
 )
 
 #sec("3. Keeping one static IPv4 for Anthropic")
 #set list(spacing: 5pt, indent: 4pt)
-- *One egress IP:* the server drops all IPv6 traffic and blocks cloud metadata (`169.254.0.0/16`) for non-root users. Before every launch, `cc-hygiene` checks IPv4, IPv6, DNS, timezone, environment and `settings.json` hash (`exit 77` on drift).
-- *Pause browser extensions:* run #mono("frontier quarantine on") (or toggle *Safety & Settings → Mac Quarantine* in `Frontier.app`; restore with #mono("frontier quarantine off")), close `Claude.app` and sign out of mobile Claude on your phone.
+- *One egress IP:* the server drops all IPv6 traffic, pins DNS to strict DoT (`:853`) and blocks cloud metadata (`169.254.0.0/16`) for non-root users. Mandatory hooks live in `/etc/claude-code/managed-settings.json` (`root:root`), and `cc-hygiene` checks IPv4, IPv6, DNS, timezone, environment and settings hashes before every launch (`exit 77` on drift).
+- *Pause browser extensions:* run #mono("frontier quarantine on") (or click *Local Plugins Paused* in `Frontier.app`; restore with #mono("frontier quarantine off")), close `Claude.app` and sign out of mobile Claude on your phone.
 - *Sign-in & billing:* always open `claude.ai` via #mono("frontier login") or #mono("frontier browser") — a separate Chromium profile routed through the server's SSH SOCKS5 tunnel that refuses to start if the tunnel drops.
 
 #sec("4. Updates, Telegram bot, backups and moving servers")

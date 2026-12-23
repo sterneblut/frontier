@@ -35,11 +35,27 @@ if [[ ! -w "$APPS_DIR" ]]; then
   mkdir -p "$APPS_DIR"
 fi
 BUNDLE="$APPS_DIR/Frontier.app"
+BUILD_SHA_FILE="$BUNDLE/Contents/Resources/.build-sha256"
+CUR_APP_SHA=$(python3 - "$APP_SRC/FrontierApp.swift" "$APP_SRC/IconGen.swift" "$APP_SRC/build-apps.sh" <<'PY'
+import hashlib, os, sys
+h = hashlib.sha256()
+for p in sys.argv[1:]:
+    if os.path.isfile(p):
+        h.update(open(p, "rb").read())
+print(h.hexdigest())
+PY
+)
+
+if [[ "${FRONTIER_FORCE_REBUILD:-0}" != "1" && -x "$BUNDLE/Contents/MacOS/Frontier" && -f "$BUILD_SHA_FILE" ]] && [[ "$(cat "$BUILD_SHA_FILE" 2>/dev/null || true)" == "$CUR_APP_SHA" ]]; then
+  echo "BUILD_MAC_APPS_OK (${BUNDLE}, up-to-date, preserving TCC signature)"
+  exit 0
+fi
+
 STAGE_BUNDLE="$APPS_DIR/.Frontier.app.new.$$"
 
 echo "=== Compiling ${BUNDLE} (LSUIElement Menu Bar app) ==="
 mkdir -p "$STAGE_BUNDLE/Contents/MacOS" "$STAGE_BUNDLE/Contents/Resources"
-swiftc -O -framework AppKit -framework Foundation -framework AVFoundation -framework Network -framework Carbon -framework CoreImage -framework UserNotifications \
+swiftc -O -framework AppKit -framework Foundation -framework AVFoundation -framework Network -framework Carbon -framework CoreImage \
   "$APP_SRC/FrontierApp.swift" -o "$STAGE_BUNDLE/Contents/MacOS/Frontier"
 chmod 755 "$STAGE_BUNDLE/Contents/MacOS/Frontier"
 
@@ -49,6 +65,8 @@ if [[ -f "$APP_SRC/IconGen.swift" ]] && command -v iconutil >/dev/null 2>&1; the
   "$STAGE_DIR/icongen" "$STAGE_DIR/AppIcon.iconset"
   iconutil -c icns "$STAGE_DIR/AppIcon.iconset" -o "$STAGE_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
+
+printf '%s\n' "$CUR_APP_SHA" > "$STAGE_BUNDLE/Contents/Resources/.build-sha256"
 
 cat > "$STAGE_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -65,7 +83,7 @@ cat > "$STAGE_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>Frontier opens your remote Claude Code session in Terminal, iTerm, or WezTerm when you click Open Claude Code.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Frontier opens your remote Claude Code session in Terminal, Ghostty, iTerm, or WezTerm when you click Open Claude Code.</string>
   <key>NSMicrophoneUsageDescription</key><string>Frontier uses the microphone only when you start voice dictation to your remote Claude Code session.</string>
 </dict>
 </plist>

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # CI-gated atomic release deployer (`iac/deploy-release.sh`)
-# 1) Refuses uncommitted local changes.
+# 1) Refuses uncommitted local changes (and auto-pulls clean ~/.frontier/app installs).
 # 2) Requires local HEAD to match origin/main.
-# 3) Checks GitHub Actions CI for that exact commit SHA and refuses deploy unless CI passed.
-# 4) Streams `git archive "$SHA"` into `/opt/frontier/releases/<short_sha>/`, writes `RELEASE.json`,
-#    atomically swaps `/opt/frontier/previous` and `/opt/frontier/current`, runs live hygiene + hook
-#    checks, and rolls back automatically on failure.
+# 3) Checks GitHub Actions CI for that exact commit SHA (gh CLI or public REST fallback).
+# 4) Streams `git archive "$SHA"` into a timestamped `/opt/frontier/releases/<short_sha>-<ts>/`,
+#    writes `RELEASE.json`, atomically swaps `/opt/frontier/previous` and `/opt/frontier/current`,
+#    syncs all configs/managed-settings safely, runs live hygiene + hook checks, and rolls back on failure.
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -28,6 +28,11 @@ fi
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid admin user: $ADMIN_USER" >&2; exit 2; }
 cd "$REPO_ROOT"
 
+if [[ ! -d "$REPO_ROOT/.git" ]]; then
+  echo "DEPLOY REFUSED: ${REPO_ROOT} is not a git clone. Run 'frontier update' from a git checkout or reinstall via install.sh." >&2
+  exit 10
+fi
+
 REPO_SLUG="${FRONTIER_GH_REPO:-}"
 if [[ -z "$REPO_SLUG" ]]; then
   ORIGIN_URL=$(git remote get-url origin 2>/dev/null || true)
@@ -41,21 +46,32 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 10
 fi
 
+git fetch -q origin main
+# For one-command install clones (~/.frontier/app), fast-forward to origin/main automatically
+if [[ "$REPO_ROOT" == "$HOME/.frontier/app" ]]; then
+  git pull --ff-only -q origin main || true
+fi
+
 SHA=$(git rev-parse HEAD)
 SHORT_SHA=$(git rev-parse --short=10 HEAD)
-
-git fetch -q origin main
 ORIGIN_SHA=$(git rev-parse origin/main)
 if [[ "$SHA" != "$ORIGIN_SHA" ]]; then
-  echo "DEPLOY REFUSED: local HEAD ($SHORT_SHA) != origin/main (${ORIGIN_SHA:0:10}). Push to GitHub first." >&2
+  echo "DEPLOY REFUSED: local HEAD ($SHORT_SHA) != origin/main (${ORIGIN_SHA:0:10}). Push or pull from GitHub first." >&2
   exit 11
 fi
 
-command -v gh >/dev/null 2>&1 || {
-  echo "DEPLOY REFUSED: GitHub CLI (gh) is required to verify CI status (brew install gh && gh auth login)." >&2
+CI_JSON=""
+if command -v gh >/dev/null 2>&1; then
+  CI_JSON=$(gh run list --repo "$REPO_SLUG" --commit "$SHA" --workflow ci.yml --limit 5 --json status,conclusion,url,databaseId 2>/dev/null || true)
+fi
+if [[ -z "$CI_JSON" || "$CI_JSON" == "[]" ]]; then
+  CI_JSON=$(curl -fsSL --max-time 10 "https://api.github.com/repos/${REPO_SLUG}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=5" 2>/dev/null | \
+    python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps([{"status":r.get("status"),"conclusion":r.get("conclusion"),"url":r.get("html_url"),"databaseId":r.get("id")} for r in d.get("workflow_runs",[])]))' 2>/dev/null || true)
+fi
+[[ -n "$CI_JSON" ]] || {
+  echo "DEPLOY REFUSED: could not query GitHub Actions CI (authenticate with 'gh auth login' for private repos)." >&2
   exit 12
 }
-CI_JSON=$(gh run list --repo "$REPO_SLUG" --commit "$SHA" --workflow ci.yml --limit 5 --json status,conclusion,url,databaseId)
 CI_URL=$(python3 - "$CI_JSON" <<'PY'
 import json, sys
 runs = json.loads(sys.argv[1])
@@ -95,9 +111,11 @@ TREE_SHA256="$4"
 REMOTE_TAR="$5"
 ADMIN_USER="$6"
 SWAPPED=0
+STAGE_DIR="$(mktemp -d /run/frontier-deploy.XXXXXX)"
+chmod 700 "$STAGE_DIR"
 cleanup_deploy() {
   local rc=$?
-  rm -f "$REMOTE_TAR"
+  rm -rf "$REMOTE_TAR" "$STAGE_DIR"
   if (( rc != 0 && SWAPPED == 1 )) && [[ -L /opt/frontier/previous ]]; then
     exit 86
   fi
@@ -105,13 +123,13 @@ cleanup_deploy() {
 }
 trap cleanup_deploy EXIT
 
-REL_DIR="/opt/frontier/releases/${SHORT_SHA}"
+REL_STAMP="$(date -u +%Y%m%d%H%M%S)"
+REL_DIR="/opt/frontier/releases/${SHORT_SHA}-${REL_STAMP}"
 install -d -m 755 /opt/frontier/releases "$REL_DIR"
-rm -rf "${REL_DIR:?}"/*
 tar -xzf "$REMOTE_TAR" -C "$REL_DIR"
 
 chmod 755 "$REL_DIR"/vps-stack/owner-mechanisms/hooks/*.py "$REL_DIR"/vps-stack/architect-linux/bin/arch "$REL_DIR"/vps/bin/* "$REL_DIR"/iac/cc-hygiene.sh
-(cd "$REL_DIR/vps-stack/architect-linux" && /usr/local/bin/bun install --production --frozen-lockfile 2>/dev/null || /usr/local/bin/bun install --production) >/dev/null
+(cd "$REL_DIR/vps-stack/architect-linux" && /usr/local/bin/bun install --production --frozen-lockfile --ignore-scripts) >/dev/null
 chown -R root:root "$REL_DIR"
 
 python3 - "$REL_DIR/RELEASE.json" "$SHA" "$SHORT_SHA" "$CI_URL" "$TREE_SHA256" <<'PY'
@@ -160,37 +178,77 @@ install -m 755 "$REL_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$REL_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 install -m 755 "$REL_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 [[ -f "$REL_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$REL_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
+
+CUR_TZ="UTC"
+CUR_LOC=""
+if [[ -r /etc/cc-hygiene/config.env ]]; then
+  CUR_TZ=$(awk -F= '/^EXPECTED_TZ=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
+  CUR_LOC=$(awk -F= '/^EXPECTED_CF_LOC=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
+  CUR_TZ="${CUR_TZ:-UTC}"
+fi
+VPS_LOCALE="en_US.UTF-8"
+[[ "$CUR_LOC" == "RU" ]] && VPS_LOCALE="en_US.UTF-8"
+
+# Sync sysctl, strict DoT DNS, IPv6/ISP-DNS lock BEFORE loading nftables DNS egress pinning
+if [[ -f "$REL_DIR/iac/configs/sysctl-99-cc-hygiene.conf" ]]; then
+  install -m 644 "$REL_DIR/iac/configs/sysctl-99-cc-hygiene.conf" /etc/sysctl.d/99-cc-hygiene.conf
+  sysctl --system >/dev/null 2>&1 || true
+fi
+if [[ -f "$REL_DIR/iac/configs/resolved-99-frontier.conf" ]]; then
+  install -d -m 755 /etc/systemd/resolved.conf.d
+  install -m 644 "$REL_DIR/iac/configs/resolved-99-frontier.conf" /etc/systemd/resolved.conf.d/99-frontier.conf
+  systemctl restart systemd-resolved 2>/dev/null || true
+fi
 if [[ -f "$REL_DIR/iac/configs/cc-ipv6-lock.sh" ]]; then
   install -m 755 "$REL_DIR/iac/configs/cc-ipv6-lock.sh" /usr/local/libexec/cc-ipv6-lock
 fi
 if [[ -f "$REL_DIR/iac/configs/cc-ipv6-lock.service" ]]; then
   install -m 644 "$REL_DIR/iac/configs/cc-ipv6-lock.service" /etc/systemd/system/cc-ipv6-lock.service
-  systemctl daemon-reload
-  systemctl reenable cc-ipv6-lock.service
-  systemctl restart cc-ipv6-lock.service
 fi
-if [[ -f "$REL_DIR/iac/configs/sapfir-tg-proxy.service" ]]; then
-  install -m 644 "$REL_DIR/iac/configs/sapfir-tg-proxy.service" /etc/systemd/system/sapfir-tg-proxy.service
-  systemctl daemon-reload
+[[ -f "$REL_DIR/iac/configs/cc-hygiene-monitor.service" ]] && install -m 644 "$REL_DIR/iac/configs/cc-hygiene-monitor.service" /etc/systemd/system/cc-hygiene-monitor.service
+[[ -f "$REL_DIR/iac/configs/cc-hygiene-monitor.timer" ]] && install -m 644 "$REL_DIR/iac/configs/cc-hygiene-monitor.timer" /etc/systemd/system/cc-hygiene-monitor.timer
+[[ -f "$REL_DIR/iac/configs/cc-hygiene-asn.service" ]] && install -m 644 "$REL_DIR/iac/configs/cc-hygiene-asn.service" /etc/systemd/system/cc-hygiene-asn.service
+[[ -f "$REL_DIR/iac/configs/cc-hygiene-asn.timer" ]] && install -m 644 "$REL_DIR/iac/configs/cc-hygiene-asn.timer" /etc/systemd/system/cc-hygiene-asn.timer
+[[ -f "$REL_DIR/iac/configs/sapfir-tg-proxy.service" ]] && install -m 644 "$REL_DIR/iac/configs/sapfir-tg-proxy.service" /etc/systemd/system/sapfir-tg-proxy.service
+if [[ -f "$REL_DIR/iac/configs/sapfir-architect.service" ]]; then
+  sed \
+    -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
+    -e "s|__VPS_LOCALE__|${VPS_LOCALE}|g" \
+    "$REL_DIR/iac/configs/sapfir-architect.service" > /etc/systemd/system/sapfir-architect.service
+  chmod 644 /etc/systemd/system/sapfir-architect.service
 fi
-[[ -f "$REL_DIR/iac/configs/frontier-tmpfiles.conf" ]] && install -m 644 "$REL_DIR/iac/configs/frontier-tmpfiles.conf" /etc/tmpfiles.d/frontier-inbox.conf
-install -d -m 755 /etc/claude-code
-cat > /etc/claude-code/managed-settings.json <<'MJSON'
-{
-  "attribution": {
-    "commit": "",
-    "pr": ""
-  }
-}
-MJSON
-chmod 644 /etc/claude-code/managed-settings.json
+if [[ -f "$REL_DIR/iac/configs/ssh-socket-ipv4.conf" ]]; then
+  install -d -m 755 /etc/systemd/system/ssh.socket.d
+  install -m 644 "$REL_DIR/iac/configs/ssh-socket-ipv4.conf" /etc/systemd/system/ssh.socket.d/99-ipv4-only.conf
+fi
+systemctl daemon-reload
+systemctl reenable cc-ipv6-lock.service >/dev/null 2>&1 || true
+systemctl restart cc-ipv6-lock.service
+systemctl restart cc-hygiene-monitor.timer cc-hygiene-asn.timer 2>/dev/null || true
 
-[[ ! -L /home/claude && ! -L /home/claude/.claude ]] || { echo "DEPLOY REFUSED: symlink at /home/claude or /home/claude/.claude" >&2; exit 1; }
-[[ -L /home/claude/.claude/CLAUDE.md ]] && rm -f /home/claude/.claude/CLAUDE.md
-install -m 644 -o root -g claude "$REL_DIR/iac/configs/CLAUDE-vps.md" /home/claude/.claude/CLAUDE.md
-if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
-  printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); hooks in `/home/claude/.claude/settings.json` enforce review gates automatically.\n' >> /home/claude/.claude/CLAUDE.md
+# Migrate user-level tmpfiles rule (remove root /etc/tmpfiles.d rule that tripped unsafe path transition)
+rm -f /etc/tmpfiles.d/frontier-inbox.conf
+if [[ -f "$REL_DIR/iac/configs/frontier-tmpfiles.conf" ]]; then
+  CLAUDE_UID=$(id -u claude)
+  sudo -u claude -H bash -lc '
+set -euo pipefail
+mkdir -p "$HOME/.config/user-tmpfiles.d"
+cat > "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
+chmod 644 "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
+' < "$REL_DIR/iac/configs/frontier-tmpfiles.conf"
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now systemd-tmpfiles-clean.timer 2>/dev/null || true
 fi
+
+# Migrate Architect config into root/architect-owned /etc/architect-secrets/config.local.json
+if [[ ! -f /etc/architect-secrets/config.local.json ]]; then
+  if [[ -f /home/claude/.architect/config.local.json && ! -L /home/claude/.architect/config.local.json && "$(stat -c %u /home/claude/.architect/config.local.json 2>/dev/null || echo 9999)" == "0" ]]; then
+    install -m 640 -o root -g claude /home/claude/.architect/config.local.json /etc/architect-secrets/config.local.json
+  elif [[ -f "$REL_DIR/iac/configs/architect-vps.config.json" ]]; then
+    install -m 640 -o root -g claude "$REL_DIR/iac/configs/architect-vps.config.json" /etc/architect-secrets/config.local.json
+  fi
+fi
+chattr -i /home/claude/.architect/config.local.json 2>/dev/null || true
+rm -f /home/claude/.architect/config.local.json
 
 if [[ -f "$REL_DIR/iac/configs/nftables.conf" ]] && nft -c -f "$REL_DIR/iac/configs/nftables.conf" >/dev/null 2>&1; then
   install -m 644 "$REL_DIR/iac/configs/nftables.conf" /etc/nftables.conf
@@ -201,25 +259,84 @@ if [[ -f "$REL_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
   if [[ -f /etc/ssh/sshd_config ]]; then
     sed -i -E 's/^([[:space:]]*AcceptEnv[[:space:]])/# \1/' /etc/ssh/sshd_config
   fi
+  shopt -s nullglob
+  for ssh_drop in /etc/ssh/sshd_config.d/*.conf; do
+    [[ "$(basename "$ssh_drop")" == "00-frontier.conf" ]] && continue
+    sed -i -E 's/^([[:space:]]*AcceptEnv[[:space:]])/# \1/' "$ssh_drop"
+  done
+  shopt -u nullglob
   PERMIT_ROOT="no"
   [[ "$ADMIN_USER" == "root" ]] && PERMIT_ROOT="prohibit-password"
   sed \
     -e "s|__ADMIN_USER__|${ADMIN_USER}|g" \
     -e "s|__PERMIT_ROOT_LOGIN__|${PERMIT_ROOT}|g" \
+    -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
     "$REL_DIR/iac/configs/sshd-00-frontier.conf" > /etc/ssh/sshd_config.d/00-frontier.conf
   chmod 644 /etc/ssh/sshd_config.d/00-frontier.conf
   rm -f /etc/ssh/sshd_config.d/99-frontier.conf
+  for login_log in /var/log/wtmp /var/log/btmp /var/log/lastlog /run/utmp; do
+    if [[ -f "$login_log" ]]; then
+      chown root:utmp "$login_log" 2>/dev/null || true
+      chmod 640 "$login_log" 2>/dev/null || true
+    fi
+  done
   sshd -t
+  if systemctl is-active --quiet ssh.socket; then
+    systemctl restart ssh.socket
+  fi
   systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
 fi
 
+# Update /etc/environment with TZ & LANG for non-login SSH sessions
+python3 - "$CUR_TZ" "$VPS_LOCALE" <<'PY'
+import os, sys
+tz, loc = sys.argv[1:3]
+p = "/etc/environment"
+lines = []
+if os.path.isfile(p):
+    for line in open(p, encoding="utf-8"):
+        if not line.startswith(("TZ=", "LANG=", "LC_ALL=")):
+            lines.append(line)
+lines.append(f"LANG={loc}\n")
+lines.append(f"TZ={tz}\n")
+with open(p, "w", encoding="utf-8") as f:
+    f.writelines(lines)
+os.chmod(p, 0o644)
+PY
+
+# Install enterprise managed-settings.json (root-owned, unbypassable by claude)
+install -d -m 755 /etc/claude-code
+MANAGED_TMPL="$REL_DIR/iac/configs/managed-settings-vps.json"
 SETTINGS_TMPL="$REL_DIR/iac/configs/claude-settings-vps.json"
-if [[ -f /home/claude/owner-voice/APPROACH.md && -f "$REL_DIR/iac/configs/claude-settings-owner.json" ]]; then
-  SETTINGS_TMPL="$REL_DIR/iac/configs/claude-settings-owner.json"
+if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
+  [[ -f "$REL_DIR/iac/configs/managed-settings-owner.json" ]] && MANAGED_TMPL="$REL_DIR/iac/configs/managed-settings-owner.json"
+  [[ -f "$REL_DIR/iac/configs/claude-settings-owner.json" ]] && SETTINGS_TMPL="$REL_DIR/iac/configs/claude-settings-owner.json"
 fi
+NEW_MANAGED_SHA=""
+if [[ -f "$MANAGED_TMPL" ]]; then
+  python3 - "$MANAGED_TMPL" "$STAGE_DIR/managed-settings.json" "$CUR_TZ" <<'PY'
+import json, sys
+src, dst, tz = sys.argv[1:4]
+d = json.load(open(src, encoding="utf-8"))
+if isinstance(d.get("env"), dict) and d["env"].get("TZ") == "__EXPECTED_TZ__":
+    d["env"]["TZ"] = tz
+open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+PY
+  NEW_MANAGED_SHA=$(sha256sum "$STAGE_DIR/managed-settings.json" | awk '{print $1}')
+  install -m 644 -o root -g root "$STAGE_DIR/managed-settings.json" /etc/claude-code/managed-settings.json
+fi
+
+[[ ! -L /home/claude && ! -L /home/claude/.claude ]] || { echo "DEPLOY REFUSED: symlink at /home/claude or /home/claude/.claude" >&2; exit 1; }
+chattr -i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
+[[ -L /home/claude/.claude/CLAUDE.md ]] && rm -f /home/claude/.claude/CLAUDE.md
+cp "$REL_DIR/iac/configs/CLAUDE-vps.md" "$STAGE_DIR/CLAUDE.md"
+if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
+  printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$STAGE_DIR/CLAUDE.md"
+fi
+install -m 644 -o root -g claude "$STAGE_DIR/CLAUDE.md" /home/claude/.claude/CLAUDE.md
+chattr +i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
+
 if [[ -f "$SETTINGS_TMPL" && -r /etc/cc-hygiene/config.env ]]; then
-  CUR_TZ=$(awk -F= '/^EXPECTED_TZ=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
-  CUR_TZ="${CUR_TZ:-UTC}"
   if [[ -f "$REL_DIR/iac/configs/claude-wrapper.sh" ]]; then
     sed "s|__EXPECTED_TZ__|${CUR_TZ}|g" "$REL_DIR/iac/configs/claude-wrapper.sh" > /usr/local/bin/claude
     chmod 755 /usr/local/bin/claude
@@ -265,19 +382,83 @@ if not home.is_symlink():
             os.unlink(tmp)
             raise
 VSCODE_PY
-  CUR_LANG=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("language") or "english")' /home/claude/.claude/settings.json 2>/dev/null || echo "english")
+  # Render user settings strictly in Python (no sed interpolation!), preserving validated preferences
+  # ONLY from an existing root-owned non-symlink settings.json.
+  python3 - "$SETTINGS_TMPL" "$STAGE_DIR/settings.json" "/home/claude/.claude/settings.json" "$CUR_TZ" <<'PY'
+import json, os, sys
+tmpl_p, dst_p, cur_p, tz = sys.argv[1:5]
+d = json.load(open(tmpl_p, encoding="utf-8"))
+preserved = {}
+try:
+    if os.path.isfile(cur_p) and not os.path.islink(cur_p) and os.stat(cur_p).st_uid == 0:
+        old = json.load(open(cur_p, encoding="utf-8"))
+        if isinstance(old, dict):
+            if old.get("language") in ("english", "russian"):
+                preserved["language"] = old["language"]
+            if old.get("theme") in ("dark", "light"):
+                preserved["theme"] = old["theme"]
+            if old.get("tui") in ("fullscreen", "inline"):
+                preserved["tui"] = old["tui"]
+            old_env = old.get("env")
+            if isinstance(old_env, dict) and old_env.get("CLAUDE_CODE_EFFORT_LEVEL") in ("low", "medium", "high", "max"):
+                preserved["effort"] = old_env["CLAUDE_CODE_EFFORT_LEVEL"]
+            old_perms = old.get("permissions")
+            if isinstance(old_perms, dict) and old_perms.get("defaultMode") in ("plan", "auto"):
+                preserved["mode"] = old_perms["defaultMode"]
+except Exception:
+    pass
+
+if isinstance(d.get("env"), dict) and d["env"].get("TZ") == "__EXPECTED_TZ__":
+    d["env"]["TZ"] = tz
+d["language"] = preserved.get("language", "english")
+if "theme" in preserved:
+    d["theme"] = preserved["theme"]
+if "tui" in preserved:
+    d["tui"] = preserved["tui"]
+if "effort" in preserved:
+    d.setdefault("env", {})["CLAUDE_CODE_EFFORT_LEVEL"] = preserved["effort"]
+if "mode" in preserved:
+    d.setdefault("permissions", {})["defaultMode"] = preserved["mode"]
+
+open(dst_p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+PY
+  NEW_SHA=$(sha256sum "$STAGE_DIR/settings.json" | awk '{print $1}')
   chattr -i /home/claude/.claude/settings.json 2>/dev/null || true
   [[ -L /home/claude/.claude/settings.json ]] && rm -f /home/claude/.claude/settings.json
-  TMP_SET="$(mktemp /tmp/frontier-settings.XXXXXX)"
-  sed \
-    -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
-    -e "s|__CLAUDE_LANGUAGE__|${CUR_LANG}|g" \
-    "$SETTINGS_TMPL" > "$TMP_SET"
-  install -m 644 -o root -g claude "$TMP_SET" /home/claude/.claude/settings.json
-  rm -f "$TMP_SET"
-  NEW_SHA=$(sha256sum /home/claude/.claude/settings.json | awk '{print $1}')
-  sed -i "s|^EXPECTED_SETTINGS_SHA256=.*|EXPECTED_SETTINGS_SHA256=\"${NEW_SHA}\"|" /etc/cc-hygiene/config.env
+  install -m 644 -o root -g claude "$STAGE_DIR/settings.json" /home/claude/.claude/settings.json
   chattr +i /home/claude/.claude/settings.json 2>/dev/null || true
+
+  python3 - "/etc/cc-hygiene/config.env" "$NEW_SHA" "$NEW_MANAGED_SHA" <<'PY'
+import os, sys
+cfg_p, s_sha, m_sha = sys.argv[1:4]
+lines = open(cfg_p, encoding="utf-8").readlines()
+out = []
+seen_s = seen_mp = seen_ms = False
+for line in lines:
+    if line.startswith("EXPECTED_SETTINGS_SHA256="):
+        out.append(f'EXPECTED_SETTINGS_SHA256="{s_sha}"\n')
+        seen_s = True
+    elif line.startswith("EXPECTED_MANAGED_SETTINGS_PATH="):
+        out.append('EXPECTED_MANAGED_SETTINGS_PATH="/etc/claude-code/managed-settings.json"\n')
+        seen_mp = True
+    elif line.startswith("EXPECTED_MANAGED_SETTINGS_SHA256="):
+        out.append(f'EXPECTED_MANAGED_SETTINGS_SHA256="{m_sha}"\n')
+        seen_ms = True
+    else:
+        out.append(line)
+if not seen_s:
+    out.append(f'EXPECTED_SETTINGS_SHA256="{s_sha}"\n')
+if not seen_mp:
+    out.append('EXPECTED_MANAGED_SETTINGS_PATH="/etc/claude-code/managed-settings.json"\n')
+if not seen_ms:
+    out.append(f'EXPECTED_MANAGED_SETTINGS_SHA256="{m_sha}"\n')
+tmp = cfg_p + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.writelines(out)
+os.chmod(tmp, 0o640)
+os.replace(tmp, cfg_p)
+PY
+  chown root:claude /etc/cc-hygiene/config.env
 fi
 
 # Prune old releases (keep newest 5, never deleting current or previous)

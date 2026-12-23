@@ -98,10 +98,14 @@ if os.path.isfile(pf):
         pass
 
 tmux_sessions = []
+tmux_clients = 0
 try:
     r = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True, timeout=2)
     if r.returncode == 0:
         tmux_sessions = [s.strip() for s in r.stdout.splitlines() if s.strip()]
+    rc = subprocess.run(["tmux", "list-clients", "-F", "#{client_tty}"], capture_output=True, text=True, timeout=2)
+    if rc.returncode == 0:
+        tmux_clients = len([c for c in rc.stdout.splitlines() if c.strip()])
 except Exception:
     pass
 
@@ -132,13 +136,22 @@ try:
 except OSError:
     pass
 
+cred_path = "/home/claude/.claude/.credentials.json"
+claude_logged_in = False
+try:
+    claude_logged_in = os.path.isfile(cred_path) and os.path.getsize(cred_path) > 10
+except OSError:
+    claude_logged_in = False
+
 print(json.dumps({
     "ports": sorted(ports),
     "hygieneOk": hyg_ok,
     "hygieneLine": hyg_line,
     "hygieneAgeSec": hyg_age,
     "tmuxSessions": tmux_sessions,
+    "tmuxClientsCount": tmux_clients,
     "claudeProcesses": claude_procs,
+    "claudeLoggedIn": claude_logged_in,
     "architectState": unit_state("sapfir-architect.service"),
     "tgProxyState": unit_state("sapfir-tg-proxy.service"),
     "diskFreeGb": round(usage.free / (1024 ** 3), 1),
@@ -199,16 +212,25 @@ def load_protected_ports(target_env: dict[str, str] | None = None) -> set[int]:
 
 
 def is_local_port_bound(port: int) -> bool:
-    """Non-intrusive check for whether 127.0.0.1:<port> or ::1:<port> is already bound.
+    """Detect whether ANY local IPv4/IPv6 listener (including 0.0.0.0 / ::) occupies <port>.
 
-    Ignores EAFNOSUPPORT / EADDRNOTAVAIL / EPROTONOSUPPORT on AF_INET6 so IPv6-disabled
-    Linux workstations do not misreport every port as busy.
+    Deliberately omits SO_REUSEADDR so macOS/BSD wildcard listeners (0.0.0.0:<port> / :::<port>)
+    are detected and never silently shadowed by SSH -L 127.0.0.1:<port> forwards.
     """
-    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+    for family, host in (
+        (socket.AF_INET, "0.0.0.0"),
+        (socket.AF_INET, "127.0.0.1"),
+        (socket.AF_INET6, "::"),
+        (socket.AF_INET6, "::1"),
+    ):
         s = None
         try:
             s = socket.socket(family, socket.SOCK_STREAM)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+                try:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                except OSError:
+                    pass
             s.bind((host, port))
         except OSError as exc:
             if family == socket.AF_INET6 and exc.errno in (
@@ -228,6 +250,23 @@ def is_local_port_bound(port: int) -> bool:
                 except OSError:
                     pass
     return False
+
+
+def is_loopback_listening(port: int) -> bool:
+    """Check specifically whether 127.0.0.1:<port> is actively accepting connections (phantom-forward eviction)."""
+    s = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.25)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    except OSError:
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 def is_tcp_reachable(host: str, port: int = 22, timeout: float = 1.5) -> bool:
@@ -367,6 +406,21 @@ def local_quarantine_active(home_dir: Path | None = None, platform_name: str | N
                         return False
         except OSError:
             pass
+    if home_dir is None:
+        try:
+            r = subprocess.run(["ps", "auxww"], capture_output=True, text=True, timeout=2)
+            if r.returncode == 0:
+                for line in r.stdout.splitlines():
+                    if "ssh" in line:
+                        continue
+                    if (
+                        "Claude.app/Contents/Helpers/chrome-native-host" in line
+                        or ".claude/chrome/chrome-native-host" in line
+                        or "/Applications/Claude.app/Contents/MacOS/Claude" in line
+                    ):
+                        return False
+        except Exception:
+            pass
     return True
 
 
@@ -390,7 +444,11 @@ def load_initial_forwarded() -> set[int]:
     if PORTS_STATE_FILE.is_file():
         try:
             d = json.loads(PORTS_STATE_FILE.read_text(encoding="utf-8"))
-            return {int(p) for p in (d.get("ports") or []) if isinstance(p, int) and 1024 <= p <= 65535}
+            return {
+                int(p)
+                for p in (d.get("ports") or [])
+                if isinstance(p, int) and 1024 <= p <= 65535 and is_loopback_listening(p)
+            }
         except Exception:
             pass
     return set()
@@ -439,7 +497,7 @@ def main() -> None:
 
         # Evict phantom forwards (e.g., ControlMaster restarted or Mac rebooted) before diffing
         for p in list(forwarded):
-            if not is_local_port_bound(p):
+            if not is_loopback_listening(p):
                 forwarded.discard(p)
 
         for p in list(forwarded - vps_ports):
@@ -510,7 +568,9 @@ def main() -> None:
                 "mirroredPorts": sorted(forwarded),
                 "vpsAgentsCount": len(tmux_sessions),
                 "claudeProcesses": data.get("claudeProcesses") if online else 0,
+                "claudeLoggedIn": bool(data.get("claudeLoggedIn", False)) if online else None,
                 "tmuxSessions": tmux_sessions,
+                "tmuxClientsCount": int(data.get("tmuxClientsCount", 0)) if online else 0,
                 "architectState": data.get("architectState", "unknown") if online else "offline",
                 "tgProxyState": data.get("tgProxyState", "unknown") if online else "offline",
                 "diskFreeGb": data.get("diskFreeGb") if online else None,

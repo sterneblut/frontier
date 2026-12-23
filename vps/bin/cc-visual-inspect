@@ -40,11 +40,24 @@ case "$cmd" in
       lo_profile=$(mktemp -d "${TMPDIR:-/tmp}/lo-profile.XXXXXX")
       chmod 700 "$lo_profile"
       trap 'rm -rf "$lo_profile"' EXIT
-      abs_input=$(realpath "$input")
-      soffice "-env:UserInstallation=file://${lo_profile}" --headless --convert-to pdf --outdir "$out_dir" "$abs_input" >/dev/null
+      mkdir -p "$lo_profile/user"
+      cat > "$lo_profile/user/registrymodifications.xcu" <<'XCU'
+<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
+</oor:items>
+XCU
+      abs_input=$(realpath -- "$input")
+      abs_out=$(realpath -- "$out_dir")
+      soffice "-env:UserInstallation=file://${lo_profile}" --headless --norestore --nologo --nodefault --nolockcheck --convert-to pdf --outdir "$abs_out" "$abs_input" >/dev/null
       base=$(basename -- "${input%.*}")
-      pdf_path="$out_dir/${base}.pdf"
+      pdf_path="$abs_out/${base}.pdf"
       [[ -f "$pdf_path" ]] || { echo "cc-visual-inspect: LibreOffice did not produce $pdf_path" >&2; exit 1; }
+    else
+      pdf_path=$(realpath -- "$input")
     fi
     "$QA_PY" - "$pdf_path" "$out_dir" <<'PY'
 import json, os, re, sys
@@ -113,15 +126,18 @@ PY
   video)
     input="${1:?Usage: cc-visual-inspect video <mp4|mov> [out_dir]}"
     [[ -f "$input" ]] || { echo "cc-visual-inspect: video file not found: $input" >&2; exit 2; }
+    abs_input=$(realpath -- "$input")
     out_dir="$(make_out_dir "cc-video" "${2:-}")"
-    board="$out_dir/storyboard-3x3.png"
-    ffmpeg -nostdin -y -protocol_whitelist file -i "$input" -vf "fps=1/2,scale=640:-1,tile=3x3" -frames:v 1 "$board" >/dev/null 2>&1 || \
-      ffmpeg -nostdin -y -protocol_whitelist file -i "$input" -vf "select='not(mod(n\,10))',scale=640:-1,tile=3x3" -vsync vfr -frames:v 1 "$board" >/dev/null 2>&1
+    abs_out=$(realpath -- "$out_dir")
+    board="$abs_out/storyboard-3x3.png"
+    ffmpeg -nostdin -y -protocol_whitelist file -i "$abs_input" -vf "fps=1/2,scale=640:-1,tile=3x3" -frames:v 1 "$board" >/dev/null 2>&1 || \
+      ffmpeg -nostdin -y -protocol_whitelist file -i "$abs_input" -vf "select='not(mod(n\,10))',scale=640:-1,tile=3x3" -fps_mode vfr -frames:v 1 "$board" >/dev/null 2>&1 || \
+      ffmpeg -nostdin -y -protocol_whitelist file -i "$abs_input" -vf "select='not(mod(n\,10))',scale=640:-1,tile=3x3" -vsync vfr -frames:v 1 "$board" >/dev/null 2>&1
     ocr_txt=""
     if command -v tesseract >/dev/null 2>&1 && [[ -f "$board" ]]; then
       ocr_txt=$(tesseract "$board" stdout -l rus+eng 2>/dev/null || true)
     fi
-    meta=$(ffprobe -v quiet -protocol_whitelist file -print_format json -show_format -show_streams "$input" 2>/dev/null || echo "{}")
+    meta=$(ffprobe -v quiet -protocol_whitelist file -print_format json -show_format -show_streams "$abs_input" 2>/dev/null || echo "{}")
     python3 - "$board" "$ocr_txt" "$meta" <<'PY'
 import json, sys
 print(json.dumps({"storyboard": sys.argv[1], "ocr": sys.argv[2].strip(), "probe": json.loads(sys.argv[3])}, indent=2, ensure_ascii=False))
@@ -131,23 +147,26 @@ PY
     base_png="${1:?Usage: cc-visual-inspect diff <base.png> <cand.png> [out_dir]}"
     cand_png="${2:?Usage: cc-visual-inspect diff <base.png> <cand.png> [out_dir]}"
     [[ -f "$base_png" && -f "$cand_png" ]] || { echo "cc-visual-inspect: both image files must exist" >&2; exit 2; }
+    abs_base=$(realpath -- "$base_png")
+    abs_cand=$(realpath -- "$cand_png")
     out_dir="$(make_out_dir "cc-diff" "${3:-}")"
-    diff_png="$out_dir/diff.png"
-    trip_png="$out_dir/triptych.png"
+    abs_out=$(realpath -- "$out_dir")
+    diff_png="$abs_out/diff.png"
+    trip_png="$abs_out/triptych.png"
     odiff_rc=0
     odiff_out=""
     if command -v odiff >/dev/null 2>&1; then
       set +e
-      odiff_out=$(odiff "$base_png" "$cand_png" "$diff_png" --parsable-stdout 2>&1)
+      odiff_out=$(odiff "$abs_base" "$abs_cand" "$diff_png" --parsable-stdout 2>&1)
       odiff_rc=$?
       set -e
     fi
     if [[ -f "$diff_png" ]]; then
-      ffmpeg -nostdin -y -protocol_whitelist file -i "$base_png" -i "$diff_png" -i "$cand_png" -filter_complex "hstack=inputs=3" "$trip_png" >/dev/null 2>&1 || true
+      ffmpeg -nostdin -y -protocol_whitelist file -i "$abs_base" -i "$diff_png" -i "$abs_cand" -filter_complex "hstack=inputs=3" "$trip_png" >/dev/null 2>&1 || true
     else
-      ffmpeg -nostdin -y -protocol_whitelist file -i "$base_png" -i "$cand_png" -filter_complex "hstack=inputs=2" "$trip_png" >/dev/null 2>&1 || true
+      ffmpeg -nostdin -y -protocol_whitelist file -i "$abs_base" -i "$abs_cand" -filter_complex "hstack=inputs=2" "$trip_png" >/dev/null 2>&1 || true
     fi
-    python3 - "$base_png" "$cand_png" "$diff_png" "$trip_png" "$odiff_rc" "$odiff_out" <<'PY'
+    python3 - "$abs_base" "$abs_cand" "$diff_png" "$trip_png" "$odiff_rc" "$odiff_out" <<'PY'
 import json, os, sys
 base, cand, diffp, tripp, rc, out = sys.argv[1:7]
 print(json.dumps({

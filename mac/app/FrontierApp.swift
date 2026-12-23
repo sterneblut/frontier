@@ -1,12 +1,15 @@
 // Frontier macOS Menu Bar App (`Frontier.app` 0.1.0, LSUIElement = true)
 // Native AppKit companion for remote Claude Code on Linux:
-//   * Apple SF Symbol template status icon (adapts to Light/Dark mode)
-//   * Clean menu with Projects submenu + native NSOpenPanel folder picker
-//   * CoreImage QR popover with managed LAN preview tunnel (getifaddrs)
-//   * Live Mac Quarantine toggle, zero-TCC global hotkeys (Ctrl+Option+V / Ctrl+Option+D)
-//   * Wake/roaming tunnel healing (NSWorkspace.didWakeNotification + Network.NWPathMonitor)
-//   * Image-only screenshot mirroring to VPS :99 and Finder drag-and-drop onto menu bar icon
-//   * Native voice dictation (AVAudioRecorder -> VPS Whisper -> clipboard + tmux)
+//   * Zero-TCC dynamic Cmd+V interception for screenshots & Finder files (armed ONLY while a
+//     target terminal is frontmost, clipboard holds image/files, and a server session is live)
+//   * Non-activating native AppKit HUD pill anchored below status item + `~/.frontier/ui.sock`
+//   * Inline status bar activity badges (`↻` / `✓`) — zero broken UserNotifications / osascript
+//   * Smart terminal detection (running terminal first, skips unapproved Gatekeeper quarantine,
+//     native Ghostty.sdef AppleScript, `--project <slug>` launch without ~/Desktop TCC)
+//   * AppTranslocation-safe `vscode://` / `cursor://` Remote-SSH launcher
+//   * Dynamic NSMenu (`menuNeedsUpdate`), Option-alternates, instant CoreImage QR popover
+//   * Wake & roaming tunnel healing (NSWorkspace.didWakeNotification + Network.NWPathMonitor)
+//   * Local Apple Silicon mlx-whisper / VPS Whisper dictation (`Ctrl+Option+D`)
 import AVFoundation
 import AppKit
 import Carbon.HIToolbox
@@ -14,7 +17,6 @@ import CoreImage
 import Darwin
 import Foundation
 import Network
-import UserNotifications
 
 struct FrontierStatus: Codable {
     var online: Bool
@@ -28,7 +30,9 @@ struct FrontierStatus: Codable {
     var mirroredPorts: [Int]
     var vpsAgentsCount: Int
     var claudeProcesses: Int?
+    var claudeLoggedIn: Bool?
     var tmuxSessions: [String]?
+    var tmuxClientsCount: Int?
     var architectState: String?
     var tgProxyState: String?
     var diskFreeGb: Double?
@@ -48,13 +52,25 @@ struct FrontierProjectsFile: Codable {
     var projects: [FrontierProject]
 }
 
-struct FrontierPrefs: Codable {
-    var autoMirrorScreenshots: Bool
-    var enableGlobalHotkeys: Bool?
+struct UISockMessage: Codable {
+    var style: String?
+    var title: String?
+    var subtitle: String?
+    var badge: String?
+}
 
-    var globalHotkeysEnabled: Bool {
-        return enableGlobalHotkeys ?? true
-    }
+enum HUDStyle: String {
+    case info
+    case success
+    case warning
+    case error
+    case loading
+}
+
+enum PasteboardContentKind {
+    case image
+    case files
+    case other
 }
 
 private var gHotKeyDelegate: AppDelegate?
@@ -78,22 +94,23 @@ private func frontierHotKeyHandler(
     guard status == noErr else { return status }
     DispatchQueue.main.async {
         guard let del = gHotKeyDelegate else { return }
-        if hkID.id == 1 {
-            del.smartPasteToVPS()
-        } else if hkID.id == 2 {
+        if hkID.id == 2 {
             del.toggleVoiceDictation()
+        } else if hkID.id == 3 {
+            del.handleDynamicCmdV()
         }
     }
     return noErr
 }
 
 let HOME = FileManager.default.homeDirectoryForCurrentUser.path
-let BIN_DIR = "\(HOME)/.frontier/bin"
+let FRONTIER_DIR = "\(HOME)/.frontier"
+let BIN_DIR = "\(FRONTIER_DIR)/bin"
 let PATH_ENV = "\(BIN_DIR):\(HOME)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-let RUNTIME_JSON = "\(HOME)/.frontier/runtime-status.json"
-let PROJECTS_JSON = "\(HOME)/.frontier/projects.json"
-let PREFS_JSON = "\(HOME)/.frontier/prefs.json"
-let TARGET_ENV_FILE = "\(HOME)/.frontier/target.env"
+let RUNTIME_JSON = "\(FRONTIER_DIR)/runtime-status.json"
+let PROJECTS_JSON = "\(FRONTIER_DIR)/projects.json"
+let TARGET_ENV_FILE = "\(FRONTIER_DIR)/target.env"
+let UI_SOCK_PATH = "\(FRONTIER_DIR)/ui.sock"
 
 func resolveHelper(_ name: String) -> String {
     let tccSafe = "\(BIN_DIR)/\(name)"
@@ -153,6 +170,19 @@ func tr(_ ru: String, _ en: String) -> String {
     return isRu() ? ru : en
 }
 
+func cleanDisplayText(_ s: String, limit: Int) -> String {
+    let folded = s
+        .replacingOccurrences(of: "\r", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
+        .replacingOccurrences(of: "\t", with: " ")
+    let filtered = String(folded.unicodeScalars.filter { scalar in
+        let cat = scalar.properties.generalCategory
+        return cat != .control && cat != .format
+    })
+    let compact = filtered.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+    return String(compact.prefix(limit))
+}
+
 func localizeSyncStatus(_ raw: String) -> String {
     let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     let low = s.lowercased()
@@ -166,19 +196,27 @@ func localizeSyncStatus(_ raw: String) -> String {
         return tr("Синхронизация…", "Syncing…")
     }
     if low.contains("stopped") || low.contains("paused") {
-        return tr("Синк остановлен", "Sync stopped")
+        return tr("Синк на паузе", "Sync paused")
     }
     if low.contains("disconnected") || low.contains("connecting") || low.contains("halted") {
         return tr("Синк переподключается", "Sync reconnecting")
     }
     if low.contains("no synced") || low.contains("not configured") || s.isEmpty || s == "—" {
-        return tr("Папки не подключены", "No synced folders")
+        return tr("Нет папок", "No synced folders")
     }
     return s
 }
 
 func shellQuote(_ s: String) -> String {
     return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+func sshAlias() -> String {
+    let env = readTargetEnv()
+    if let a = env["CC_SSH_ALIAS"], !a.isEmpty {
+        return a
+    }
+    return "frontier-vps"
 }
 
 func detectLanIPv4() -> String? {
@@ -216,7 +254,7 @@ func detectLanIPv4() -> String? {
     return preferred ?? fallback
 }
 
-func makeQRCodeImage(from text: String, size: CGFloat = 200) -> NSImage? {
+func makeQRCodeImage(from text: String, size: CGFloat = 180) -> NSImage? {
     guard let data = text.data(using: .utf8),
           let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
     filter.setValue(data, forKey: "inputMessage")
@@ -229,7 +267,7 @@ func makeQRCodeImage(from text: String, size: CGFloat = 200) -> NSImage? {
     return NSImage(cgImage: cgImage, size: NSSize(width: size, height: size))
 }
 
-func runProcess(_ executable: String, args: [String], timeoutSec: Double = 8.0) -> (Int32, String) {
+func runProcess(_ executable: String, args: [String], timeoutSec: Double = 8.0, mergeStderr: Bool = true) -> (Int32, String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: executable)
     p.arguments = args
@@ -239,7 +277,7 @@ func runProcess(_ executable: String, args: [String], timeoutSec: Double = 8.0) 
     p.environment = env
     let out = Pipe()
     p.standardOutput = out
-    p.standardError = out
+    p.standardError = mergeStderr ? out : FileHandle.nullDevice
     do {
         try p.run()
     } catch {
@@ -281,10 +319,46 @@ func runProcess(_ executable: String, args: [String], timeoutSec: Double = 8.0) 
     return (p.terminationStatus, String(data: copy, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
 }
 
-func runAppleScript(_ script: String, args: [String], timeoutSec: Double = 5.0) {
+@discardableResult
+func runAppleScript(_ script: String, args: [String], timeoutSec: Double = 5.0) -> Bool {
     var argv = ["-e", script, "--"]
     argv.append(contentsOf: args)
-    _ = runProcess("/usr/bin/osascript", args: argv, timeoutSec: timeoutSec)
+    let (rc, _) = runProcess("/usr/bin/osascript", args: argv, timeoutSec: timeoutSec)
+    return rc == 0
+}
+
+func isQuarantinedUnapproved(_ appPath: String) -> Bool {
+    var buf = [CChar](repeating: 0, count: 256)
+    let len = getxattr(appPath, "com.apple.quarantine", &buf, buf.count - 1, 0, 0)
+    guard len > 0 else { return false }
+    buf[len] = 0
+    let raw = String(cString: buf)
+    guard let firstHex = raw.split(separator: ";").first,
+          let flags = UInt32(firstHex, radix: 16) else {
+        return false
+    }
+    // Bit 0x0040 marks Gatekeeper user-approved applications
+    return (flags & 0x0040) == 0
+}
+
+func findAppBundle(_ name: String) -> String? {
+    let fm = FileManager.default
+    let candidates = ["/Applications/\(name).app", "\(HOME)/Applications/\(name).app"]
+    for c in candidates where fm.fileExists(atPath: c) {
+        return c
+    }
+    return nil
+}
+
+func appReadyToLaunch(_ name: String) -> Bool {
+    guard let path = findAppBundle(name) else { return false }
+    return !isQuarantinedUnapproved(path)
+}
+
+func wezTermHasFrontierConfig() -> Bool {
+    let cfg = "\(HOME)/.config/wezterm/wezterm.lua"
+    guard let text = try? String(contentsOfFile: cfg, encoding: .utf8) else { return false }
+    return text.contains("managed-by: frontier")
 }
 
 func resolveCodeCLI() -> String? {
@@ -310,6 +384,7 @@ func resolveCursorCLI() -> String? {
         "/usr/local/bin/cursor",
         "/opt/homebrew/bin/cursor",
         "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+        "\(HOME)/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
     ]
     for c in candidates where fm.isExecutableFile(atPath: c) {
         return c
@@ -317,9 +392,18 @@ func resolveCursorCLI() -> String? {
     return nil
 }
 
-func appExists(_ name: String) -> Bool {
-    let fm = FileManager.default
-    return fm.fileExists(atPath: "/Applications/\(name).app") || fm.fileExists(atPath: "\(HOME)/Applications/\(name).app")
+func hasVSCodeInstalled() -> Bool {
+    if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.microsoft.VSCode") != nil {
+        return true
+    }
+    return resolveCodeCLI() != nil
+}
+
+func hasCursorInstalled() -> Bool {
+    if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.todesktop.230313mzl4w4u92") != nil {
+        return true
+    }
+    return resolveCursorCLI() != nil
 }
 
 func spawnDetached(_ executable: String, args: [String]) -> Bool {
@@ -334,21 +418,96 @@ func spawnDetached(_ executable: String, args: [String]) -> Bool {
     p.standardError = FileHandle.nullDevice
     do {
         try p.run()
+        DispatchQueue.global(qos: .background).async {
+            p.waitUntilExit()
+        }
         return true
     } catch {
         return false
     }
 }
 
-func openCommandInTerminal(_ command: String, cwd: String? = nil) {
-    let cdPrefix = cwd.map { "cd \(shellQuote($0)) && " } ?? ""
-    let fullCmd = "\(cdPrefix)\(command)"
-    if appExists("WezTerm") {
-        var args = ["start"]
-        if let dir = cwd {
-            args.append(contentsOf: ["--cwd", dir])
+func openRemoteIDE(scheme: String, remotePath: String, fallbackCLI: () -> String?) -> Bool {
+    let cleanPath = remotePath.hasPrefix("/") ? remotePath : "/\(remotePath)"
+    var allowed = CharacterSet.urlPathAllowed
+    allowed.remove(charactersIn: "?#")
+    let encodedPath = cleanPath.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanPath
+    let uri = "\(scheme)://vscode-remote/ssh-remote+\(sshAlias())\(encodedPath)"
+    let (rc, _) = runProcess("/usr/bin/open", args: [uri], timeoutSec: 8.0)
+    if rc == 0 {
+        return true
+    }
+    if let bin = fallbackCLI() {
+        let (rc2, _) = runProcess(bin, args: ["--remote", "ssh-remote+\(sshAlias())", cleanPath], timeoutSec: 10.0)
+        return rc2 == 0
+    }
+    return false
+}
+
+func runningTerminalIds() -> Set<String> {
+    var out = Set<String>()
+    for app in NSWorkspace.shared.runningApplications {
+        guard let bid = app.bundleIdentifier else { continue }
+        switch bid {
+        case "com.mitchellh.ghostty": out.insert("ghostty")
+        case "com.googlecode.iterm2": out.insert("iterm")
+        case "com.github.wez.wezterm": out.insert("wezterm")
+        case "com.apple.Terminal": out.insert("terminal")
+        default: break
         }
-        args.append(contentsOf: ["--", "/bin/bash", "-lc", fullCmd])
+    }
+    return out
+}
+
+func openCommandInTerminal(_ command: String) -> Bool {
+    let preferred = (readTargetEnv()["FRONTIER_TERMINAL"] ?? "").lowercased()
+    let running = runningTerminalIds()
+
+    func tryGhostty() -> Bool {
+        guard appReadyToLaunch("Ghostty") else { return false }
+        if running.contains("ghostty") {
+            let script = """
+            on run argv
+                set cmd to item 1 of argv
+                tell application "Ghostty"
+                    activate
+                    set cfg to new surface configuration
+                    set command of cfg to ("/bin/bash -lc " & quoted form of cmd)
+                    if (count of windows) > 0 then
+                        new tab in front window with configuration cfg
+                    else
+                        new window with configuration cfg
+                    end if
+                end tell
+            end run
+            """
+            if runAppleScript(script, args: [command], timeoutSec: 5.0) {
+                return true
+            }
+        }
+        let (rc, _) = runProcess("/usr/bin/open", args: ["-a", "Ghostty", "--args", "-e", "/bin/bash", "-lc", command], timeoutSec: 5.0)
+        return rc == 0
+    }
+
+    func tryITerm() -> Bool {
+        guard appReadyToLaunch("iTerm") else { return false }
+        let script = """
+        on run argv
+            tell application "iTerm"
+                activate
+                if (count of windows) > 0 then
+                    tell current window to create tab with default profile command (item 1 of argv)
+                else
+                    create window with default profile command (item 1 of argv)
+                end if
+            end tell
+        end run
+        """
+        return runAppleScript(script, args: [command], timeoutSec: 5.0)
+    }
+
+    func tryWezTerm() -> Bool {
+        guard appReadyToLaunch("WezTerm") else { return false }
         let wezCandidates = [
             "/opt/homebrew/bin/wezterm",
             "/usr/local/bin/wezterm",
@@ -356,48 +515,56 @@ func openCommandInTerminal(_ command: String, cwd: String? = nil) {
             "\(HOME)/Applications/WezTerm.app/Contents/MacOS/wezterm",
         ]
         if let wezBin = wezCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-            // Launch detached: when no GUI window exists yet, `wezterm start` stays alive for the window lifetime
-            if spawnDetached(wezBin, args: args) { return }
+            return spawnDetached(wezBin, args: ["start", "--", "/bin/bash", "-lc", command])
         }
+        return false
     }
-    if appExists("Ghostty") {
-        let (rc, _) = runProcess("/usr/bin/open", args: ["-na", "Ghostty", "--args", "-e", "/bin/bash", "-lc", fullCmd], timeoutSec: 5.0)
-        if rc == 0 { return }
-    }
-    if appExists("iTerm") {
+
+    func tryAppleTerminal() -> Bool {
         let script = """
         on run argv
-            tell application "iTerm" to create window with default profile command (item 1 of argv)
+            tell application "Terminal"
+                activate
+                do script (item 1 of argv)
+            end tell
         end run
         """
-        runAppleScript(script, args: [fullCmd], timeoutSec: 5.0)
-        return
+        return runAppleScript(script, args: [command], timeoutSec: 5.0)
     }
-    let script = """
-    on run argv
-        tell application "Terminal"
-            activate
-            do script (item 1 of argv)
-        end tell
-    end run
-    """
-    runAppleScript(script, args: [fullCmd], timeoutSec: 5.0)
-}
 
-func loadPrefs() -> FrontierPrefs {
-    if let data = try? Data(contentsOf: URL(fileURLWithPath: PREFS_JSON)),
-       let p = try? JSONDecoder().decode(FrontierPrefs.self, from: data) {
-        return p
+    var order: [String] = []
+    func appendUnique(_ name: String) {
+        if !order.contains(name) { order.append(name) }
     }
-    return FrontierPrefs(autoMirrorScreenshots: true, enableGlobalHotkeys: true)
-}
 
-func savePrefs(_ prefs: FrontierPrefs) {
-    let dir = URL(fileURLWithPath: PREFS_JSON).deletingLastPathComponent()
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    if let data = try? JSONEncoder().encode(prefs) {
-        try? data.write(to: URL(fileURLWithPath: PREFS_JSON), options: .atomic)
+    // 1. Explicit user preference in target.env
+    switch preferred {
+    case "ghostty": appendUnique("ghostty")
+    case "iterm", "iterm2": appendUnique("iterm")
+    case "wezterm": appendUnique("wezterm")
+    case "terminal": appendUnique("terminal")
+    default: break
     }
+    // 2. Currently running terminals (respect what the user actually has open)
+    for t in ["ghostty", "iterm", "wezterm", "terminal"] where running.contains(t) {
+        appendUnique(t)
+    }
+    // 3. Installed non-quarantined terminals, always ending with Apple Terminal.app
+    for t in ["ghostty", "iterm", "wezterm", "terminal"] {
+        appendUnique(t)
+    }
+
+    for term in order {
+        let ok: Bool
+        switch term {
+        case "ghostty": ok = tryGhostty()
+        case "iterm": ok = tryITerm()
+        case "wezterm": ok = tryWezTerm()
+        default: ok = tryAppleTerminal()
+        }
+        if ok { return true }
+    }
+    return false
 }
 
 func loadCachedStatus(maxAgeSec: Int = 20) -> FrontierStatus? {
@@ -432,7 +599,10 @@ func loadOrProbeStatus() -> FrontierStatus {
         quarantineActive: false,
         mirroredPorts: [],
         vpsAgentsCount: 0,
+        claudeProcesses: 0,
+        claudeLoggedIn: nil,
         tmuxSessions: [],
+        tmuxClientsCount: 0,
         architectState: "offline",
         tgProxyState: "offline",
         diskFreeGb: nil,
@@ -452,8 +622,195 @@ if CommandLine.arguments.contains("--cli-status") {
     exit(st.online ? 0 : 1)
 }
 
+// MARK: - Non-Activating Native HUD Pill (replaces silently dropped macOS UserNotifications)
+
+class FrontierHUDPanel: NSPanel {
+    var onClickDismiss: (() -> Void)?
+
+    override var canBecomeKey: Bool { return false }
+    override var canBecomeMain: Bool { return false }
+
+    override func mouseDown(with event: NSEvent) {
+        onClickDismiss?()
+    }
+}
+
+class FrontierHUDController {
+    private var panel: FrontierHUDPanel?
+    private var dismissWork: DispatchWorkItem?
+
+    func show(style: HUDStyle, title: String, subtitle: String? = nil, anchorButton: NSStatusBarButton?, duration: TimeInterval? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.dismissWork?.cancel()
+            self.dismissWork = nil
+
+            let cleanTitle = cleanDisplayText(title, limit: 80)
+            let cleanSub = subtitle.map { cleanDisplayText($0, limit: 180) }.flatMap { $0.isEmpty ? nil : $0 }
+            let panelWidth: CGFloat = 310
+            let padX: CGFloat = 13
+            let padY: CGFloat = 10
+            let iconSize: CGFloat = 18
+            let gapX: CGFloat = 10
+            let textWidth = panelWidth - padX * 2 - iconSize - gapX
+
+            let titleField = NSTextField(wrappingLabelWithString: cleanTitle)
+            titleField.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+            titleField.textColor = .labelColor
+            titleField.maximumNumberOfLines = 2
+            titleField.lineBreakMode = .byTruncatingTail
+            let titleSize = titleField.sizeThatFits(NSSize(width: textWidth, height: 40))
+
+            var subField: NSTextField?
+            var subHeight: CGFloat = 0
+            if let sub = cleanSub {
+                let sf = NSTextField(wrappingLabelWithString: sub)
+                sf.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+                sf.textColor = .secondaryLabelColor
+                sf.maximumNumberOfLines = 2
+                sf.lineBreakMode = .byTruncatingTail
+                subHeight = sf.sizeThatFits(NSSize(width: textWidth, height: 38)).height
+                subField = sf
+            }
+
+            let textTotalH = titleSize.height + (subHeight > 0 ? (3 + subHeight) : 0)
+            let contentH = max(iconSize, textTotalH)
+            let panelHeight = ceil(contentH + padY * 2)
+
+            let fx = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight))
+            fx.material = .hudWindow
+            fx.blendingMode = .behindWindow
+            fx.state = .active
+            fx.wantsLayer = true
+            fx.layer?.cornerRadius = 13
+            fx.layer?.cornerCurve = .continuous
+            fx.layer?.masksToBounds = true
+            fx.layer?.borderWidth = 0.5
+            fx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+
+            let iconY = floor((panelHeight - iconSize) / 2)
+            if style == .loading {
+                let spinner = NSProgressIndicator(frame: NSRect(x: padX, y: iconY, width: iconSize, height: iconSize))
+                spinner.style = .spinning
+                spinner.controlSize = .small
+                spinner.startAnimation(nil)
+                fx.addSubview(spinner)
+            } else {
+                let symName: String
+                let tint: NSColor
+                switch style {
+                case .success:
+                    symName = "checkmark.circle.fill"
+                    tint = .systemGreen
+                case .warning:
+                    symName = "exclamationmark.triangle.fill"
+                    tint = .systemOrange
+                case .error:
+                    symName = "xmark.circle.fill"
+                    tint = .systemRed
+                default:
+                    symName = "terminal.fill"
+                    tint = .labelColor
+                }
+                let iv = NSImageView(frame: NSRect(x: padX, y: iconY, width: iconSize, height: iconSize))
+                iv.imageScaling = .scaleProportionallyDown
+                if let base = NSImage(systemSymbolName: symName, accessibilityDescription: nil) {
+                    let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+                        .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
+                    iv.image = base.withSymbolConfiguration(cfg) ?? base
+                }
+                fx.addSubview(iv)
+            }
+
+            let textX = padX + iconSize + gapX
+            let topTextY = floor((panelHeight - textTotalH) / 2)
+            if let sf = subField {
+                sf.frame = NSRect(x: textX, y: topTextY, width: textWidth, height: ceil(subHeight))
+                fx.addSubview(sf)
+                titleField.frame = NSRect(x: textX, y: topTextY + ceil(subHeight) + 3, width: textWidth, height: ceil(titleSize.height))
+                fx.addSubview(titleField)
+            } else {
+                titleField.frame = NSRect(x: textX, y: topTextY, width: textWidth, height: ceil(titleSize.height))
+                fx.addSubview(titleField)
+            }
+
+            let origin = self.computeOrigin(size: NSSize(width: panelWidth, height: panelHeight), anchorButton: anchorButton)
+            let frame = NSRect(origin: origin, size: NSSize(width: panelWidth, height: panelHeight))
+
+            let p: FrontierHUDPanel
+            if let existing = self.panel {
+                p = existing
+                p.setFrame(frame, display: false)
+            } else {
+                p = FrontierHUDPanel(
+                    contentRect: frame,
+                    styleMask: [.borderless, .nonactivatingPanel],
+                    backing: .buffered,
+                    defer: false
+                )
+                p.isFloatingPanel = true
+                p.level = .statusBar
+                p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+                p.isOpaque = false
+                p.backgroundColor = .clear
+                p.hasShadow = true
+                p.hidesOnDeactivate = false
+                p.onClickDismiss = { [weak self] in self?.dismiss() }
+                self.panel = p
+            }
+
+            p.contentView = fx
+            p.alphaValue = 0
+            p.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                p.animator().alphaValue = 1.0
+            }
+
+            if style != .loading {
+                let ttl = duration ?? ((style == .error || style == .warning) ? 4.2 : 2.8)
+                let work = DispatchWorkItem { [weak self] in self?.dismiss() }
+                self.dismissWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + ttl, execute: work)
+            }
+        }
+    }
+
+    func dismiss() {
+        DispatchQueue.main.async {
+            self.dismissWork?.cancel()
+            self.dismissWork = nil
+            guard let p = self.panel else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                p.animator().alphaValue = 0.0
+            }, completionHandler: {
+                if p.alphaValue <= 0.01 {
+                    p.orderOut(nil)
+                }
+            })
+        }
+    }
+
+    private func computeOrigin(size: NSSize, anchorButton: NSStatusBarButton?) -> NSPoint {
+        if let btn = anchorButton, let win = btn.window {
+            let btnFrame = win.frame
+            let screen = win.screen ?? NSScreen.main
+            let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            var x = round(btnFrame.midX - size.width / 2)
+            x = max(vis.minX + 10, min(x, vis.maxX - size.width - 10))
+            let y = round(btnFrame.minY - size.height - 6)
+            return NSPoint(x: x, y: max(vis.minY + 10, y))
+        }
+        let vis = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        return NSPoint(x: vis.maxX - size.width - 14, y: vis.maxY - size.height - 10)
+    }
+}
+
+// MARK: - Drag-and-Drop Overlay on Menu Bar Button
+
 class StatusDropOverlayView: NSView {
-    var onFilesDropped: (([URL]) -> Void)?
+    var onURLsDropped: (([URL]) -> Void)?
     weak var highlightButton: NSStatusBarButton?
 
     override init(frame frameRect: NSRect) {
@@ -494,10 +851,12 @@ class StatusDropOverlayView: NSView {
         guard let urls = pb.readObjects(forClasses: [NSURL.self], options: opts) as? [URL], !urls.isEmpty else {
             return false
         }
-        onFilesDropped?(urls.filter { $0.isFileURL })
+        onURLsDropped?(urls.filter { $0.isFileURL })
         return true
     }
 }
+
+// MARK: - Instant QR Phone Preview Popover (opens immediately with spinner, morphs copy button inline)
 
 class QRPreviewViewController: NSViewController {
     let port: Int
@@ -505,6 +864,14 @@ class QRPreviewViewController: NSViewController {
     let urlString: String
     var onCopy: ((String) -> Void)?
     var onClose: (() -> Void)?
+
+    private var spinner: NSProgressIndicator!
+    private var statusLabel: NSTextField!
+    private var qrCard: NSView!
+    private var qrView: NSImageView!
+    private var urlField: NSTextField!
+    private var noteField: NSTextField!
+    private var copyBtn: NSButton!
 
     init(port: Int, lanIP: String) {
         self.port = port
@@ -526,48 +893,93 @@ class QRPreviewViewController: NSViewController {
         title.frame = NSRect(x: 14, y: 294, width: 240, height: 20)
         root.addSubview(title)
 
+        // Loading state visible within <16ms while LAN tunnel binds
+        spinner = NSProgressIndicator(frame: NSRect(x: 120, y: 186, width: 28, height: 28))
+        spinner.style = .spinning
+        spinner.controlSize = .regular
+        spinner.startAnimation(nil)
+        root.addSubview(spinner)
+
+        statusLabel = NSTextField(wrappingLabelWithString: tr("Открываю Wi-Fi туннель…", "Opening Wi-Fi tunnel…"))
+        statusLabel.font = NSFont.systemFont(ofSize: 12)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .center
+        statusLabel.frame = NSRect(x: 20, y: 132, width: 228, height: 42)
+        root.addSubview(statusLabel)
+
         // White quiet-zone card so phones scan cleanly in macOS Dark Mode
-        let qrCard = NSView(frame: NSRect(x: 34, y: 84, width: 200, height: 200))
+        qrCard = NSView(frame: NSRect(x: 34, y: 84, width: 200, height: 200))
         qrCard.wantsLayer = true
         qrCard.layer?.backgroundColor = NSColor.white.cgColor
         qrCard.layer?.cornerRadius = 10
+        qrCard.isHidden = true
         root.addSubview(qrCard)
 
-        let qrView = NSImageView(frame: NSRect(x: 10, y: 10, width: 180, height: 180))
+        qrView = NSImageView(frame: NSRect(x: 10, y: 10, width: 180, height: 180))
         qrView.imageScaling = .scaleProportionallyUpOrDown
-        qrView.image = makeQRCodeImage(from: urlString, size: 180)
         qrCard.addSubview(qrView)
 
-        let urlField = NSTextField(labelWithString: urlString)
+        urlField = NSTextField(labelWithString: urlString)
         urlField.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .medium)
         urlField.alignment = .center
         urlField.isSelectable = true
         urlField.frame = NSRect(x: 12, y: 58, width: 244, height: 18)
+        urlField.isHidden = true
         root.addSubview(urlField)
 
-        let note = NSTextField(labelWithString: tr("Только ваш Wi-Fi · закроется с окном", "Local Wi-Fi only · stops when closed"))
-        note.font = NSFont.systemFont(ofSize: 10.5)
-        note.textColor = .secondaryLabelColor
-        note.alignment = .center
-        note.frame = NSRect(x: 12, y: 40, width: 244, height: 15)
-        root.addSubview(note)
+        noteField = NSTextField(labelWithString: tr("Только ваш Wi-Fi · закроется с окном", "Local Wi-Fi only · stops when closed"))
+        noteField.font = NSFont.systemFont(ofSize: 10.5)
+        noteField.textColor = .secondaryLabelColor
+        noteField.alignment = .center
+        noteField.frame = NSRect(x: 12, y: 40, width: 244, height: 15)
+        noteField.isHidden = true
+        root.addSubview(noteField)
 
-        let copyBtn = NSButton(title: tr("Скопировать URL", "Copy URL"), target: self, action: #selector(handleCopy))
+        copyBtn = NSButton(title: tr("Скопировать URL", "Copy URL"), target: self, action: #selector(handleCopy))
         copyBtn.bezelStyle = .rounded
-        copyBtn.frame = NSRect(x: 18, y: 10, width: 122, height: 24)
+        copyBtn.frame = NSRect(x: 18, y: 10, width: 126, height: 24)
+        copyBtn.isEnabled = false
         root.addSubview(copyBtn)
 
         let closeBtn = NSButton(title: tr("Закрыть", "Done"), target: self, action: #selector(handleClose))
         closeBtn.bezelStyle = .rounded
         closeBtn.keyEquivalent = "\u{1b}"
-        closeBtn.frame = NSRect(x: 148, y: 10, width: 102, height: 24)
+        closeBtn.frame = NSRect(x: 152, y: 10, width: 98, height: 24)
         root.addSubview(closeBtn)
 
         self.view = root
     }
 
+    func showReady() {
+        spinner.stopAnimation(nil)
+        spinner.isHidden = true
+        statusLabel.isHidden = true
+        qrView.image = makeQRCodeImage(from: urlString, size: 180)
+        qrCard.isHidden = false
+        urlField.isHidden = false
+        noteField.isHidden = false
+        copyBtn.isEnabled = true
+    }
+
+    func showError(_ message: String) {
+        spinner.stopAnimation(nil)
+        spinner.isHidden = true
+        qrCard.isHidden = true
+        urlField.isHidden = true
+        noteField.isHidden = true
+        copyBtn.isEnabled = false
+        statusLabel.isHidden = false
+        statusLabel.textColor = .systemRed
+        statusLabel.stringValue = message
+    }
+
     @objc func handleCopy() {
         onCopy?(urlString)
+        let original = tr("Скопировать URL", "Copy URL")
+        copyBtn.title = tr("✓ Скопировано", "✓ Copied")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.copyBtn.title = original
+        }
     }
 
     @objc func handleClose() {
@@ -575,18 +987,26 @@ class QRPreviewViewController: NSViewController {
     }
 }
 
+// MARK: - AppDelegate
+
 class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
+    var mainMenu: NSMenu!
+    let hud = FrontierHUDController()
     var uiTimer: Timer?
-    var clipTimer: Timer?
+    var pasteStateTimer: Timer?
     var recTimer: Timer?
-    var lastChangeCount: Int = NSPasteboard.general.changeCount
-    var isMirroringImage = false
-    var prefs: FrontierPrefs = loadPrefs()
     var latest: FrontierStatus?
     var isProbing = false
-    var isMenuOpen = false
-    var pendingMenuStatus: FrontierStatus?
+    var isSmartPasting = false
+
+    // Inline status bar activity badge
+    var transientBadge: (symbol: String, text: String, tint: NSColor?)?
+    var badgeResetWork: DispatchWorkItem?
+
+    // Local-only pasteboard classification cache (zero background uploads!)
+    var lastChangeCount: Int = -1
+    var cachedPasteboardKind: PasteboardContentKind = .other
 
     // Wake & network roaming monitor (all mutable state accessed strictly on netQueue)
     let pathMonitor = NWPathMonitor()
@@ -601,51 +1021,188 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     var recordingStart: Date?
     var isTranscribing = false
 
-    // Zero-TCC Carbon global hotkeys (Ctrl+Option+V smart paste, Ctrl+Option+D voice dictation)
+    // Zero-TCC Carbon hotkeys:
+    //   id 2 = Ctrl+Option+D (voice dictation, always armed)
+    //   id 3 = Cmd+V (dynamically armed ONLY while target terminal is frontmost + image/files on pasteboard + online)
     var hotKeyEventHandler: EventHandlerRef?
-    var pasteHotKeyRef: EventHotKeyRef?
     var dictateHotKeyRef: EventHotKeyRef?
+    var cmdVHotKeyRef: EventHotKeyRef?
 
     // Managed in-app QR phone preview popover + LAN ssh -L tunnel
     var qrPopover: NSPopover?
     var qrTunnelProcess: Process?
 
+    // Local HUD Unix socket (`~/.frontier/ui.sock`, 0600)
+    var uiServerFd: Int32 = -1
+    let uiSockQueue = DispatchQueue(label: "com.frontier.uisock", qos: .utility)
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        mainMenu = NSMenu()
+        mainMenu.delegate = self
+        statusItem.menu = mainMenu
+        latest = loadCachedStatus(maxAgeSec: 60)
         updateStatusBarAppearance()
 
         if let btn = statusItem.button {
             let dropView = StatusDropOverlayView(frame: btn.bounds)
             dropView.autoresizingMask = [.width, .height]
             dropView.highlightButton = btn
-            dropView.onFilesDropped = { [weak self] urls in
-                self?.handleDroppedFiles(urls)
+            dropView.onURLsDropped = { [weak self] urls in
+                self?.handleDroppedURLs(urls)
             }
             btn.addSubview(dropView)
         }
 
         setupWakeAndNetworkHealing()
+        setupFrontmostAppObserver()
+        startUISocketServer()
+
         gHotKeyDelegate = self
-        if prefs.globalHotkeysEnabled {
-            registerGlobalHotKeys()
-        }
-        rebuildMenu(status: loadCachedStatus(maxAgeSec: 60))
+        installHotKeyHandler()
         refreshUI()
 
         uiTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
             self?.refreshUI()
         }
 
-        clipTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            self?.pollPasteboardForScreenshot()
+        // Local-only 150ms pasteboard kind classifier to dynamically arm/disarm native Cmd+V
+        pasteStateTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            self?.updateDynamicCmdVHotkey()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         stopQrTunnel()
-        unregisterGlobalHotKeys()
+        unregisterAllHotKeys()
+        stopUISocketServer()
         pathMonitor.cancel()
     }
+
+    // MARK: - Local HUD Socket (`~/.frontier/ui.sock`)
+
+    func startUISocketServer() {
+        uiSockQueue.async { [weak self] in
+            guard let self = self else { return }
+            try? FileManager.default.createDirectory(atPath: FRONTIER_DIR, withIntermediateDirectories: true)
+            unlink(UI_SOCK_PATH)
+
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return }
+
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let pathBytes = Array(UI_SOCK_PATH.utf8CString)
+            let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+            guard pathBytes.count <= maxLen else {
+                Darwin.close(fd)
+                return
+            }
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dst in
+                    for (i, b) in pathBytes.enumerated() {
+                        dst[i] = b
+                    }
+                }
+            }
+            let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let bindRc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, addrLen)
+                }
+            }
+            guard bindRc == 0 else {
+                Darwin.close(fd)
+                return
+            }
+            chmod(UI_SOCK_PATH, 0o600)
+            guard Darwin.listen(fd, 8) == 0 else {
+                Darwin.close(fd)
+                unlink(UI_SOCK_PATH)
+                return
+            }
+            self.uiServerFd = fd
+
+            while true {
+                let cfd = Darwin.accept(fd, nil, nil)
+                if cfd < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                var tv = timeval(tv_sec: 1, tv_usec: 0)
+                setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                var data = Data()
+                var buf = [UInt8](repeating: 0, count: 1024)
+                while data.count < 4096 {
+                    let n = Darwin.read(cfd, &buf, buf.count)
+                    if n <= 0 { break }
+                    data.append(contentsOf: buf[0..<n])
+                    if buf[0..<n].contains(10) { break }
+                }
+                Darwin.close(cfd)
+
+                if let msg = try? JSONDecoder().decode(UISockMessage.self, from: data),
+                   let rawTitle = msg.title, !rawTitle.isEmpty {
+                    let style = HUDStyle(rawValue: (msg.style ?? "info").lowercased()) ?? .info
+                    DispatchQueue.main.async {
+                        self.showHUD(style, rawTitle, msg.subtitle)
+                        if let badge = msg.badge, !badge.isEmpty {
+                            self.flashBadge("checkmark.circle.fill", text: " \(badge)", tint: .systemGreen, clearAfter: 1.8)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func stopUISocketServer() {
+        if uiServerFd >= 0 {
+            Darwin.close(uiServerFd)
+            uiServerFd = -1
+        }
+        unlink(UI_SOCK_PATH)
+    }
+
+    // MARK: - HUD & Inline Status Bar Feedback
+
+    func showHUD(_ style: HUDStyle, _ title: String, _ subtitle: String? = nil, duration: TimeInterval? = nil) {
+        hud.show(style: style, title: title, subtitle: subtitle, anchorButton: statusItem?.button, duration: duration)
+    }
+
+    func setTransientBadge(_ symbol: String, text: String, tint: NSColor? = nil) {
+        DispatchQueue.main.async {
+            self.badgeResetWork?.cancel()
+            self.badgeResetWork = nil
+            self.transientBadge = (symbol, text, tint)
+            self.updateStatusBarAppearance()
+        }
+    }
+
+    func flashBadge(_ symbol: String, text: String, tint: NSColor? = nil, clearAfter: TimeInterval = 1.8) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.badgeResetWork?.cancel()
+            self.transientBadge = (symbol, text, tint)
+            self.updateStatusBarAppearance()
+            let work = DispatchWorkItem { [weak self] in
+                self?.transientBadge = nil
+                self?.updateStatusBarAppearance()
+            }
+            self.badgeResetWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + clearAfter, execute: work)
+        }
+    }
+
+    func clearTransientBadge() {
+        DispatchQueue.main.async {
+            self.badgeResetWork?.cancel()
+            self.badgeResetWork = nil
+            self.transientBadge = nil
+            self.updateStatusBarAppearance()
+        }
+    }
+
+    // MARK: - Wake, Roaming & Active App Observers
 
     func setupWakeAndNetworkHealing() {
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -673,6 +1230,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         pathMonitor.start(queue: netQueue)
     }
 
+    func setupFrontmostAppObserver() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleFrontmostAppChanged),
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+    }
+
+    @objc func handleFrontmostAppChanged() {
+        updateDynamicCmdVHotkey()
+    }
+
     @objc func handleSystemWake() {
         netQueue.async { [weak self] in
             self?.scheduleAutoReconnectOnNetQueue(force: false)
@@ -695,12 +1265,172 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         netQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
+    // MARK: - Zero-TCC Dynamic Cmd+V & Voice Dictation Hotkeys
+
+    func installHotKeyHandler() {
+        unregisterAllHotKeys()
+        var eventSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            frontierHotKeyHandler,
+            1,
+            &eventSpec,
+            nil,
+            &hotKeyEventHandler
+        )
+        let sig: OSType = 0x46524E54 // 'FRNT'
+        let dictID = EventHotKeyID(signature: sig, id: 2)
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_D),
+            UInt32(controlKey | optionKey),
+            dictID,
+            GetApplicationEventTarget(),
+            0,
+            &dictateHotKeyRef
+        )
+        updateDynamicCmdVHotkey()
+    }
+
+    func unregisterAllHotKeys() {
+        disarmCmdVHotkey()
+        if let ref = dictateHotKeyRef {
+            UnregisterEventHotKey(ref)
+            dictateHotKeyRef = nil
+        }
+        if let handler = hotKeyEventHandler {
+            RemoveEventHandler(handler)
+            hotKeyEventHandler = nil
+        }
+    }
+
+    func classifyLocalPasteboard() -> PasteboardContentKind {
+        let pb = NSPasteboard.general
+        let current = pb.changeCount
+        if current == lastChangeCount {
+            return cachedPasteboardKind
+        }
+        lastChangeCount = current
+        let types = pb.types ?? []
+        let sensitiveTypes: Set<NSPasteboard.PasteboardType> = [
+            NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
+            NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
+            NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"),
+        ]
+        if types.contains(where: { sensitiveTypes.contains($0) }) {
+            cachedPasteboardKind = .other
+            return .other
+        }
+        if types.contains(.fileURL) {
+            cachedPasteboardKind = .files
+            return .files
+        }
+        if let imgIdx = types.firstIndex(where: { $0 == .png || $0 == .tiff }) {
+            if let strIdx = types.firstIndex(of: .string), strIdx < imgIdx {
+                cachedPasteboardKind = .other
+            } else {
+                cachedPasteboardKind = .image
+            }
+            return cachedPasteboardKind
+        }
+        cachedPasteboardKind = .other
+        return .other
+    }
+
+    func isTargetTerminalFrontmost() -> Bool {
+        guard let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
+            return false
+        }
+        switch bid {
+        case "com.apple.Terminal", "com.mitchellh.ghostty", "com.googlecode.iterm2":
+            return true
+        case "com.github.wez.wezterm":
+            return !wezTermHasFrontierConfig()
+        default:
+            return false
+        }
+    }
+
+    func hasAttachedRemoteSession() -> Bool {
+        guard let st = latest, st.online else { return false }
+        if let clients = st.tmuxClientsCount {
+            return clients > 0
+        }
+        return !(st.tmuxSessions?.isEmpty ?? true)
+    }
+
+    func updateDynamicCmdVHotkey() {
+        let kind = classifyLocalPasteboard()
+        let shouldArm = isTargetTerminalFrontmost()
+            && (kind == .image || kind == .files)
+            && hasAttachedRemoteSession()
+        if shouldArm {
+            armCmdVHotkey()
+        } else {
+            disarmCmdVHotkey()
+        }
+    }
+
+    func armCmdVHotkey() {
+        guard cmdVHotKeyRef == nil, hotKeyEventHandler != nil else { return }
+        let sig: OSType = 0x46524E54 // 'FRNT'
+        let cmdVID = EventHotKeyID(signature: sig, id: 3)
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_V),
+            UInt32(cmdKey),
+            cmdVID,
+            GetApplicationEventTarget(),
+            0,
+            &cmdVHotKeyRef
+        )
+    }
+
+    func disarmCmdVHotkey() {
+        if let ref = cmdVHotKeyRef {
+            UnregisterEventHotKey(ref)
+            cmdVHotKeyRef = nil
+        }
+    }
+
+    func handleDynamicCmdV() {
+        let kind = classifyLocalPasteboard()
+        guard (kind == .image || kind == .files), isTargetTerminalFrontmost(), hasAttachedRemoteSession() else {
+            disarmCmdVHotkey()
+            return
+        }
+        guard !isSmartPasting else { return }
+        isSmartPasting = true
+        setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (rc, out) = runProcess(resolveHelper("cc-smart-paste"), args: [], timeoutSec: 25.0)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isSmartPasting = false
+                if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    if out.hasPrefix("IMAGE_PASTED") {
+                        self.showHUD(.success, tr("Скриншот вставлен", "Screenshot pasted"))
+                    } else if out.hasPrefix("FILES_PASTED:") {
+                        let countStr = out.split(separator: ":").dropFirst().first.map(String.init) ?? "1"
+                        self.showHUD(.success, tr("Файл вставлен (\(countStr))", "File pasted (\(countStr))"))
+                    }
+                } else {
+                    self.clearTransientBadge()
+                    self.showHUD(.warning, tr("Нет активного окна Claude Code", "No active Claude Code window"))
+                }
+            }
+        }
+    }
+
+    // MARK: - Status Bar Appearance
+
     func symbolImage(_ name: String, tinted: NSColor? = nil) -> NSImage? {
         guard let base = NSImage(systemSymbolName: name, accessibilityDescription: "Frontier") else {
             return nil
         }
         if let color = tinted {
-            let cfg = NSImage.SymbolConfiguration(paletteColors: [color])
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
             let img = base.withSymbolConfiguration(cfg) ?? base
             img.isTemplate = false
             return img
@@ -712,13 +1442,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     func updateStatusBarAppearance() {
-        guard let btn = statusItem.button else { return }
+        guard let btn = statusItem?.button else { return }
         btn.imagePosition = .imageLeading
         if let start = recordingStart {
             let secs = max(0, Int(Date().timeIntervalSince(start)))
             btn.image = symbolImage("waveform.circle.fill", tinted: .systemRed)
             btn.title = String(format: " %d:%02d", secs / 60, secs % 60)
-            let label = tr("Frontier: идёт запись голоса", "Frontier: recording voice")
+            let label = tr("Frontier: запись голоса", "Frontier: recording voice")
             btn.toolTip = label
             btn.setAccessibilityLabel(label)
             return
@@ -731,6 +1461,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             btn.setAccessibilityLabel(label)
             return
         }
+        if let badge = transientBadge {
+            btn.image = symbolImage(badge.symbol, tinted: badge.tint)
+            btn.title = badge.text
+            return
+        }
         if let st = latest {
             if st.online && st.hygieneOk {
                 btn.image = symbolImage("terminal.fill")
@@ -740,7 +1475,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 btn.toolTip = label
                 btn.setAccessibilityLabel(label)
             } else if st.online {
-                btn.image = symbolImage("exclamationmark.triangle.fill")
+                btn.image = symbolImage("exclamationmark.triangle.fill", tinted: .systemOrange)
                 btn.title = " \(st.targetLoc)"
                 let label = tr("Frontier: проверьте IP сервера", "Frontier: check server IP")
                 btn.toolTip = label
@@ -748,7 +1483,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             } else {
                 btn.image = symbolImage("bolt.slash")
                 btn.title = " \(st.targetLoc)"
-                let label = tr("Frontier: нет связи с сервером", "Frontier: server unreachable")
+                let label = tr("Frontier: сервер недоступен", "Frontier: server unreachable")
                 btn.toolTip = label
                 btn.setAccessibilityLabel(label)
             }
@@ -763,7 +1498,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     func refreshUI() {
         if let st = loadCachedStatus(maxAgeSec: 20) {
             self.latest = st
-            self.rebuildMenu(status: st)
+            self.updateStatusBarAppearance()
+            self.updateDynamicCmdVHotkey()
             return
         }
         guard !isProbing else { return }
@@ -771,150 +1507,160 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let st = loadOrProbeStatus()
             DispatchQueue.main.async {
-                self?.isProbing = false
-                self?.latest = st
-                self?.rebuildMenu(status: st)
+                guard let self = self else { return }
+                self.isProbing = false
+                self.latest = st
+                self.updateStatusBarAppearance()
+                self.updateDynamicCmdVHotkey()
             }
         }
     }
 
-    func pollPasteboardForScreenshot() {
-        guard prefs.autoMirrorScreenshots, !isMirroringImage else { return }
-        let pb = NSPasteboard.general
-        let current = pb.changeCount
-        guard current != lastChangeCount else { return }
-        lastChangeCount = current
+    // MARK: - Drag-and-Drop onto Menu Bar Icon (Files & Folders)
 
-        // Mirror image copies (screenshots, CleanShot, browser "Copy Image") while NEVER uploading
-        // concealed/transient password-manager items, plain text, or Finder file URLs.
-        let types = pb.types ?? []
-        let sensitiveTypes: Set<NSPasteboard.PasteboardType> = [
-            NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
-            NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
-            NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"),
-        ]
-        if types.contains(.fileURL) || types.contains(where: { sensitiveTypes.contains($0) }) {
-            return
-        }
-        let imgIdx = types.firstIndex(where: { $0 == .png || $0 == .tiff })
-        guard let iIdx = imgIdx else { return }
-        if let strIdx = types.firstIndex(of: .string), strIdx < iIdx {
-            return
-        }
-
-        var pngData: Data? = pb.data(forType: .png)
-        if pngData == nil, let tiff = pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff) {
-            pngData = rep.representation(using: .png, properties: [:])
-        }
-        guard let finalPng = pngData, !finalPng.isEmpty else { return }
-
-        isMirroringImage = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            defer {
-                DispatchQueue.main.async { self?.isMirroringImage = false }
-            }
-            let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cc-auto-\(UUID().uuidString).png")
-            defer { try? FileManager.default.removeItem(at: tmp) }
-            if (try? finalPng.write(to: tmp, options: .atomic)) != nil {
-                _ = runProcess(resolveHelper("cc-push-clip-image"), args: [tmp.path], timeoutSec: 8.0)
+    func handleDroppedURLs(_ urls: [URL]) {
+        var dirs: [URL] = []
+        var files: [URL] = []
+        for u in urls {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                dirs.append(u)
+            } else {
+                files.append(u)
             }
         }
-    }
 
-    func handleDroppedFiles(_ urls: [URL]) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            var remotePaths: [String] = []
-            for u in urls {
-                var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+        if !dirs.isEmpty {
+            let folder = dirs[0]
+            let folderName = folder.lastPathComponent
+            setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+            showHUD(.loading, tr("Подключаю папку «\(folderName)»…", "Syncing folder “\(folderName)”…"))
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let (rc, out) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folder.path], timeoutSec: 40.0)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if rc == 0 {
+                        self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                        self.showHUD(.success, tr("Папка «\(folderName)» подключена", "Folder “\(folderName)” synced"))
+                        self.manualRefresh()
+                    } else {
+                        self.clearTransientBadge()
+                        let errLine = out.split(separator: "\n").last.map(String.init) ?? tr("Ошибка синхронизации", "Sync failed")
+                        self.showHUD(.error, tr("Не удалось подключить папку", "Could not sync folder"), errLine)
+                    }
+                }
+            }
+            if files.isEmpty { return }
+        }
+
+        guard !files.isEmpty else { return }
+        setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var uploaded = 0
+            var lastName = ""
+            for u in files {
                 let (rc, out) = runProcess(resolveHelper("cc-push-drop-file"), args: ["--paste", "--", u.path], timeoutSec: 30.0)
                 if rc == 0 && !out.isEmpty {
-                    remotePaths.append(out)
+                    uploaded += 1
+                    lastName = u.lastPathComponent
                 }
             }
-            if !remotePaths.isEmpty {
-                let joined = remotePaths.joined(separator: " ")
-                DispatchQueue.main.async {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(joined, forType: .string)
-                    self.lastChangeCount = pb.changeCount
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if uploaded > 0 {
+                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    let title = uploaded == 1
+                        ? tr("Файл отправлен на сервер", "File uploaded to server")
+                        : tr("Файлы отправлены на сервер (\(uploaded))", "Files uploaded to server (\(uploaded))")
+                    self.showHUD(.success, title, uploaded == 1 ? lastName : nil)
+                } else {
+                    self.clearTransientBadge()
+                    self.showHUD(.error, tr("Не удалось отправить файл на сервер", "Could not upload file to server"))
                 }
-                self.notify("Frontier", tr("Файл передан на сервер (\(remotePaths.count)) и вставлен в сессию", "Uploaded (\(remotePaths.count)) and pasted into session"))
-            } else {
-                self.notify("Frontier", tr("Не удалось передать файл на сервер", "Could not upload file to server"))
             }
         }
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        isMenuOpen = true
-    }
+    // MARK: - Dynamic Lean Native Menu (`menuNeedsUpdate`)
 
-    func menuDidClose(_ menu: NSMenu) {
-        isMenuOpen = false
-        if let deferred = pendingMenuStatus {
-            pendingMenuStatus = nil
-            rebuildMenu(status: deferred)
-        }
-    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === mainMenu else { return }
+        menu.removeAllItems()
 
-    func rebuildMenu(status: FrontierStatus?) {
+        let st = loadCachedStatus(maxAgeSec: 60) ?? latest
+        latest = st
         updateStatusBarAppearance()
-        if isMenuOpen {
-            pendingMenuStatus = status
-            return
-        }
-        let menu = NSMenu()
-        menu.delegate = self
 
-        // Status header (compact, pure single-language, zero internal jargon)
-        if let st = status {
+        // 1. Truthful 2-line status header
+        if let st = st {
             let rttText = st.rttMs.map { "\($0) \(tr("мс", "ms"))" } ?? "—"
-            let diskText = st.diskFreeGb.map { String(format: " · %.0f %@", $0, tr("ГБ своб.", "GB free")) } ?? ""
-            let stateText = st.online
-                ? "\(st.targetLoc) · \(rttText)\(diskText)"
-                : tr("Сервер не отвечает", "Server unreachable")
-            addDisabled(menu, stateText)
+            let line1 = st.online
+                ? "\(st.targetLoc) · \(st.targetIp) · \(rttText)"
+                : "\(tr("Сервер недоступен", "Server unreachable")) · \(st.targetIp)"
+            addDisabled(menu, line1)
 
-            let ipPart = !st.online
-                ? st.targetIp
-                : (st.hygieneOk ? tr("Один IP", "Single IP") : tr("Проверьте IP", "Check server IP"))
-            let syncPart = localizeSyncStatus(st.mutagenStatus)
-            addDisabled(menu, "\(ipPart) · \(syncPart)")
+            if !st.online {
+                addDisabled(menu, tr("Нажмите Переподключить или проверьте сеть", "Click Reconnect or check network"))
+            } else if !st.hygieneOk {
+                addDisabled(menu, tr("Проверьте IP сервера", "Check server IP"))
+            } else if !st.quarantineActive {
+                addDisabled(menu, tr("Активны локальные плагины Claude", "Local Claude plugins active"))
+                menu.addItem(makeItem(tr("Изолировать локальные плагины Claude", "Pause Local Claude Plugins"), action: #selector(toggleMacQuarantine)))
+            } else {
+                addDisabled(menu, "\(tr("Один IP", "Single IP")) · \(localizeSyncStatus(st.mutagenStatus))")
+            }
         } else {
-            addDisabled(menu, tr("Подключение к серверу…", "Connecting…"))
+            addDisabled(menu, tr("Подключение к серверу…", "Connecting to server…"))
         }
 
         menu.addItem(NSMenuItem.separator())
 
-        // Active recording banner if dictating
+        // Active recording stop banner
         if recordingStart != nil {
             menu.addItem(makeItem(tr("Остановить запись и вставить", "Stop Recording & Paste"), action: #selector(toggleVoiceDictation)))
             menu.addItem(NSMenuItem.separator())
         }
 
-        // 1. Primary action: Open Claude Code
-        menu.addItem(makeItem(tr("Открыть Claude Code", "Open Claude Code"), action: #selector(openPrimaryTerminal)))
+        // 2. Primary Launcher (truthful to Claude login state + Option-alternate Mosh)
+        if let st = st, st.online, st.claudeLoggedIn == false {
+            menu.addItem(makeItem(tr("Войти в Claude Code…", "Sign in to Claude Code…"), action: #selector(openLoginInTerminal)))
+            menu.addItem(makeItem(tr("Открыть терминал сервера", "Open Server Terminal"), action: #selector(openPrimaryTerminal)))
+            let moshAlt = makeItem(tr("Открыть через Mosh", "Open via Mosh"), action: #selector(openMoshTerminal))
+            moshAlt.isAlternate = true
+            moshAlt.keyEquivalentModifierMask = [.option]
+            menu.addItem(moshAlt)
+        } else {
+            menu.addItem(makeItem(tr("Открыть Claude Code", "Open Claude Code"), action: #selector(openPrimaryTerminal)))
+            let moshAlt = makeItem(tr("Открыть через Mosh", "Open via Mosh"), action: #selector(openMoshTerminal))
+            moshAlt.isAlternate = true
+            moshAlt.keyEquivalentModifierMask = [.option]
+            menu.addItem(moshAlt)
+        }
 
-        // 2. Projects submenu (always visible, includes native NSOpenPanel folder picker)
+        // 3. Projects submenu (zero Desktop TCC via --project <slug>, AppTranslocation-safe IDE)
         let projects = loadProjects()
         let projMenu = NSMenu()
-        let hasCursor = resolveCursorCLI() != nil
+        let hasVSCode = hasVSCodeInstalled()
+        let hasCursor = hasCursorInstalled()
         for proj in projects {
             let sub = NSMenu()
+
             let tItem = makeItem(tr("Открыть в терминале", "Open in Terminal"), action: #selector(openProjectTerminal(_:)))
-            tItem.representedObject = proj.local
+            tItem.representedObject = proj.name
             sub.addItem(tItem)
 
             let mItem = makeItem(tr("Открыть через Mosh", "Open via Mosh"), action: #selector(openProjectMosh(_:)))
-            mItem.representedObject = proj.local
+            mItem.representedObject = proj.name
+            mItem.isAlternate = true
+            mItem.keyEquivalentModifierMask = [.option]
             sub.addItem(mItem)
 
-            let vItem = makeItem(tr("Открыть в VS Code", "Open in VS Code"), action: #selector(openProjectVSCode(_:)))
-            vItem.representedObject = proj.remote
-            sub.addItem(vItem)
+            if hasVSCode {
+                let vItem = makeItem(tr("Открыть в VS Code", "Open in VS Code"), action: #selector(openProjectVSCode(_:)))
+                vItem.representedObject = proj.remote
+                sub.addItem(vItem)
+            }
 
             if hasCursor {
                 let cItem = makeItem(tr("Открыть в Cursor", "Open in Cursor"), action: #selector(openProjectCursor(_:)))
@@ -927,7 +1673,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             sub.addItem(fItem)
 
             sub.addItem(NSMenuItem.separator())
-            let rmItem = makeItem(tr("Отключить синхронизацию", "Stop Syncing"), action: #selector(removeProjectSync(_:)))
+            let rmItem = makeItem(tr("Отключить синхронизацию…", "Stop Syncing…"), action: #selector(removeProjectSync(_:)))
             rmItem.representedObject = proj.name
             sub.addItem(rmItem)
 
@@ -938,7 +1684,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         if !projects.isEmpty {
             projMenu.addItem(NSMenuItem.separator())
         }
-        projMenu.addItem(makeItem(tr("Добавить папку…", "Add Folder…"), action: #selector(addProjectFolder)))
+        projMenu.addItem(makeItem(tr("Подключить папку…", "Add Folder…"), action: #selector(addProjectFolder)))
+
         let projTitle = projects.isEmpty
             ? tr("Проекты", "Projects")
             : "\(tr("Проекты", "Projects")) (\(projects.count))"
@@ -946,15 +1693,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         projParent.submenu = projMenu
         menu.addItem(projParent)
 
-        // 3. Mirrored Ports submenu (only when dev ports are live)
-        if let st = status, !st.mirroredPorts.isEmpty {
+        // 4. Mirrored Ports submenu (only when dev ports are listening)
+        if let st = st, !st.mirroredPorts.isEmpty {
             let portsMenu = NSMenu()
             for port in st.mirroredPorts {
                 let openItem = makeItem(tr("Открыть localhost:\(port)", "Open localhost:\(port)"), action: #selector(openPortOnMac(_:)))
                 openItem.tag = port
                 portsMenu.addItem(openItem)
 
-                let qrItem = makeItem(tr("Открыть :\(port) на телефоне (QR)…", "Phone Preview :\(port) (QR)…"), action: #selector(showPortQRPopover(_:)))
+                let qrItem = makeItem(tr("На телефоне :\(port) (QR)…", "Phone Preview :\(port) (QR)…"), action: #selector(showPortQRPopover(_:)))
                 qrItem.tag = port
                 portsMenu.addItem(qrItem)
             }
@@ -967,8 +1714,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             menu.addItem(portsParent)
         }
 
-        // 4. Live tmux sessions submenu (when > 0)
-        if let st = status, st.online, let sessions = st.tmuxSessions, !sessions.isEmpty {
+        // 5. Active tmux sessions submenu (when live)
+        if let st = st, st.online, let sessions = st.tmuxSessions, !sessions.isEmpty {
             let sessMenu = NSMenu()
             for sName in sessions {
                 let sItem = makeItem(sName, action: #selector(openTmuxSession(_:)))
@@ -982,7 +1729,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
         menu.addItem(NSMenuItem.separator())
 
-        // 5. Voice input (native AppKit right-aligned shortcut)
+        // 6. Four focused daily actions (zero junk drawer, zero fake checkboxes)
         let voiceTitle = recordingStart != nil
             ? tr("Остановить запись", "Stop Recording")
             : tr("Голосовой ввод", "Voice Input")
@@ -991,56 +1738,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         voiceItem.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(voiceItem)
 
-        // 6. Isolated Anthropic sign-in browser
         menu.addItem(makeItem(tr("Открыть claude.ai", "Open claude.ai"), action: #selector(openAuthBrowser)))
 
-        // 7. Settings submenu
-        let settingsMenu = NSMenu()
+        let qItem = makeItem(tr("Локальные плагины на паузе", "Local Plugins Paused"), action: #selector(toggleMacQuarantine))
+        qItem.state = (st?.quarantineActive ?? false) ? .on : .off
+        menu.addItem(qItem)
 
-        let qItem = makeItem(tr("Пауза локальных расширений Claude", "Pause Local Claude Plugins"), action: #selector(toggleMacQuarantine))
-        qItem.state = (status?.quarantineActive ?? false) ? .on : .off
-        settingsMenu.addItem(qItem)
-
-        let autoImg = makeItem(tr("Скриншоты из буфера на сервер", "Mirror Clipboard Screenshots"), action: #selector(toggleAutoScreenshots))
-        autoImg.state = prefs.autoMirrorScreenshots ? .on : .off
-        settingsMenu.addItem(autoImg)
-
-        let hkItem = makeItem(tr("Горячие клавиши", "Keyboard Shortcuts"), action: #selector(toggleGlobalHotKeys))
-        hkItem.state = prefs.globalHotkeysEnabled ? .on : .off
-        settingsMenu.addItem(hkItem)
-
-        settingsMenu.addItem(NSMenuItem.separator())
-        let pasteItem = makeItem(tr("Вставить файл или скриншот", "Paste File or Screenshot"), action: #selector(smartPasteToVPS))
-        pasteItem.keyEquivalent = "v"
-        pasteItem.keyEquivalentModifierMask = [.control, .option]
-        settingsMenu.addItem(pasteItem)
-
-        settingsMenu.addItem(makeItem(tr("Подключиться через Mosh", "Connect via Mosh"), action: #selector(openMoshTerminal)))
-        settingsMenu.addItem(makeItem(tr("Открыть в VS Code", "Open in VS Code"), action: #selector(openVSCode)))
-        if hasCursor {
-            settingsMenu.addItem(makeItem(tr("Открыть в Cursor", "Open in Cursor"), action: #selector(openCursor)))
-        }
-
-        settingsMenu.addItem(NSMenuItem.separator())
-        settingsMenu.addItem(makeItem(tr("Проверить соединение и IP", "Verify Connection & IP"), action: #selector(runHygieneCheck)))
-        settingsMenu.addItem(makeItem(tr("Переподключить", "Reconnect"), action: #selector(forceReconnect)))
-        settingsMenu.addItem(makeItem(tr("Сохранить копию переписок", "Back Up Chats"), action: #selector(runBackup)))
-        settingsMenu.addItem(makeItem(tr("Скопировать SSH-ключ для GitHub", "Copy GitHub SSH Key"), action: #selector(copyVpsGitHubKey)))
-        settingsMenu.addItem(makeItem(tr("Памятка (PDF)", "Quick Guide (PDF)"), action: #selector(openCheatSheet)))
-
-        let settingsParent = NSMenuItem(title: tr("Настройки", "Settings"), action: nil, keyEquivalent: "")
-        settingsParent.submenu = settingsMenu
-        menu.addItem(settingsParent)
+        menu.addItem(makeItem(tr("Переподключить", "Reconnect"), action: #selector(forceReconnect)))
 
         menu.addItem(NSMenuItem.separator())
 
-        // 8. Quit
+        // 7. Quit + Option-alternate Stop Services & Quit
         let quitItem = makeItem(tr("Выйти", "Quit Frontier"), action: #selector(quitApp))
         quitItem.keyEquivalent = "q"
         quitItem.keyEquivalentModifierMask = [.command]
         menu.addItem(quitItem)
 
-        statusItem.menu = menu
+        let stopQuitItem = makeItem(tr("Остановить службы и выйти", "Stop Services & Quit"), action: #selector(stopServicesAndQuit))
+        stopQuitItem.keyEquivalent = "q"
+        stopQuitItem.keyEquivalentModifierMask = [.command, .option]
+        stopQuitItem.isAlternate = true
+        menu.addItem(stopQuitItem)
     }
 
     func addDisabled(_ menu: NSMenu, _ title: String) {
@@ -1055,54 +1773,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         return item
     }
 
-    func notify(_ title: String, _ text: String) {
-        let cleanTitle = String(title.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ").prefix(80))
-        let cleanBody = String(text.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ").prefix(240))
-
-        let fallbackAppleScript = {
-            let script = """
-            on run argv
-                display notification (item 1 of argv) with title (item 2 of argv)
-            end run
-            """
-            DispatchQueue.global(qos: .utility).async {
-                runAppleScript(script, args: [cleanBody, cleanTitle], timeoutSec: 3.0)
-            }
-        }
-
-        guard Bundle.main.bundleIdentifier != nil else {
-            fallbackAppleScript()
-            return
-        }
-
-        let center = UNUserNotificationCenter.current()
-        let postNative = {
-            let content = UNMutableNotificationContent()
-            content.title = cleanTitle
-            content.body = cleanBody
-            let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-            center.add(req) { err in
-                if err != nil {
-                    fallbackAppleScript()
-                }
-            }
-        }
-        center.getNotificationSettings { settings in
-            if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
-                postNative()
-            } else if settings.authorizationStatus == .notDetermined {
-                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-                    if granted {
-                        postNative()
-                    } else {
-                        fallbackAppleScript()
-                    }
-                }
-            } else {
-                fallbackAppleScript()
-            }
-        }
-    }
+    // MARK: - QR Phone Preview
 
     func stopQrTunnel() {
         if let proc = qrTunnelProcess {
@@ -1138,12 +1809,36 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         let port = sender.tag
         guard (1024...65535).contains(port), !isProtectedPort(port) else { return }
         guard let lanIP = detectLanIPv4() else {
-            notify("Frontier", tr("Не найден локальный Wi-Fi IP для показа на телефоне", "No local Wi-Fi IP found for phone preview"))
+            showHUD(.warning, tr("Нет локального Wi-Fi IP", "No local Wi-Fi IP found"))
             return
         }
 
         stopQrTunnel()
         qrPopover?.performClose(nil)
+
+        // Show popover IMMEDIATELY (<16ms) with loading spinner
+        let vc = QRPreviewViewController(port: port, lanIP: lanIP)
+        vc.onCopy = { [weak self] urlStr in
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(urlStr, forType: .string)
+            self?.lastChangeCount = pb.changeCount
+            self?.cachedPasteboardKind = .other
+        }
+        vc.onClose = { [weak self] in
+            self?.qrPopover?.performClose(nil)
+        }
+
+        let pop = NSPopover()
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        pop.delegate = self
+        self.qrPopover = pop
+
+        if let btn = self.statusItem.button {
+            NSApp.activate(ignoringOtherApps: true)
+            pop.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+        }
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
@@ -1155,7 +1850,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             "-o", "ExitOnForwardFailure=yes",
             "-o", "ServerAliveInterval=10",
             "-L", "\(lanIP):\(port):127.0.0.1:\(port)",
-            "frontier-vps",
+            sshAlias(),
         ]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = PATH_ENV
@@ -1167,50 +1862,54 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             try p.run()
             qrTunnelProcess = p
         } catch {
-            notify("Frontier", tr("Не удалось открыть Wi-Fi туннель для порта :\(port)", "Could not start Wi-Fi tunnel for port :\(port)"))
+            vc.showError(tr("Не удалось запустить Wi-Fi туннель", "Could not start Wi-Fi tunnel"))
             return
         }
 
-        // Wait briefly to confirm ssh actually bound the LAN port before displaying the QR code
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.45) { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var bound = false
+            let deadline = Date().addingTimeInterval(3.5)
+            while p.isRunning && Date() < deadline {
+                var sin = sockaddr_in()
+                sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                sin.sin_family = sa_family_t(AF_INET)
+                sin.sin_port = UInt16(port).bigEndian
+                if inet_pton(AF_INET, lanIP, &sin.sin_addr) == 1 {
+                    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+                    if fd >= 0 {
+                        let rc = withUnsafePointer(to: &sin) { ptr in
+                            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                        Darwin.close(fd)
+                        if rc == 0 {
+                            bound = true
+                            break
+                        }
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.08)
+            }
             DispatchQueue.main.async {
                 guard let self = self, self.qrTunnelProcess === p else { return }
-                guard p.isRunning else {
-                    self.qrTunnelProcess = nil
-                    self.notify("Frontier", tr("Порт :\(port) недоступен или сервер не в сети", "Port :\(port) unavailable or server offline"))
-                    return
-                }
-                let vc = QRPreviewViewController(port: port, lanIP: lanIP)
-                vc.onCopy = { [weak self] urlStr in
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(urlStr, forType: .string)
-                    self?.lastChangeCount = pb.changeCount
-                    self?.notify("Frontier", tr("Ссылка скопирована: \(urlStr)", "Copied URL: \(urlStr)"))
-                }
-                vc.onClose = { [weak self] in
-                    self?.qrPopover?.performClose(nil)
-                }
-
-                let pop = NSPopover()
-                pop.contentViewController = vc
-                pop.behavior = .transient
-                pop.delegate = self
-                self.qrPopover = pop
-
-                if let btn = self.statusItem.button {
-                    NSApp.activate(ignoringOtherApps: true)
-                    pop.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+                if p.isRunning && bound {
+                    vc.showReady()
+                } else {
+                    self.stopQrTunnel()
+                    vc.showError(tr("Порт :\(port) недоступен или сервер не в сети", "Port :\(port) unavailable or server offline"))
                 }
             }
         }
     }
 
+    // MARK: - Actions
+
     @objc func addProjectFolder() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.title = tr("Выберите папку проекта для синхронизации", "Choose a Project Folder to Sync")
-        panel.prompt = tr("Синхронизировать", "Sync Folder")
+        panel.prompt = tr("Подключить", "Sync Folder")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -1220,17 +1919,55 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         let folderPath = folderURL.path
         let folderName = folderURL.lastPathComponent
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+        showHUD(.loading, tr("Подключаю папку «\(folderName)»…", "Syncing “\(folderName)”…"))
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, out) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folderPath], timeoutSec: 40.0)
             DispatchQueue.main.async {
-                self.rebuildMenu(status: self.latest)
+                guard let self = self else { return }
+                if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.showHUD(.success, tr("Папка «\(folderName)» подключена", "Synced “\(folderName)”"))
+                    self.manualRefresh()
+                } else {
+                    self.clearTransientBadge()
+                    let errLine = out.split(separator: "\n").last.map(String.init) ?? tr("Ошибка синхронизации", "Sync failed")
+                    self.showHUD(.error, tr("Не удалось подключить папку", "Sync failed"), errLine)
+                }
             }
-            if rc == 0 {
-                self.notify("Frontier", tr("Папка «\(folderName)» синхронизирована с сервером", "Synced “\(folderName)” with the server"))
-                self.manualRefresh()
-            } else {
-                let errLine = out.split(separator: "\n").last.map(String.init) ?? tr("Ошибка синхронизации", "Sync failed")
-                self.notify("Frontier", errLine)
+        }
+    }
+
+    @objc func removeProjectSync(_ sender: NSMenuItem) {
+        guard let projName = sender.representedObject as? String, !projName.isEmpty else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = tr("Отключить синхронизацию «\(projName)»?", "Stop syncing “\(projName)”?")
+        alert.informativeText = tr(
+            "Файлы останутся и на Mac, и на сервере, но изменения перестанут синхронизироваться.",
+            "Files remain on both your Mac and the server, but changes will stop syncing."
+        )
+        let cancelBtn = alert.addButton(withTitle: tr("Отмена", "Cancel"))
+        cancelBtn.keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: tr("Отключить", "Stop Syncing"))
+
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (rc, _) = runProcess(resolveHelper("frontier"), args: ["sync", "rm", projName], timeoutSec: 20.0)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.showHUD(.success, tr("Синхронизация «\(projName)» отключена", "Stopped syncing “\(projName)”"))
+                    self.manualRefresh()
+                } else {
+                    self.clearTransientBadge()
+                    self.showHUD(.error, tr("Не удалось отключить синхронизацию", "Could not stop syncing"), projName)
+                }
             }
         }
     }
@@ -1238,18 +1975,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     @objc func toggleMacQuarantine() {
         let currentlyActive = latest?.quarantineActive ?? false
         let action = currentlyActive ? "off" : "on"
-        DispatchQueue.global(qos: .userInitiated).async {
+        setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+        showHUD(
+            .loading,
+            currentlyActive
+                ? tr("Возвращаю локальные плагины…", "Restoring local plugins…")
+                : tr("Ставлю локальные плагины на паузу…", "Pausing local Claude plugins…")
+        )
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, out) = runProcess(resolveHelper("cc-mac-quarantine.sh"), args: [action], timeoutSec: 15.0)
-            self.manualRefresh()
-            if out.contains("APP_MANAGEMENT_TCC") {
-                self.notify("Frontier", tr("macOS не дала перенести URL Handler — выполните в терминале: frontier quarantine on", "macOS blocked moving URL Handler — run in Terminal: frontier quarantine on"))
-            } else if rc == 0 {
-                let msg = currentlyActive
-                    ? tr("Локальные расширения Claude возвращены", "Local Claude plugins restored")
-                    : tr("Локальные расширения Claude поставлены на паузу", "Local Claude plugins paused")
-                self.notify("Frontier", msg)
-            } else {
-                self.notify("Frontier", tr("Не удалось переключить локальные расширения", "Could not toggle local Claude plugins"))
+            _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
+            let updated = loadCachedStatus(maxAgeSec: 60)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let u = updated { self.latest = u }
+                self.updateStatusBarAppearance()
+                if out.contains("APP_MANAGEMENT_TCC") {
+                    self.clearTransientBadge()
+                    self.showHUD(
+                        .warning,
+                        tr("Завершите шаг в терминале", "Finish step in Terminal"),
+                        tr("macOS требует права терминала для переноса URL Handler", "macOS requires Terminal to move URL Handler")
+                    )
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        _ = openCommandInTerminal("\(shellQuote(resolveHelper("cc-mac-quarantine.sh"))) \(action)")
+                    }
+                } else if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    let msg = currentlyActive
+                        ? tr("Локальные плагины возвращены", "Local Claude plugins restored")
+                        : tr("Локальные плагины на паузе", "Local Claude plugins paused")
+                    self.showHUD(.success, msg)
+                } else {
+                    self.clearTransientBadge()
+                    self.showHUD(.error, tr("Не удалось переключить локальные плагины", "Could not toggle local plugins"))
+                }
             }
         }
     }
@@ -1259,6 +2020,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             stopAndTranscribeDictation()
             return
         }
+        guard !isTranscribing else { return }
         let beginRecord = { [weak self] in
             guard let self = self else { return }
             let wavURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("frontier-voice-\(UUID().uuidString).wav")
@@ -1274,7 +2036,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 let rec = try AVAudioRecorder(url: wavURL, settings: settings)
                 rec.prepareToRecord()
                 guard rec.record() else {
-                    self.notify("Frontier", tr("Не удалось начать запись с микрофона", "Could not start microphone recording"))
+                    self.showHUD(.error, tr("Не удалось начать запись с микрофона", "Could not start recording"))
                     return
                 }
                 self.audioRecorder = rec
@@ -1284,9 +2046,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 self.recTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
                     self?.updateStatusBarAppearance()
                 }
-                self.rebuildMenu(status: self.latest)
+                self.updateStatusBarAppearance()
+                self.showHUD(.info, tr("Идёт запись голоса…", "Recording voice…"), tr("Нажмите ⌃⌥D ещё раз, чтобы вставить текст", "Press ⌃⌥D again to transcribe and paste"))
             } catch {
-                self.notify("Frontier", tr("Ошибка микрофона: \(error.localizedDescription)", "Microphone error: \(error.localizedDescription)"))
+                self.showHUD(.error, tr("Ошибка микрофона", "Microphone error"), error.localizedDescription)
             }
         }
 
@@ -1299,12 +2062,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                     if granted {
                         beginRecord()
                     } else {
-                        self.notify("Frontier", tr("Доступ к микрофону отклонён в настройках macOS", "Microphone permission denied in macOS Settings"))
+                        self.showHUD(.warning, tr("Нет доступа к микрофону", "Microphone permission denied"))
                     }
                 }
             }
         default:
-            notify("Frontier", tr("Разрешите микрофон для Frontier в Системных настройках", "Allow Microphone for Frontier in System Settings"))
+            showHUD(.warning, tr("Разрешите микрофон для Frontier", "Allow Microphone for Frontier"), tr("Системные настройки → Конфиденциальность → Микрофон", "System Settings → Privacy → Microphone"))
         }
     }
 
@@ -1315,33 +2078,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         audioRecorder = nil
         recordingStart = nil
         guard let wavURL = recordingURL else {
-            rebuildMenu(status: latest)
+            updateStatusBarAppearance()
             return
         }
         recordingURL = nil
         isTranscribing = true
-        rebuildMenu(status: latest)
+        updateStatusBarAppearance()
+        showHUD(.loading, tr("Распознаю речь…", "Transcribing…"))
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             defer { try? FileManager.default.removeItem(at: wavURL) }
-            let (rc, out) = runProcess(resolveHelper("cc-dictate"), args: ["--file", wavURL.path], timeoutSec: 45.0)
+            let (rc, out) = runProcess(resolveHelper("cc-dictate"), args: ["--file", wavURL.path], timeoutSec: 45.0, mergeStderr: false)
             DispatchQueue.main.async {
+                guard let self = self else { return }
                 self.isTranscribing = false
-                self.rebuildMenu(status: self.latest)
-            }
-            if rc == 0 && !out.isEmpty {
-                let preview = out.count > 90 ? String(out.prefix(90)) + "…" : out
-                self.notify("Whisper", preview)
-            } else {
-                self.notify("Frontier", tr("Речь не распознана или сервер недоступен", "No speech recognized or server unreachable"))
+                if rc == 0 && !out.isEmpty {
+                    let preview = out.count > 95 ? String(out.prefix(95)) + "…" : out
+                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.showHUD(.success, tr("Текст вставлен", "Dictation pasted"), preview)
+                } else {
+                    self.updateStatusBarAppearance()
+                    self.showHUD(.warning, tr("Речь не распознана", "No speech recognized"))
+                }
             }
         }
-    }
-
-    @objc func toggleAutoScreenshots() {
-        prefs.autoMirrorScreenshots.toggle()
-        savePrefs(prefs)
-        rebuildMenu(status: latest)
     }
 
     @objc func openPortOnMac(_ sender: NSMenuItem) {
@@ -1349,122 +2109,96 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         DispatchQueue.global().async { _ = runProcess("/usr/bin/open", args: ["http://127.0.0.1:\(port)"]) }
     }
 
-    func registerGlobalHotKeys() {
-        unregisterGlobalHotKeys()
-        var eventSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            frontierHotKeyHandler,
-            1,
-            &eventSpec,
-            nil,
-            &hotKeyEventHandler
-        )
-        let sig: OSType = 0x46524E54 // 'FRNT'
-        let mods = UInt32(controlKey | optionKey)
-        let pasteID = EventHotKeyID(signature: sig, id: 1)
-        let dictID = EventHotKeyID(signature: sig, id: 2)
-        RegisterEventHotKey(UInt32(kVK_ANSI_V), mods, pasteID, GetApplicationEventTarget(), 0, &pasteHotKeyRef)
-        RegisterEventHotKey(UInt32(kVK_ANSI_D), mods, dictID, GetApplicationEventTarget(), 0, &dictateHotKeyRef)
-    }
-
-    func unregisterGlobalHotKeys() {
-        if let ref = pasteHotKeyRef {
-            UnregisterEventHotKey(ref)
-            pasteHotKeyRef = nil
-        }
-        if let ref = dictateHotKeyRef {
-            UnregisterEventHotKey(ref)
-            dictateHotKeyRef = nil
-        }
-        if let handler = hotKeyEventHandler {
-            RemoveEventHandler(handler)
-            hotKeyEventHandler = nil
-        }
-    }
-
-    @objc func toggleGlobalHotKeys() {
-        let next = !prefs.globalHotkeysEnabled
-        prefs.enableGlobalHotkeys = next
-        savePrefs(prefs)
-        if next {
-            registerGlobalHotKeys()
-        } else {
-            unregisterGlobalHotKeys()
-        }
-        rebuildMenu(status: latest)
-    }
-
-    @objc func smartPasteToVPS() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let (rc, out) = runProcess(resolveHelper("cc-smart-paste"), args: [], timeoutSec: 25.0)
-            if rc == 0 {
-                if out.hasPrefix("IMAGE_PASTED") {
-                    self.notify("Frontier", tr("Скриншот вставлен в активную сессию", "Screenshot pasted into active session"))
-                } else if out.hasPrefix("FILES_PASTED:") {
-                    self.notify("Frontier", tr("Путь к файлу вставлен в активную сессию", "File path pasted into active session"))
-                }
-            } else if rc == 3 {
-                self.notify("Frontier", tr("Буфер обмена пуст", "Clipboard is empty"))
-            } else {
-                self.notify("Frontier", tr("Нет активного окна tmux или сервер недоступен", "No active tmux window or server offline"))
-            }
-        }
-    }
-
-    @objc func copyVpsGitHubKey() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let (rc, out) = runProcess("/usr/bin/ssh", args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "frontier-vps", "cat /home/claude/.ssh/id_ed25519_github.pub"], timeoutSec: 10.0)
-            if rc == 0 && !out.isEmpty {
-                DispatchQueue.main.async {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(out + "\n", forType: .string)
-                    self.lastChangeCount = pb.changeCount
-                }
-                self.notify("Frontier", tr("GitHub SSH-ключ сервера скопирован в буфер", "Server GitHub SSH key copied to clipboard"))
-            } else {
-                self.notify("Frontier", tr("Не удалось получить SSH-ключ с сервера", "Could not read server GitHub SSH key"))
+    @objc func openLoginInTerminal() {
+        let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) --login"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if !openCommandInTerminal(cmd) {
+                self?.showHUD(.error, tr("Не удалось открыть терминал", "Could not open terminal"))
             }
         }
     }
 
     @objc func openPrimaryTerminal() {
-        let defaultDir = loadProjects().first?.local
-        DispatchQueue.global().async { openCommandInTerminal(shellQuote(resolveHelper("frontier-shell")), cwd: defaultDir) }
+        let slug = loadProjects().first?.name
+        let cmd = slug.map { "\(shellQuote(resolveHelper("frontier-shell"))) --project \(shellQuote($0))" }
+            ?? shellQuote(resolveHelper("frontier-shell"))
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if !openCommandInTerminal(cmd) {
+                self?.showHUD(.error, tr("Не удалось открыть терминал", "Could not open terminal"))
+            }
+        }
+    }
+
+    @objc func openMoshTerminal() {
+        let slug = loadProjects().first?.name
+        let cmd = slug.map { "\(shellQuote(resolveHelper("frontier-shell"))) --mosh --project \(shellQuote($0))" }
+            ?? "\(shellQuote(resolveHelper("frontier-shell"))) --mosh"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if !openCommandInTerminal(cmd) {
+                self?.showHUD(.error, tr("Не удалось открыть терминал", "Could not open terminal"))
+            }
+        }
     }
 
     @objc func openTmuxSession(_ sender: NSMenuItem) {
         guard let sessionName = sender.representedObject as? String, !sessionName.isEmpty else { return }
-        DispatchQueue.global().async { openCommandInTerminal("\(shellQuote(resolveHelper("frontier-shell"))) -- \(shellQuote(sessionName))") }
+        let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) -- \(shellQuote(sessionName))"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if !openCommandInTerminal(cmd) {
+                self?.showHUD(.error, tr("Не удалось открыть терминал", "Could not open terminal"))
+            }
+        }
     }
 
     @objc func openProjectTerminal(_ sender: NSMenuItem) {
-        guard let dir = sender.representedObject as? String else { return }
-        DispatchQueue.global().async { openCommandInTerminal(shellQuote(resolveHelper("frontier-shell")), cwd: dir) }
+        guard let slug = sender.representedObject as? String, !slug.isEmpty else { return }
+        let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) --project \(shellQuote(slug))"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if !openCommandInTerminal(cmd) {
+                self?.showHUD(.error, tr("Не удалось открыть терминал", "Could not open terminal"))
+            }
+        }
     }
 
     @objc func openProjectMosh(_ sender: NSMenuItem) {
-        guard let dir = sender.representedObject as? String else { return }
-        DispatchQueue.global().async { openCommandInTerminal("\(shellQuote(resolveHelper("frontier-shell"))) --mosh", cwd: dir) }
+        guard let slug = sender.representedObject as? String, !slug.isEmpty else { return }
+        let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) --mosh --project \(shellQuote(slug))"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if !openCommandInTerminal(cmd) {
+                self?.showHUD(.error, tr("Не удалось открыть терминал", "Could not open terminal"))
+            }
+        }
     }
 
     @objc func openProjectVSCode(_ sender: NSMenuItem) {
         guard let remote = sender.representedObject as? String else { return }
-        DispatchQueue.global().async {
-            guard let bin = resolveCodeCLI() else {
-                self.notify("Frontier", tr("VS Code CLI (code) не найден", "VS Code CLI (code) not found"))
-                return
+        setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = openRemoteIDE(scheme: "vscode", remotePath: remote, fallbackCLI: resolveCodeCLI)
+            DispatchQueue.main.async {
+                if ok {
+                    self?.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen, clearAfter: 1.2)
+                } else {
+                    self?.clearTransientBadge()
+                    self?.showHUD(.error, tr("VS Code не удалось открыть", "Could not open VS Code"))
+                }
             }
-            _ = runProcess(bin, args: ["--remote", "ssh-remote+frontier-vps", remote], timeoutSec: 10.0)
         }
     }
 
     @objc func openProjectCursor(_ sender: NSMenuItem) {
         guard let remote = sender.representedObject as? String else { return }
-        DispatchQueue.global().async {
-            guard let bin = resolveCursorCLI() else { return }
-            _ = runProcess(bin, args: ["--remote", "ssh-remote+frontier-vps", remote], timeoutSec: 10.0)
+        setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = openRemoteIDE(scheme: "cursor", remotePath: remote, fallbackCLI: resolveCursorCLI)
+            DispatchQueue.main.async {
+                if ok {
+                    self?.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen, clearAfter: 1.2)
+                } else {
+                    self?.clearTransientBadge()
+                    self?.showHUD(.error, tr("Cursor не удалось открыть", "Could not open Cursor"))
+                }
+            }
         }
     }
 
@@ -1473,106 +2207,73 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         DispatchQueue.global().async { _ = runProcess("/usr/bin/open", args: [dir]) }
     }
 
-    @objc func removeProjectSync(_ sender: NSMenuItem) {
-        guard let projName = sender.representedObject as? String, !projName.isEmpty else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let (rc, _) = runProcess(resolveHelper("frontier"), args: ["sync", "rm", projName], timeoutSec: 20.0)
-            DispatchQueue.main.async {
-                self.rebuildMenu(status: self.latest)
-            }
-            if rc == 0 {
-                self.notify("Frontier", tr("Синхронизация «\(projName)» остановлена", "Stopped syncing “\(projName)”"))
-                self.manualRefresh()
-            } else {
-                self.notify("Frontier", tr("Не удалось остановить синхронизацию «\(projName)»", "Could not stop syncing “\(projName)”"))
-            }
-        }
-    }
-
-    @objc func openMoshTerminal() {
-        let defaultDir = loadProjects().first?.local
-        DispatchQueue.global().async { openCommandInTerminal("\(shellQuote(resolveHelper("frontier-shell"))) --mosh", cwd: defaultDir) }
-    }
-
-    @objc func openVSCode() {
-        let target = loadProjects().first?.remote ?? "/home/claude"
-        DispatchQueue.global().async {
-            guard let bin = resolveCodeCLI() else {
-                self.notify("Frontier", tr("VS Code CLI (code) не найден", "VS Code CLI (code) not found"))
-                return
-            }
-            _ = runProcess(bin, args: ["--remote", "ssh-remote+frontier-vps", target], timeoutSec: 10.0)
-        }
-    }
-
-    @objc func openCursor() {
-        let target = loadProjects().first?.remote ?? "/home/claude"
-        DispatchQueue.global().async {
-            guard let bin = resolveCursorCLI() else { return }
-            _ = runProcess(bin, args: ["--remote", "ssh-remote+frontier-vps", target], timeoutSec: 10.0)
-        }
-    }
-
     @objc func openAuthBrowser() {
-        DispatchQueue.global(qos: .userInitiated).async {
+        setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+        showHUD(.loading, tr("Открываю claude.ai через IP сервера…", "Opening claude.ai via server IP…"))
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, out) = runProcess(resolveHelper("cc-auth-browser"), args: ["https://claude.ai"], timeoutSec: 25.0)
-            if rc != 0 {
-                let reason = out.split(separator: "\n").last.map(String.init) ?? tr("Туннель недоступен", "Tunnel unavailable")
-                self.notify("Frontier", reason)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen, clearAfter: 1.5)
+                    self.hud.dismiss()
+                    let lockPath = "\(FRONTIER_DIR)/chrome-auth-profile/SingletonLock"
+                    if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lockPath),
+                       let dashIdx = target.lastIndex(of: "-"),
+                       let pid = Int32(target[target.index(after: dashIdx)...]),
+                       pid > 0,
+                       let authChrome = NSRunningApplication(processIdentifier: pid) {
+                        authChrome.activate()
+                    }
+                } else {
+                    self.clearTransientBadge()
+                    let reason = out.split(separator: "\n").last.map(String.init) ?? tr("Туннель недоступен", "Tunnel unavailable")
+                    self.showHUD(.error, tr("Браузер входа не открылся", "Auth browser failed"), reason)
+                }
             }
         }
     }
-
-    @objc func openCheatSheet() {
-        DispatchQueue.global().async {
-            let fileName = isRu() ? "cheatsheet.ru.pdf" : "cheatsheet.pdf"
-            let tccSafePdf = "\(HOME)/.frontier/docs/\(fileName)"
-            if FileManager.default.fileExists(atPath: tccSafePdf) {
-                _ = runProcess("/usr/bin/open", args: [tccSafePdf])
-                return
-            }
-            let repo = readTargetEnv()["FRONTIER_REPO_PATH"] ?? ""
-            let repoPdf = "\(repo)/docs/\(fileName)"
-            if !repo.isEmpty && FileManager.default.fileExists(atPath: repoPdf) {
-                _ = runProcess("/usr/bin/open", args: [repoPdf])
-            } else {
-                self.notify("Frontier", tr("Памятка не найдена — запустите frontier connect", "Guide not found — run frontier connect"))
-            }
-        }
-    }
-
-    @objc func quitApp() { NSApp.terminate(nil) }
 
     @objc func forceReconnect() {
-        DispatchQueue.global(qos: .userInitiated).async {
+        setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+        showHUD(.loading, tr("Переподключаю туннель и синк…", "Reconnecting tunnel and sync…"))
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, _) = runProcess(resolveHelper("frontier-shell"), args: ["--reconnect", "--force"], timeoutSec: 15.0)
-            DispatchQueue.main.async { self.refreshUI() }
-            self.notify("Frontier", rc == 0 ? tr("Туннель переподключён", "Tunnel reconnected") : tr("Ошибка переподключения", "Reconnect failed"))
+            _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
+            let updated = loadCachedStatus(maxAgeSec: 60)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let u = updated { self.latest = u }
+                if rc == 0 && (self.latest?.online ?? false) {
+                    let rttStr = self.latest?.rttMs.map { "\($0) \(tr("мс", "ms"))" } ?? ""
+                    let sub = rttStr.isEmpty ? nil : "\(self.latest?.targetLoc ?? "VPS") · \(rttStr)"
+                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.showHUD(.success, tr("Соединение восстановлено", "Reconnected"), sub)
+                } else {
+                    self.clearTransientBadge()
+                    self.showHUD(.error, tr("Не удалось подключиться к серверу", "Could not reach server"))
+                }
+            }
         }
     }
 
     @objc func manualRefresh() {
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
-            DispatchQueue.main.async { self.refreshUI() }
+            DispatchQueue.main.async { self?.refreshUI() }
         }
     }
 
-    @objc func runHygieneCheck() {
-        DispatchQueue.global().async {
-            let (rc, out) = runProcess(resolveHelper("frontier-shell"), args: ["--hygiene"], timeoutSec: 12.0)
-            let msg = rc == 0
-                ? tr("Соединение и IP в порядке", "Connection and IP verified")
-                : "\(tr("Проверка не прошла", "Check failed")): \(out.prefix(120))"
-            self.notify("Frontier", msg)
-            self.manualRefresh()
-        }
+    @objc func quitApp() {
+        NSApp.terminate(nil)
     }
 
-    @objc func runBackup() {
-        DispatchQueue.global().async {
-            let (rc, _) = runProcess(resolveHelper("cc-backup-logs"), args: ["frontier-vps"], timeoutSec: 60.0)
-            self.notify("Frontier", rc == 0 ? tr("Копия переписок сохранена", "Chat backup saved") : tr("Не удалось сохранить копию", "Backup failed"))
+    @objc func stopServicesAndQuit() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = runProcess(resolveHelper("frontier"), args: ["off"], timeoutSec: 12.0)
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
         }
     }
 }

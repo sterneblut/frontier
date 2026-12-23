@@ -8,7 +8,7 @@
     "DISABLE_TELEMETRY": "1",
     "DISABLE_AUTOUPDATER": "1",
     "ARCH_DATA": "/home/claude/.architect",
-    "ARCH_CONFIG": "/home/claude/.architect/config.local.json",
+    "ARCH_CONFIG": "/etc/architect-secrets/config.local.json",
     "ARCH_SECRETS_DIR": "/etc/architect-secrets",
     "PLAYWRIGHT_BROWSERS_PATH": "/opt/frontier/playwright-browsers",
     "HF_HOME": "/opt/frontier/whisper-cache",
@@ -21,112 +21,6 @@
   "attribution": {
     "commit": "",
     "pr": ""
-  },
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I '/opt/frontier/owner-mechanisms/hooks/session_memory.py'",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I '/usr/local/bin/cc-prompt-guard.py'",
-            "timeout": 45
-          },
-          {
-            "type": "command",
-            "command": "python3 -I '/opt/frontier/owner-mechanisms/hooks/owner_prompt.py'",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/hook.ts'",
-            "timeout": 21600
-          }
-        ]
-      }
-    ],
-    "PermissionRequest": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/anyhook.ts'",
-            "timeout": 21600
-          }
-        ]
-      }
-    ],
-    "PermissionDenied": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/hook.ts'",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I '/opt/frontier/owner-mechanisms/hooks/stop_chain.py'",
-            "timeout": 7200
-          }
-        ]
-      }
-    ],
-    "StopFailure": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/hook.ts'",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "SubagentStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I '/opt/frontier/owner-mechanisms/hooks/session_memory.py'",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I '/opt/frontier/owner-mechanisms/hooks/stop_gate.py'",
-            "timeout": 30
-          }
-        ]
-      }
-    ]
   },
   "enabledPlugins": {
     "frontend-design@claude-plugins-official": true,

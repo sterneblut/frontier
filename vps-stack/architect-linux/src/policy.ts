@@ -150,6 +150,13 @@ export function parseShell(src: string): Parsed {
     } else if (c === ";" || c === "\n" || c === "&" || c === "|") {
       end();
       if ((c === "&" || c === "|") && src[i + 1] === c) i++;
+    } else if ((c === "<" || c === ">") && src[i + 1] === "(") {
+      // process substitution: <(cmd) / >(cmd) executes cmd in a subshell
+      const [inner, k] = readSub(i + 2);
+      nested.push(inner);
+      tok += c + "(" + inner + ")";
+      has = true;
+      i = k;
     } else if (c === "<" && src[i + 1] === "<") {
       // heredoc (<<WORD … WORD) and here-string (<<<): the command's stdin, not a file. A shell runs it as commands,
       // an interpreter as code; for other commands it is data (commandRules).
@@ -208,25 +215,45 @@ export function parseShell(src: string): Parsed {
   return { commands, nested, piped };
 }
 
-const WRAPPERS = new Set(["sudo", "nohup", "time", "exec", "command", "builtin", "caffeinate", "stdbuf", "unbuffer"]);
+const WRAPPERS = new Set([
+  "sudo", "nohup", "time", "exec", "command", "builtin", "caffeinate", "stdbuf", "unbuffer",
+  "setsid", "ionice", "chrt", "taskset", "strace", "ltrace", "busybox", "unshare", "nsenter", "runuser",
+]);
 
-// Strips prefixes: VAR=1, env, sudo, nice -n 5, timeout 30 and the like
+// Strips prefixes: VAR=1, env, sudo, nice -n 5, timeout 30, flock /tmp/lock, setsid, etc.
 export function stripPrefixes(t: string[]): string[] {
   let i = 0;
   while (i < t.length) {
     const w = t[i];
+    const b = basename(w);
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) i++;
-    else if (WRAPPERS.has(basename(w))) {
+    else if (WRAPPERS.has(b)) {
       i++;
-      while (i < t.length && t[i].startsWith("-")) i++;
-    } else if (basename(w) === "env") {
+      while (i < t.length && t[i].startsWith("-")) {
+        // Wrapper options that take a separate argument
+        if (/^-(u|g|C|p|c|n|o|e|s|t|f|S|w|U|G|i|o|P)$/.test(t[i]) && b !== "time" && b !== "nohup" && b !== "setsid") {
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      if ((b === "chrt" || b === "taskset") && i < t.length && /^[0-9a-fx,:-]+$/i.test(t[i])) i++;
+    } else if (b === "flock") {
+      i++;
+      while (i < t.length && t[i].startsWith("-")) {
+        if (/^-(w|E|-wait|-timeout|-conflict-exit-code)$/.test(t[i])) i += 2;
+        else i++;
+      }
+      if (i < t.length) i++; // lockfile or fd
+      if (t[i] === "-c") i++;
+    } else if (b === "env") {
       i++;
       while (i < t.length && (t[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[i]))) i++;
-    } else if (basename(w) === "nice") {
+    } else if (b === "nice") {
       i++;
       if (t[i] === "-n") i += 2;
       else if (t[i]?.startsWith("-")) i++;
-    } else if (basename(w) === "timeout" || basename(w) === "gtimeout") {
+    } else if (b === "timeout" || b === "gtimeout") {
       i++;
       while (i < t.length && t[i].startsWith("-")) i++;
       i++; // the duration
@@ -525,6 +552,10 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
     if (script && DEPLOY_SCRIPT.test(script)) v = worst(v, ask("скрипт выкладки"));
   }
   if (cmd === "eval" && depth < 4) v = worst(v, classifyBashDepth(t.slice(1).join(" "), ctx, depth + 1));
+  if ((cmd === "." || cmd === "source") && t[1]) {
+    if (DEPLOY_SCRIPT.test(t[1])) v = worst(v, ask("скрипт выкладки"));
+    if (SENSITIVE_TARGET.test(t[1])) v = worst(v, ask("исполнение служебного файла"));
+  }
   // watch and script run a command of their own (watch "git push origin main")
   if (cmd === "watch" && depth < 4) {
     let i = 1;
@@ -684,7 +715,7 @@ export function classifyTool(tool: string, input: Record<string, unknown>, ctx: 
 }
 
 const PROTECTED_TOOL_PATHS =
-  /\/etc\/architect-secrets|\/etc\/cc-hygiene|\/etc\/nftables|\/usr\/local\/bin\/cc-hygiene|\/var\/lib\/architect|\/\.architect\/state|\/\.claude\/settings[\w.-]*\.json$/;
+  /\/etc\/architect-secrets|\/etc\/cc-hygiene|\/etc\/nftables|\/etc\/claude-code|\/usr\/local\/bin\/cc-hygiene|\/var\/lib\/architect|\/\.architect\/state|\/\.claude\/(settings[\w.-]*\.json$|\.credentials\.json$)|\/\.ssh\/id_(rsa|ed25519|ecdsa)|(^|\/)(\.credentials\.json|telegram-bot\.token|hook\.secret)$/;
 
 const PROTECTED_WRITE_PATHS =
   /\/\.(vscode-server|cursor-server)\/data\/Machine\/settings\.json$|\/\.architect\/config\.local\.json$|\/\.claude\/CLAUDE\.md$/;
@@ -703,17 +734,32 @@ function canonicalPaths(candidate: string, cwd: string): string[] {
 function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: PolicyContext): Verdict {
   if (tool === "Bash") return classifyBash(String(input?.command ?? ""), ctx);
   if (["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Grep", "Glob"].includes(tool)) {
-    const candidate = String(input?.file_path ?? input?.notebook_path ?? input?.path ?? "");
-    if (candidate) {
+    const rawTargets: string[] = [];
+    for (const k of ["file_path", "notebook_path", "path", "glob", "pattern"]) {
+      if (k === "pattern" && tool !== "Glob") continue;
+      const val = input?.[k];
+      if (typeof val === "string" && val.trim()) rawTargets.push(val.trim());
+    }
+    const isMutate = ["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(tool);
+    let v: Verdict = OK;
+    for (const candidate of rawTargets) {
       const forms = canonicalPaths(candidate, ctx.cwd);
       if (forms.some((p) => PROTECTED_TOOL_PATHS.test(p))) {
         return deny("прямой доступ инструментов к секретам, состоянию архитектора и периметру VPS запрещён");
       }
-      if (["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(tool) && forms.some((p) => PROTECTED_WRITE_PATHS.test(p))) {
-        return deny("изменение защищённых конфигов VPS и редактора запрещено");
+      if (isMutate) {
+        if (forms.some((p) => PROTECTED_WRITE_PATHS.test(p))) {
+          return deny("изменение защищённых конфигов VPS и редактора запрещено");
+        }
+        if (forms.some((p) => /(^|\/)\.tmux\.conf$/.test(p))) {
+          v = worst(v, ask("перезапись служебного файла"));
+        }
+        for (const p of forms) {
+          v = worst(v, targetVerdict(p, ctx, "перезапись"));
+        }
       }
     }
-    return OK;
+    return v;
   }
   if (!tool.startsWith("mcp__")) return OK;
   const t = tool.toLowerCase();

@@ -1,20 +1,32 @@
 // Localhost Telegram Bot API token-isolation proxy (runs as dedicated User=architect, UID 999).
 // ONLY User=architect can read /etc/architect-secrets/private/telegram-bot.token (0600).
 // sapfir-architect (User=claude) sends requests to http://127.0.0.1:47301/bot<PLACEHOLDER>/<method>;
-// this proxy substitutes the real @BotFather token upstream, scrubs the token from all responses,
-// and pins outgoing messages strictly to the single locked owner chat_id.
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+// this proxy substitutes the real @BotFather token upstream, enforces a strict Bot API method allowlist,
+// scrubs the token from all responses and headers, and pins chat-scoped calls strictly to the locked owner chat_id.
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const TOKEN_FILE = process.env.TG_PROXY_TOKEN_FILE ?? "/etc/architect-secrets/private/telegram-bot.token";
 const PORT = Number(process.env.TG_PROXY_PORT ?? "47301");
 const UPSTREAM = (process.env.TG_PROXY_UPSTREAM ?? "https://api.telegram.org").replace(/\/+$/, "");
+const MAX_BODY_BYTES = Number(process.env.TG_PROXY_MAX_BODY_BYTES ?? String(25 * 1024 * 1024));
+const IS_PROD_SECRETS = TOKEN_FILE.startsWith("/etc/architect-secrets/");
 const LOCKED_OWNER_FILE =
   process.env.ARCH_LOCKED_OWNER_FILE !== undefined
     ? process.env.ARCH_LOCKED_OWNER_FILE
-    : TOKEN_FILE.startsWith("/etc/architect-secrets/")
+    : IS_PROD_SECRETS
       ? "/etc/architect-secrets/owner.json"
       : "";
+const PAIR_FILE =
+  process.env.ARCH_LOCKED_PAIR_FILE !== undefined
+    ? process.env.ARCH_LOCKED_PAIR_FILE
+    : IS_PROD_SECRETS
+      ? "/etc/architect-secrets/pair.json"
+      : "";
+const ALLOW_TOFU =
+  process.env.TG_PROXY_ALLOW_TOFU === "1" ||
+  (!IS_PROD_SECRETS && !PAIR_FILE);
 
 if (!existsSync(TOKEN_FILE)) {
   console.error(`tg-proxy: missing token file ${TOKEN_FILE}`);
@@ -30,8 +42,32 @@ function scrubToken(text: string): string {
   return text.replaceAll(REAL_TOKEN, "<REDACTED_BOT_TOKEN>");
 }
 
-const BLOCKED_METHODS = new Set(["setwebhook", "deletewebhook", "logout", "close"]);
-const OUTGOING_CHAT_METHOD_RE = /^(send|edit|forward|copy|delete|pin|unpin|setmessagereaction)/i;
+// Strict Bot API method allowlist derived directly from architect-linux/src/telegram.ts
+const GLOBAL_ALLOWED_METHODS = new Set([
+  "getme",
+  "getupdates",
+  "getfile",
+  "setmycommands",
+  "answercallbackquery",
+]);
+
+const CHAT_SCOPED_ALLOWED_METHODS = new Set([
+  "sendmessage",
+  "sendrichmessage",
+  "sendmessagedraft",
+  "sendrichmessagedraft",
+  "editmessagetext",
+  "editmessagereplymarkup",
+  "deletemessage",
+  "sendphoto",
+  "senddocument",
+  "sendmediagroup",
+  "sendchataction",
+  "pinchatmessage",
+  "unpinallchatmessages",
+  "createforumtopic",
+]);
+
 const NUMERIC_CHAT_ID_RE = /^-?\d{1,20}$/;
 
 function loadLockedOwnerId(): string | null {
@@ -65,28 +101,101 @@ function persistLockedOwnerId(chatId: string): boolean {
   }
 }
 
+function tryPinOwnerFromGetUpdates(bodyText: string): void {
+  if (!LOCKED_OWNER_FILE || !PAIR_FILE || !existsSync(PAIR_FILE)) return;
+  if (lockedOwnerId === null) lockedOwnerId = loadLockedOwnerId();
+  if (lockedOwnerId !== null) return;
+  let pair: { hash?: string; expires?: number; attempts?: number };
+  try {
+    pair = JSON.parse(readFileSync(PAIR_FILE, "utf8")) as { hash?: string; expires?: number; attempts?: number };
+  } catch {
+    return;
+  }
+  if (!pair.hash || typeof pair.expires !== "number" || Date.now() > pair.expires || (pair.attempts ?? 0) >= 5) {
+    return;
+  }
+  let parsed: { ok?: boolean; result?: Array<{ message?: { chat?: { id?: number; type?: string }; from?: { id?: number }; text?: string } }> };
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return;
+  }
+  if (!parsed.ok || !Array.isArray(parsed.result)) return;
+  for (const upd of parsed.result) {
+    const msg = upd?.message;
+    if (!msg || msg.chat?.type !== "private" || typeof msg.from?.id !== "number") continue;
+    const rawText = (msg.text ?? "").replace(/\s+/g, " ").trim();
+    const mCode = rawText.match(/^(?:\/(?:start|pair)(?:@\w+)?\s*)?(\d{6})$/);
+    if (!mCode) continue;
+    const digest = createHash("sha256").update(mCode[1]).digest("hex");
+    if (digest === pair.hash) {
+      const uidStr = String(msg.from.id);
+      if (NUMERIC_CHAT_ID_RE.test(uidStr) && persistLockedOwnerId(uidStr)) {
+        try {
+          rmSync(PAIR_FILE, { force: true });
+        } catch {}
+      }
+      return;
+    }
+  }
+}
+
+async function readBoundedBody(req: Request): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; status: number; reason: string }> {
+  const cl = req.headers.get("content-length");
+  if (cl && Number(cl) > MAX_BODY_BYTES) {
+    return { ok: false, status: 413, reason: "request body exceeds tg-proxy size limit" };
+  }
+  if (!req.body) return { ok: true, bytes: new Uint8Array(0) };
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > MAX_BODY_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {}
+        return { ok: false, status: 413, reason: "request body exceeds tg-proxy size limit" };
+      }
+      chunks.push(value);
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return { ok: true, bytes: merged };
+}
+
 type ChatIdResult =
-  | { ok: true; chatId: string; normalizedBody?: Uint8Array }
+  | { ok: true; chatId: string | null; normalizedBody?: Uint8Array | FormData; dropContentType?: boolean }
   | { ok: false; reason: string };
 
-async function inspectOutgoingChatId(
+async function inspectChatId(
   req: Request,
   url: URL,
   bodyBytes: Uint8Array | null,
+  requireChatId: boolean,
 ): Promise<ChatIdResult> {
   const candidates: string[] = [];
   for (const q of url.searchParams.getAll("chat_id")) {
     candidates.push(q.trim());
   }
 
-  let normalizedBody: Uint8Array | undefined = undefined;
+  let normalizedBody: Uint8Array | FormData | undefined = undefined;
+  let dropContentType = false;
   if (bodyBytes && bodyBytes.byteLength > 0) {
     const ct = (req.headers.get("content-type") ?? "").toLowerCase();
     if (ct.includes("application/json")) {
       try {
         const obj = JSON.parse(new TextDecoder().decode(bodyBytes)) as Record<string, unknown>;
         if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-          return { ok: false, reason: "invalid JSON body on outgoing chat method" };
+          return { ok: false, reason: "invalid JSON body on tg-proxy method" };
         }
         if (obj.chat_id !== undefined && obj.chat_id !== null) {
           candidates.push(String(obj.chat_id).trim());
@@ -94,32 +203,43 @@ async function inspectOutgoingChatId(
         // Re-serialize canonical JSON to eliminate duplicate-key parser differentials
         normalizedBody = new TextEncoder().encode(JSON.stringify(obj));
       } catch {
-        return { ok: false, reason: "malformed JSON body on outgoing chat method" };
+        return { ok: false, reason: "malformed JSON body on tg-proxy method" };
       }
     } else if (ct.includes("application/x-www-form-urlencoded")) {
       const params = new URLSearchParams(new TextDecoder().decode(bodyBytes));
       for (const v of params.getAll("chat_id")) {
         candidates.push(v.trim());
       }
+      normalizedBody = new TextEncoder().encode(params.toString());
     } else if (ct.includes("multipart/form-data")) {
       try {
         const fd = await new Response(bodyBytes, { headers: { "content-type": req.headers.get("content-type") ?? "" } }).formData();
-        for (const v of fd.getAll("chat_id")) {
-          if (typeof v !== "string") {
-            return { ok: false, reason: "non-string multipart chat_id blocked" };
+        const cleanFd = new FormData();
+        for (const [k, v] of fd.entries()) {
+          if (k === "chat_id") {
+            if (typeof v !== "string") {
+              return { ok: false, reason: "non-string multipart chat_id blocked" };
+            }
+            candidates.push(v.trim());
           }
-          candidates.push(v.trim());
+          cleanFd.append(k, v);
         }
+        // Rebuild clean multipart payload with fresh boundary so parser differentials cannot reach Telegram
+        normalizedBody = cleanFd;
+        dropContentType = true;
       } catch {
-        return { ok: false, reason: "malformed multipart body on outgoing chat method" };
+        return { ok: false, reason: "malformed multipart body on tg-proxy method" };
       }
-    } else {
+    } else if (requireChatId) {
       return { ok: false, reason: "unsupported content-type on outgoing chat method" };
     }
   }
 
   if (candidates.length === 0) {
-    return { ok: false, reason: "missing chat_id blocked by frontier tg-proxy" };
+    if (requireChatId) {
+      return { ok: false, reason: "missing chat_id blocked by frontier tg-proxy" };
+    }
+    return { ok: true, chatId: null, normalizedBody, dropContentType };
   }
   const unique = new Set(candidates);
   if (unique.size !== 1) {
@@ -129,12 +249,12 @@ async function inspectOutgoingChatId(
   if (!NUMERIC_CHAT_ID_RE.test(chatId)) {
     return { ok: false, reason: "non-numeric chat_id blocked by frontier tg-proxy" };
   }
-  return { ok: true, chatId, normalizedBody };
+  return { ok: true, chatId, normalizedBody, dropContentType };
 }
 
-function forbidden(description: string): Response {
+function errorJson(status: number, description: string): Response {
   return new Response(JSON.stringify({ ok: false, description }), {
-    status: 403,
+    status,
     headers: { "content-type": "application/json" },
   });
 }
@@ -148,23 +268,25 @@ Bun.serve({
     // Strict single-segment ASCII method matching blocks percent-encoding (%73etWebhook) and path traversal (../)
     let targetPath: string | null = null;
     let botMethod = "";
+    let botMethodLower = "";
     const mBot = url.pathname.match(/^\/bot[A-Za-z0-9:_-]+\/([A-Za-z][A-Za-z0-9]{1,63})$/);
     const mFile = url.pathname.match(/^\/file\/bot[A-Za-z0-9:_-]+(\/.+)$/);
     if (mBot) {
       botMethod = mBot[1];
-      if (BLOCKED_METHODS.has(botMethod.toLowerCase())) {
-        return forbidden("method blocked by frontier tg-proxy");
+      botMethodLower = botMethod.toLowerCase();
+      if (!GLOBAL_ALLOWED_METHODS.has(botMethodLower) && !CHAT_SCOPED_ALLOWED_METHODS.has(botMethodLower)) {
+        return errorJson(403, "method blocked by frontier tg-proxy allowlist");
       }
       targetPath = `/bot${REAL_TOKEN}/${botMethod}${url.search}`;
     } else if (mFile) {
       if (req.method !== "GET" && req.method !== "HEAD") {
-        return forbidden("file endpoint allows GET/HEAD only");
+        return errorJson(403, "file endpoint allows GET/HEAD only");
       }
       let decoded = "";
       try {
         decoded = decodeURIComponent(mFile[1]);
       } catch {
-        return forbidden("invalid file path encoding");
+        return errorJson(403, "invalid file path encoding");
       }
       if (
         decoded.includes("..") ||
@@ -173,65 +295,80 @@ Bun.serve({
         decoded.includes("\r") ||
         decoded.includes("\n")
       ) {
-        return forbidden("invalid file path");
+        return errorJson(403, "invalid file path");
       }
       targetPath = `/file/bot${REAL_TOKEN}${mFile[1]}${url.search}`;
     } else {
-      return forbidden("forbidden path");
+      return errorJson(403, "forbidden path");
     }
 
-    let forwardBody: Uint8Array | ReadableStream | undefined = undefined;
+    let forwardBody: Uint8Array | FormData | undefined = undefined;
     let bodyBytes: Uint8Array | null = null;
-    const isOutgoingChatCall = Boolean(botMethod && LOCKED_OWNER_FILE && OUTGOING_CHAT_METHOD_RE.test(botMethod));
+    const isChatScoped = Boolean(botMethodLower && CHAT_SCOPED_ALLOWED_METHODS.has(botMethodLower));
     if (req.method !== "GET" && req.method !== "HEAD") {
-      if (isOutgoingChatCall) {
-        bodyBytes = new Uint8Array(await req.arrayBuffer());
-        forwardBody = bodyBytes;
-      } else {
-        forwardBody = req.body ?? undefined;
+      const readRes = await readBoundedBody(req);
+      if (!readRes.ok) {
+        return errorJson(readRes.status, readRes.reason);
       }
+      bodyBytes = readRes.bytes;
+      forwardBody = bodyBytes;
     }
 
-    if (isOutgoingChatCall) {
-      const checked = await inspectOutgoingChatId(req, url, bodyBytes);
+    let dropContentType = false;
+    if (botMethod && LOCKED_OWNER_FILE) {
+      const checked = await inspectChatId(req, url, bodyBytes, isChatScoped);
       if (!checked.ok) {
-        return forbidden(checked.reason);
+        return errorJson(403, checked.reason);
       }
       if (checked.normalizedBody !== undefined) {
         forwardBody = checked.normalizedBody;
       }
-      const chatId = checked.chatId;
-      // Reload in case owner.json was created externally before first call
-      if (lockedOwnerId === null) {
-        lockedOwnerId = loadLockedOwnerId();
-      }
-      if (lockedOwnerId === null) {
-        if (!persistLockedOwnerId(chatId)) {
-          return forbidden("unable to lock owner chat_id");
+      dropContentType = Boolean(checked.dropContentType);
+      if (checked.chatId !== null) {
+        if (lockedOwnerId === null) {
+          lockedOwnerId = loadLockedOwnerId();
         }
-      } else if (chatId !== lockedOwnerId) {
-        return forbidden("chat_id mismatch blocked by frontier tg-proxy owner lock");
+        if (lockedOwnerId === null) {
+          if (!ALLOW_TOFU) {
+            return errorJson(403, "owner chat_id not paired yet (complete pairing with 'frontier telegram pair')");
+          }
+          if (!persistLockedOwnerId(checked.chatId)) {
+            return errorJson(403, "unable to lock owner chat_id");
+          }
+        } else if (checked.chatId !== lockedOwnerId) {
+          return errorJson(403, "chat_id mismatch blocked by frontier tg-proxy owner lock");
+        }
       }
     }
 
     const headers = new Headers(req.headers);
     headers.delete("host");
-    if (forwardBody instanceof Uint8Array) {
+    if (forwardBody !== undefined) {
       headers.delete("content-length");
+    }
+    if (dropContentType) {
+      headers.delete("content-type");
     }
     try {
       const upstreamRes = await fetch(`${UPSTREAM}${targetPath}`, {
         method: req.method,
         headers,
         body: forwardBody,
+        redirect: "manual",
         signal: AbortSignal.timeout(90_000),
       });
-      const outHeaders = new Headers(upstreamRes.headers);
-      outHeaders.delete("content-encoding");
-      outHeaders.delete("content-length");
+      const outHeaders = new Headers();
+      upstreamRes.headers.forEach((v, k) => {
+        const kl = k.toLowerCase();
+        if (kl === "content-encoding" || kl === "content-length") return;
+        outHeaders.set(k, scrubToken(v));
+      });
       const ct = upstreamRes.headers.get("content-type") ?? "";
       if (ct.includes("json") || ct.startsWith("text/") || upstreamRes.status >= 400) {
         const body = scrubToken(await upstreamRes.text());
+        if (botMethodLower === "getupdates" && upstreamRes.status === 200) {
+          tryPinOwnerFromGetUpdates(body);
+        }
         return new Response(body, { status: upstreamRes.status, headers: outHeaders });
       }
       return new Response(upstreamRes.body, { status: upstreamRes.status, headers: outHeaders });

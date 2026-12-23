@@ -16,7 +16,7 @@ PROXY_UNIT="sapfir-tg-proxy.service"
 STATEDIR="/home/claude/.architect/state"
 SECRETS_DIR="/etc/architect-secrets"
 export ARCH_DATA="${ARCH_DATA:-/home/claude/.architect}"
-export ARCH_CONFIG="${ARCH_CONFIG:-/home/claude/.architect/config.local.json}"
+export ARCH_CONFIG="${ARCH_CONFIG:-/etc/architect-secrets/config.local.json}"
 export ARCH_SECRETS_DIR="${ARCH_SECRETS_DIR:-$SECRETS_DIR}"
 export ARCH_TG_API="${ARCH_TG_API:-http://127.0.0.1:47301}"
 
@@ -124,7 +124,23 @@ case "${1:-help}" in
         "$BUN" -e 'import {ensureDirs} from "./src/config"; ensureDirs(); import {createPairCode} from "./src/telegram"; console.log(createPairCode())')
     fi
     [[ -n "$code" ]] || { echo "$(t "Ошибка генерации кода привязки." "Failed to generate pairing code.")" >&2; exit 1; }
+    # Mirror pair.json hash under /etc/architect-secrets/pair.json (root:architect 0640) so tg-proxy
+    # cryptographically verifies the 6-digit code in getUpdates before locking owner.json (zero TOFU race).
+    if [[ $(id -u) -eq 0 && -d "$SECRETS_DIR" && -f "$STATEDIR/pair.json" ]]; then
+      tmp_pair=$(mktemp "$SECRETS_DIR/.pair.XXXXXX")
+      cp "$STATEDIR/pair.json" "$tmp_pair"
+      chown root:architect "$tmp_pair" 2>/dev/null || chown root:root "$tmp_pair"
+      chmod 640 "$tmp_pair"
+      mv -f "$tmp_pair" "$SECRETS_DIR/pair.json"
+    fi
+    bot_user=""
+    if [[ -r "$STATEDIR/bot.json" ]]; then
+      bot_user=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("username") or "")' "$STATEDIR/bot.json" 2>/dev/null || true)
+    fi
     echo "$(t "Код привязки Telegram (действует 30 минут)" "Telegram pairing code (valid 30 minutes)"): $code"
+    if [[ -n "$bot_user" ]]; then
+      echo "$(t "Ссылка для быстрого подключения" "Direct pairing link"): https://t.me/${bot_user}?start=${code}"
+    fi
     ;;
   ask)
     [[ -n "${2:-}" ]] || { echo "$(t 'Usage: archi ask "что сделать" ["зачем"]' 'Usage: archi ask "what to do" ["why"]')" >&2; exit 2; }

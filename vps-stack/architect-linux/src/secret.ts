@@ -3,7 +3,7 @@
 // - Linux VPS: strict permission-separated files in ARCH_SECRETS_DIR (/etc/architect-secrets):
 //     * private/telegram-bot.token (architect:architect 0600 — unreadable by `claude`!)
 //     * hook.secret                (architect:claude    0640 — shared localhost hook auth)
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { STATE, config, tr } from "./config";
 
@@ -53,6 +53,18 @@ export function writeSecret(service: string, value: string, fileName = `${servic
     try {
       chmodSync(f, mode);
     } catch {}
+    // When invoked as root on Linux VPS, preserve architect:architect (token) or architect:claude (hook.secret) ownership
+    if (process.platform === "linux" && typeof process.getuid === "function" && process.getuid() === 0 && f.startsWith("/etc/architect-secrets/")) {
+      const archUid = Number(Bun.spawnSync(["id", "-u", "architect"]).stdout.toString().trim());
+      const archGid = Number(Bun.spawnSync(["id", "-g", "architect"]).stdout.toString().trim());
+      const claudeGid = Number(Bun.spawnSync(["id", "-g", "claude"]).stdout.toString().trim());
+      if (Number.isInteger(archUid) && archUid > 0 && Number.isInteger(archGid)) {
+        const targetGid = f.endsWith("hook.secret") && Number.isInteger(claudeGid) ? claudeGid : archGid;
+        try {
+          chownSync(f, archUid, targetGid);
+        } catch {}
+      }
+    }
     return;
   }
   const p = Bun.spawnSync([SECURITY, "add-generic-password", "-a", config.keychainAccount, "-s", service, "-U", "-w", value], { stdout: "ignore", stderr: "pipe" });
@@ -107,6 +119,14 @@ if (import.meta.main) {
     deleteSecret(config.keychainService);
     deleteSecret(SERVICE, "hook-secret");
     deleteSecret(`${config.keychainService}-relay`, "relay-key");
+    if (process.platform === "linux" && !process.env.ARCH_STATE_DIR) {
+      const dir = process.env.ARCH_SECRETS_DIR || "/etc/architect-secrets";
+      for (const extra of ["tg-enabled", "owner.json", "pair.json"]) {
+        try {
+          rmSync(join(dir, extra), { force: true });
+        } catch {}
+      }
+    }
     console.log(tr("Токен бота, секрет хуков и ключ дежурного удалены.", "Bot token, hook secret and relay key removed."));
   }
 }

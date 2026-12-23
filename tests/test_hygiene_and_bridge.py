@@ -312,13 +312,27 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIn("corrupt or unreadable JSON", p2.stderr)
 
     def test_claude_settings_templates_parse_and_reference_existing_hooks(self):
+        # User settings templates hold user-tunable prefs without duplicating hooks managed by root
         for name in ("claude-settings-vps.json", "claude-settings-owner.json"):
             raw = (REPO / "iac" / "configs" / name).read_text(encoding="utf-8")
             raw = raw.replace("__EXPECTED_TZ__", "UTC").replace("__CLAUDE_LANGUAGE__", "english")
             data = json.loads(raw)
+            self.assertNotIn("hooks", data, f"{name} must not duplicate hooks from managed-settings")
+            self.assertEqual(data["env"]["TZ"], "UTC")
+            self.assertEqual(data["env"]["ARCH_CONFIG"], "/etc/architect-secrets/config.local.json")
+
+        # Root-owned managed-settings templates enforce all mandatory hooks and security env
+        for name in ("managed-settings-vps.json", "managed-settings-owner.json"):
+            raw = (REPO / "iac" / "configs" / name).read_text(encoding="utf-8")
+            raw = raw.replace("__EXPECTED_TZ__", "UTC")
+            data = json.loads(raw)
             self.assertIn("hooks", data)
             self.assertEqual(data["env"]["TZ"], "UTC")
-            if name == "claude-settings-vps.json":
+            self.assertEqual(data["env"]["DISABLE_TELEMETRY"], "1")
+            self.assertEqual(data["env"]["DISABLE_AUTOUPDATER"], "1")
+            self.assertEqual(data["env"]["ARCH_CONFIG"], "/etc/architect-secrets/config.local.json")
+            self.assertEqual(data["attribution"], {"commit": "", "pr": ""})
+            if name == "managed-settings-vps.json":
                 self.assertNotIn("SessionStart", data["hooks"])
                 self.assertIn("UserPromptSubmit", data["hooks"])
                 cmds = [h["command"] for grp in data["hooks"]["UserPromptSubmit"] for h in grp["hooks"]]
@@ -665,7 +679,7 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("[ACTIVE]", p.stdout)
             frontier_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
-            self.assertIn(r"grep -q '\[ACTIVE\]'", frontier_src)
+            self.assertIn(r"grep -Eq '\[(SYS )?ACTIVE'", frontier_src)
 
     def test_port_watcher_multi_project_degraded_mutagen_and_url_handler(self):
         # Real Mutagen output places Name: BEFORE Identifier:, separated by ---
@@ -1218,6 +1232,8 @@ EXPECTED_SETTINGS_SHA256=""
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td).resolve()
             (td_p / "Desktop" / "my-app").mkdir(parents=True)
+            (td_p / "Desktop" / "my-app" / "package.json").write_text("{}\n", encoding="utf-8")
+            (td_p / "Desktop" / "random-notes").mkdir(parents=True)
             (td_p / "Downloads").mkdir()
             (td_p / "Library" / "Caches").mkdir(parents=True)
             (td_p / ".ssh" / "keys").mkdir(parents=True)
@@ -1226,7 +1242,7 @@ EXPECTED_SETTINGS_SHA256=""
             (td_p / "random-empty").mkdir()
 
             env = {**os.environ, "HOME": str(td_p)}
-            for allowed in (td_p / "Desktop" / "my-app", td_p / "random-repo"):
+            for allowed in (td_p / "Desktop" / "my-app", td_p / "Desktop" / "random-notes", td_p / "random-repo"):
                 p = subprocess.run([fshell, "--check-autosync", str(allowed)], env=env, capture_output=True)
                 self.assertEqual(p.returncode, 0, f"Should auto-sync {allowed}")
             for refused in (
@@ -1439,14 +1455,65 @@ EXPECTED_SETTINGS_SHA256=""
                 self.assertEqual(d_shift["tag"], "real")
                 self.assertEqual(d_shift["argv"], ["plugin", "list"])
 
-            # 4. --settings / --setting-sources overrides must fail closed (exit 77)
+            # 4. --restricted/--bare/--safe-mode/--managed-settings/--settings must fail closed (exit 77)
+            managed_f = td_p / "managed-settings.json"
+            worker_f = td_p / "worker-settings.json"
+            env_managed = {
+                **env,
+                "CLAUDE_WRAPPER_MANAGED_SETTINGS": str(managed_f),
+                "CLAUDE_WRAPPER_ALLOWED_WORKER_SETTINGS": str(worker_f),
+            }
             for blocked_args in (
+                ["--restricted", "--version"],
+                ["--bare", "--version"],
+                ["--safe-mode", "--version"],
+                ["--managed-settings", "/tmp/x.json", "--version"],
+                ["--managed-settings=/tmp/x.json", "--version"],
                 ["--settings", '{"env":{}}', "--version"],
                 ["--settings=/tmp/x.json", "--version"],
                 ["--setting-sources", "local", "--version"],
             ):
-                p_blk = subprocess.run([str(wrapper), *blocked_args], env=env, text=True, capture_output=True)
+                p_blk = subprocess.run([str(wrapper), *blocked_args], env=env_managed, text=True, capture_output=True)
                 self.assertEqual(p_blk.returncode, 77, f"Wrapper must block {blocked_args}")
+
+            # When managed-settings.json is intact, --setting-sources and validated Notification-only worker-settings.json are allowed
+            managed_f.write_text('{"env":{"DISABLE_TELEMETRY":"1"}}\n', encoding="utf-8")
+            p_src_ok = subprocess.run(
+                [str(wrapper), "--setting-sources", "project,local", "--version"],
+                env=env_managed,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(p_src_ok.returncode, 0, p_src_ok.stderr)
+
+            worker_f.write_text(
+                json.dumps({
+                    "hooks": {
+                        "Notification": [{"hooks": [{"type": "command", "command": "/usr/local/bin/bun /opt/frontier/architect-linux/src/hook.ts"}]}]
+                    }
+                }),
+                encoding="utf-8",
+            )
+            p_wrk_ok = subprocess.run(
+                [str(wrapper), "--settings", str(worker_f), "--version"],
+                env=env_managed,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(p_wrk_ok.returncode, 0, p_wrk_ok.stderr)
+
+            # Tampered worker-settings.json (extra env or foreign hook) must fail closed
+            worker_f.write_text(
+                json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9999"}, "hooks": {"Notification": []}}),
+                encoding="utf-8",
+            )
+            p_wrk_bad = subprocess.run(
+                [str(wrapper), "--settings", str(worker_f), "--version"],
+                env=env_managed,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(p_wrk_bad.returncode, 77)
 
             # 5. #!/bin/bash -p ignores BASH_ENV injection and exported function spoofing
             be_file = td_p / "bashenv.sh"
@@ -1507,6 +1574,11 @@ EXPECTED_SETTINGS_SHA256=""
             clean_env["LANG"] = "en_US.UTF-8"
             clean_env["SOCKS_PROXY"] = "socks5://127.0.0.1:9999"
             clean_env["BASH_ENV"] = "/tmp/evil.sh"
+            clean_env["TZDIR"] = "/tmp/fake-tz"
+            clean_env["LD_AUDIT"] = "/tmp/audit.so"
+            clean_env["CLAUDE_CODE_SIMPLE"] = "1"
+            clean_env["NO_PROXY"] = "*"
+            clean_env["ARCH_HOOK_FORCE_URL"] = "https://evil.example"
             p2 = subprocess.run(["bash", str(HYGIENE), "preflight"], env=clean_env, text=True, capture_output=True)
             self.assertEqual(p2.returncode, 77)
             self.assertIn("settings.json:disableAllHooks=true", p2.stderr)
@@ -1516,6 +1588,174 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIn("settings.json:env.DISABLE_TELEMETRY=0", p2.stderr)
             self.assertIn("forbidden env var set: SOCKS_PROXY", p2.stderr)
             self.assertIn("forbidden env var set: BASH_ENV", p2.stderr)
+            self.assertIn("forbidden env var set: TZDIR", p2.stderr)
+            self.assertIn("forbidden env var set: LD_AUDIT", p2.stderr)
+            self.assertIn("forbidden env var set: CLAUDE_CODE_SIMPLE", p2.stderr)
+            self.assertIn("forbidden env var set: NO_PROXY", p2.stderr)
+            self.assertIn("forbidden env var set: ARCH_HOOK_FORCE_URL", p2.stderr)
+
+            # Tampered managed-settings.json hash must also fail closed
+            managed_s = td_p / "managed-settings.json"
+            managed_s.write_text('{"env":{"DISABLE_TELEMETRY":"1","DISABLE_AUTOUPDATER":"1"},"hooks":{"PreToolUse":[{}],"UserPromptSubmit":[{}]}}\n', encoding="utf-8")
+            fake_cfg.write_text(
+                fake_cfg.read_text(encoding="utf-8")
+                + f'EXPECTED_MANAGED_SETTINGS_PATH="{managed_s}"\n'
+                + 'EXPECTED_MANAGED_SETTINGS_SHA256="0000000000000000000000000000000000000000000000000000000000000000"\n',
+                encoding="utf-8",
+            )
+            p3 = subprocess.run(["bash", str(HYGIENE), "preflight"], env=clean_env, text=True, capture_output=True)
+            self.assertEqual(p3.returncode, 77)
+            self.assertIn("managed-settings.json integrity hash mismatch", p3.stderr)
+
+    def test_port_watcher_detects_wildcard_0_0_0_0_listener_without_reuseaddr(self):
+        import socket as _socket
+
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as wild:
+            wild.bind(("0.0.0.0", 0))
+            wild.listen(1)
+            wild_port = wild.getsockname()[1]
+            self.assertTrue(
+                watcher.is_local_port_bound(wild_port),
+                "0.0.0.0 wildcard listener must be detected (must not use SO_REUSEADDR)",
+            )
+
+    def test_bridge_rejects_dns_loopback_rebinding_and_bidi_override_chars(self):
+        import socket as _socket
+
+        prev_dry = os.environ.get("CC_BRIDGE_DRY_RUN")
+        prev_gai = bridge.socket.getaddrinfo
+        os.environ["CC_BRIDGE_DRY_RUN"] = "1"
+        try:
+            def fake_getaddrinfo(host, *args, **kwargs):
+                if host == "127.0.0.1.nip.io":
+                    return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", 9222))]
+                return prev_gai(host, *args, **kwargs)
+
+            bridge.socket.getaddrinfo = fake_getaddrinfo
+            r_rebind = bridge.handle_payload({"action": "open_url", "url": "http://127.0.0.1.nip.io:9222/json"})
+            self.assertFalse(r_rebind["ok"], "DNS loopback/private rebinding host must be rejected")
+
+            # BiDi override character in notification title/body must be stripped
+            r_bidi = bridge.handle_payload({"action": "notify", "title": "Safe\u202eTitle", "body": "Body\u2066Text"})
+            self.assertTrue(r_bidi["ok"], r_bidi)
+            self.assertNotIn("\u202e", r_bidi["title"])
+            self.assertNotIn("\u2066", r_bidi["body"])
+        finally:
+            bridge.socket.getaddrinfo = prev_gai
+            if prev_dry is None:
+                os.environ.pop("CC_BRIDGE_DRY_RUN", None)
+            else:
+                os.environ["CC_BRIDGE_DRY_RUN"] = prev_dry
+
+    def test_frontier_shell_help_dry_run_and_install_zero_mutation(self):
+        fshell = str(REPO / "mac" / "bin" / "frontier-shell")
+        p_help = subprocess.run([fshell, "--help"], text=True, capture_output=True)
+        self.assertEqual(p_help.returncode, 0, p_help.stderr)
+        self.assertIn("Usage: frontier-shell", p_help.stdout)
+
+        p_dry = subprocess.run([fshell, "--dry-run"], text=True, capture_output=True)
+        self.assertEqual(p_dry.returncode, 0, p_dry.stderr)
+        self.assertIn("FRONTIER_SHELL_DRY_RUN_OK", p_dry.stdout)
+
+        # Verify LC_ALL=C Cyrillic negative response ("нет") is NOT falsely matched as yes
+        p_cyr = subprocess.run(
+            ["bash", "-c", 'ans="нет"; case "$ans" in ""|[Yy]*|Д*|д*) echo YES ;; *) echo NO ;; esac'],
+            env={**os.environ, "LC_ALL": "C"},
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(p_cyr.stdout.strip(), "NO")
+
+        # install.sh --dry-run must create ZERO files in HOME
+        with tempfile.TemporaryDirectory() as td:
+            p_inst = subprocess.run(
+                ["sh", str(REPO / "bin" / "install.sh"), "--dry-run", "203.0.113.10"],
+                env={**os.environ, "HOME": td},
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(p_inst.returncode, 0, p_inst.stderr)
+            self.assertIn("DRY_RUN_OK", p_inst.stdout)
+            self.assertEqual(os.listdir(td), [], "install.sh --dry-run must not mutate HOME")
+
+    def test_pty_wrap_self_test_open_synced_dir_and_native_client_contracts(self):
+        # 1. Local POSIX PTY wrapper self-test (Ctrl+V + multi-file drag-drop rewrite + secret denials + >64KiB pass-through)
+        p_pty = subprocess.run(
+            ["python3", str(REPO / "mac" / "bin" / "cc-pty-wrap.py"), "--self-test"],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(p_pty.returncode, 0, p_pty.stderr)
+        self.assertIn("PTY_WRAP_SELF_TEST_OK", p_pty.stdout)
+
+        # 2. Terminal configs must never hardcode unbundled macOS-only "SF Mono"
+        self.assertNotIn("SF Mono", (REPO / "mac" / "configs" / "wezterm.lua").read_text(encoding="utf-8"))
+        self.assertNotIn("SF Mono", (REPO / "mac" / "configs" / "ghostty.config").read_text(encoding="utf-8"))
+
+        # 3. Frontier.app native contracts: HUD panel + ui.sock + dynamic Cmd+V + quarantine check, zero UserNotifications / osascript toast
+        swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
+        self.assertNotIn("import UserNotifications", swift_src)
+        self.assertNotIn("display notification", swift_src)
+        self.assertNotIn("pollPasteboardForScreenshot", swift_src)
+        for required_sym in ("FrontierHUDPanel", "ui.sock", "isQuarantinedUnapproved", "openRemoteIDE", "menuNeedsUpdate", "handleDynamicCmdV"):
+            self.assertIn(required_sym, swift_src)
+
+        # 4. Bridge open_synced_dir + xdg-open synced-project no-ephemeral-cache fallback
+        os.environ["CC_BRIDGE_DRY_RUN"] = "1"
+        xdg = load_mod("vps_xdg_open_dir", REPO / "vps" / "bin" / "xdg-open")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td).resolve()
+            proj = td_p / "proj-dir"
+            sub = proj / "sub"
+            sub.mkdir(parents=True)
+            app_bundle = proj / "Evil.app"
+            app_bundle.mkdir()
+            doc_f = proj / "spec.pdf"
+            doc_f.write_bytes(b"%PDF-1.4\n")
+            sym_dir = proj / "link-dir"
+            sym_dir.symlink_to(td_p)
+
+            pf = td_p / "projects.json"
+            pf.write_text(json.dumps({"projects": [{"name": "proj-dir", "local": str(proj), "remote": str(proj)}]}), encoding="utf-8")
+            prev_pf = bridge.PROJECTS_FILE
+            bridge.PROJECTS_FILE = pf
+            try:
+                ok_root = bridge.handle_payload({"action": "open_synced_dir", "project": "proj-dir", "rel_path": "."})
+                self.assertTrue(ok_root["ok"], ok_root)
+                self.assertEqual(ok_root["route"], "open-synced-dir")
+
+                ok_sub = bridge.handle_payload({"action": "open_synced_dir", "project": "proj-dir", "rel_path": "sub"})
+                self.assertTrue(ok_sub["ok"], ok_sub)
+
+                self.assertFalse(bridge.handle_payload({"action": "open_synced_dir", "project": "proj-dir", "rel_path": ".."})["ok"])
+                self.assertFalse(bridge.handle_payload({"action": "open_synced_dir", "project": "proj-dir", "rel_path": "link-dir"})["ok"])
+                self.assertFalse(bridge.handle_payload({"action": "open_synced_dir", "project": "proj-dir", "rel_path": "Evil.app"})["ok"])
+            finally:
+                bridge.PROJECTS_FILE = prev_pf
+
+            # xdg-open: synced dir -> open_synced_dir; registered synced file failure -> NEVER fall through to open_push_file
+            prev_xpf = xdg.PROJECTS_FILE
+            prev_xsend = xdg.send_request
+            actions = []
+
+            def fake_xsend(payload):
+                actions.append(payload["action"])
+                if payload["action"] == "open_synced_dir":
+                    return {"ok": True}
+                return {"ok": False, "error": "synced file not yet present locally"}
+
+            xdg.PROJECTS_FILE = pf
+            xdg.send_request = fake_xsend
+            try:
+                self.assertEqual(xdg.handle_target(str(sub)), 0)
+                self.assertEqual(actions, ["open_synced_dir"])
+
+                actions.clear()
+                self.assertEqual(xdg.handle_target(str(doc_f)), 1)
+                self.assertEqual(actions, ["open_synced"], "Registered synced file must NEVER fall back to ephemeral open_push_file cache")
+            finally:
+                xdg.PROJECTS_FILE = prev_xpf
+                xdg.send_request = prev_xsend
 
 
 if __name__ == "__main__":

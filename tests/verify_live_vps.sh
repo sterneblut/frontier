@@ -23,22 +23,29 @@ ssh frontier-vps '
   (echo x >> /etc/nftables.conf) 2>/dev/null || denied=$((denied+1))
   (echo x >> /home/claude/.claude/settings.json) 2>/dev/null || denied=$((denied+1))
   (rm -f /home/claude/.claude/settings.json) 2>/dev/null || denied=$((denied+1))
+  (echo x >> /etc/claude-code/managed-settings.json) 2>/dev/null || denied=$((denied+1))
   (ls /etc/architect-secrets/private) 2>/dev/null || denied=$((denied+1))
   (sudo -n id) 2>/dev/null || denied=$((denied+1))
   (curl -4 -fsS --max-time 2 http://169.254.169.254/latest/meta-data/) 2>/dev/null || denied=$((denied+1))
-  echo "PRIVILEGE_AND_METADATA_DENIALS=${denied}/7"
-  [[ "$denied" -eq 7 ]]
+  echo "PRIVILEGE_AND_METADATA_DENIALS=${denied}/8"
+  [[ "$denied" -eq 8 ]]
 '
 
-echo "--- Artificial fail-closed test (forbidden env -> exit 77) ---"
+echo "--- Artificial fail-closed test (forbidden env & wrapper bypass flags -> exit 77) ---"
 ssh frontier-vps '
   set +e
   ANTHROPIC_BASE_URL="http://127.0.0.1:19999" /usr/local/bin/cc-hygiene preflight >/dev/null 2>&1
   RC1=$?
   CLAUDE_CONFIG_DIR="/tmp/evil" /usr/local/bin/cc-hygiene preflight >/dev/null 2>&1
   RC2=$?
-  echo "FAIL_CLOSED_EXIT_CODES=${RC1},${RC2}"
-  [[ "$RC1" -eq 77 && "$RC2" -eq 77 ]]
+  TZDIR="/tmp" /usr/local/bin/cc-hygiene preflight >/dev/null 2>&1
+  RC3=$?
+  /usr/local/bin/claude --restricted --version >/dev/null 2>&1
+  RC4=$?
+  /usr/local/bin/claude --bare --version >/dev/null 2>&1
+  RC5=$?
+  echo "FAIL_CLOSED_EXIT_CODES=${RC1},${RC2},${RC3},${RC4},${RC5}"
+  [[ "$RC1" -eq 77 && "$RC2" -eq 77 && "$RC3" -eq 77 && "$RC4" -eq 77 && "$RC5" -eq 77 ]]
 '
 
 echo "--- Isolated SOCKS5 Auth Browser self-test & headless leak audit ---"
@@ -271,10 +278,13 @@ print("BRIDGE_LIVE_TUNNEL_OK", r1, r2, r3, r4)
 PY
 
   python3 - <<'PY'
-import json
-cfg = json.load(open("/home/claude/.claude/settings.json", encoding="utf-8"))
-assert "hooks" in cfg and "UserPromptSubmit" in cfg["hooks"]
-print("SETTINGS_JSON_HOOKS_PERSIST_OK")
+import json, os
+mcfg = json.load(open("/etc/claude-code/managed-settings.json", encoding="utf-8"))
+assert os.stat("/etc/claude-code/managed-settings.json").st_uid == 0
+assert "hooks" in mcfg and "UserPromptSubmit" in mcfg["hooks"] and "PreToolUse" in mcfg["hooks"]
+ucfg = json.load(open("/home/claude/.claude/settings.json", encoding="utf-8"))
+assert "hooks" not in ucfg, "User settings.json must not duplicate managed-settings hooks"
+print("MANAGED_SETTINGS_HOOKS_PERSIST_OK")
 PY
 
   G_OUT=$(printf '{"prompt":"Check /Users/alice/nonexistent-file.pdf"}' | python3 -I /usr/local/bin/cc-prompt-guard.py)

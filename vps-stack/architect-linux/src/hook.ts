@@ -1,7 +1,7 @@
 // Hook of the sessions the architect starts. On PreToolUse the policy gate runs right here, without the host,
 // so irreversible steps still ask while the host is off. From the host come the owner's answers to
 // AskUserQuestion and messages for a busy session.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { ARCH_HOME, STATE, config } from "./config";
 import { readHookSecret } from "./secret";
@@ -66,6 +66,33 @@ if (input.hook_event_name !== "PreToolUse") {
 
 const isQuestion = input.tool_name === "AskUserQuestion";
 setTimeout(() => print(null), isQuestion ? 6 * 3600_000 : 20_000); // never hang the session
+
+// Fail-closed hygiene check on Linux VPS production so direct claude-real calls cannot bypass cc-hygiene
+if (
+  process.platform === "linux" &&
+  !process.env.ARCH_STATE_DIR &&
+  existsSync("/etc/cc-hygiene/config.env") &&
+  existsSync("/usr/local/bin/cc-hygiene")
+) {
+  let cacheOk = false;
+  try {
+    const st = statSync("/run/cc-hygiene/preflight.ok");
+    if (st.uid === 0 && Date.now() - st.mtimeMs < 360_000) cacheOk = true;
+  } catch {}
+  if (!cacheOk) {
+    const r = Bun.spawnSync(["/usr/local/bin/cc-hygiene", "preflight"], { stdout: "pipe", stderr: "pipe" });
+    if (r.exitCode !== 0) {
+      const why = (r.stderr.toString() || r.stdout.toString() || `exit ${r.exitCode}`).trim().slice(0, 240);
+      print({
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: `Frontier fail-closed hygiene guard blocked tool call: ${why}`,
+        },
+      });
+    }
+  }
+}
 
 const verdict = classifyTool(input.tool_name, input.tool_input ?? {}, {
   cwd: input.cwd,

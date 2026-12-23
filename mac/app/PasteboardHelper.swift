@@ -110,7 +110,10 @@ var mode = "inspect"
 var outPath = ""
 var i = 1
 while i < args.count {
-    if args[i] == "--mode", i + 1 < args.count {
+    if args[i] == "-h" || args[i] == "--help" {
+        print("Usage: cc-pasteboard --mode [inspect|export-png|smart-paste] [--out path]")
+        exit(0)
+    } else if args[i] == "--mode", i + 1 < args.count {
         mode = args[i + 1]
         i += 2
     } else if args[i] == "--out", i + 1 < args.count {

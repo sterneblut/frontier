@@ -232,7 +232,7 @@ CHROME_FLAGS=(
   --webrtc-ip-handling-policy=disable_non_proxied_udp
   --lang="$AUTH_LANG"
   --accept-lang="$AUTH_ACCEPT_LANG"
-  "--disable-features=DnsOverHttpsUpgrade,AsyncDns,MediaRouter"
+  "--disable-features=DnsOverHttps,DnsOverHttpsUpgrade,AsyncDns,MediaRouter"
   "--enable-features=WebRtcHideLocalIpsWithMdns"
   --disable-quic
   --disable-extensions
@@ -501,13 +501,16 @@ if not matched_cmds:
     sys.exit(0)  # Not running
 
 req_proxy = f"--proxy-server=socks5://127.0.0.1:{socks_port}"
+req_substrings = (
+    req_proxy,
+    "--proxy-bypass-list=<-loopback>",
+    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-quic",
+)
 has_safe_flags = False
 for c in matched_cmds:
-    try:
-        ctoks = shlex.split(c)
-    except ValueError:
-        ctoks = c.split()
-    if any(t == req_proxy for t in ctoks) and any(t.startswith("--host-resolver-rules=") for t in ctoks):
+    if all(req in c for req in req_substrings):
         has_safe_flags = True
         break
 prev_sig = egress_file.read_text(encoding="utf-8", errors="ignore").strip() if egress_file.is_file() else ""
@@ -566,14 +569,23 @@ if platform.system() == "Darwin" and not already_running:
     ]
     p1 = subprocess.Popen(phase1_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     sock_file = prof / "SingletonSocket"
-    deadline = time.monotonic() + 4.0
+    deadline = time.monotonic() + 15.0
+    ready = False
     while time.monotonic() < deadline:
         if p1.poll() is not None:
             break
         if sock_file.exists():
             time.sleep(0.15)
+            ready = True
             break
         time.sleep(0.05)
+    if not ready:
+        try:
+            p1.terminate()
+        except OSError:
+            pass
+        sys.stderr.write("FAIL-CLOSED: isolated browser did not initialize SingletonSocket within 15s; refusing to launch unisolated window.\n")
+        sys.exit(77)
 
 phase2_cmd = [
     chrome,

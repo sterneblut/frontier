@@ -161,8 +161,9 @@ export function makeTools(d: { tg: Telegram; approvals: Approvals; ui: SessionUI
         },
         async ({ folder, task, name, model, effort, goal }) => {
           let w;
+          const allowRemote = Boolean((config as Record<string, unknown>).remoteControl);
           try {
-            w = await startWorker({ folder, task, name, model: model ?? config.workers.model, effort: effort ?? config.workers.effort, remote: true, goal });
+            w = await startWorker({ folder, task, name, model: model ?? config.workers.model, effort: effort ?? config.workers.effort, remote: allowRemote, goal });
           } catch (e) {
             if (String(e).includes("NOT_TRUSTED")) {
               const key = await trustKey(folder);
@@ -177,7 +178,7 @@ export function makeTools(d: { tg: Telegram; approvals: Approvals; ui: SessionUI
               });
               if (ok !== "yes") return fail("Владелец не доверил папку — сессию не запускаю.");
               trustFolder(key);
-              w = await startWorker({ folder, task, name, model: model ?? config.workers.model, effort: effort ?? config.workers.effort, remote: true, goal });
+              w = await startWorker({ folder, task, name, model: model ?? config.workers.model, effort: effort ?? config.workers.effort, remote: allowRemote, goal });
             } else return fail(String(e));
           }
           await d.ui.adopt(w.sessionId, w.cwd);

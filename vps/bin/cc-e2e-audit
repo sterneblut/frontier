@@ -49,12 +49,15 @@ exec "$QA_PY" - "$TARGET" "$OUT_DIR" "$BASELINE_DIR" "$VIEWPORTS" <<'PY'
 import functools
 import http.server
 import json
+import os
 import re
 import shutil
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
+import urllib.parse
 from pathlib import Path
 
 target, out_dir, baseline_dir, vp_spec = sys.argv[1:5]
@@ -114,21 +117,63 @@ class ReusableThreadingTCPServer(socketserver.ThreadingTCPServer):
 
 
 httpd = None
+stage_dir = None
 url = target
 if not re.match(r"^https?://", target, re.I):
     p = Path(target).resolve()
-    serve_dir = p.parent if p.is_file() else p
-    rel = p.name if p.is_file() else ""
+    home_real = Path.home().resolve()
+    # Never expose $HOME, /, or /tmp directly over HTTP to untrusted JS; isolate single HTML files in a 0700 temp dir
+    if p.is_file() and p.parent in (home_real, Path("/"), Path("/tmp"), Path("/private/tmp")):
+        stage_dir = Path(tempfile.mkdtemp(prefix="cc-e2e-stage-"))
+        os.chmod(stage_dir, 0o700)
+        shutil.copy2(p, stage_dir / p.name)
+        serve_dir = stage_dir
+        rel = p.name
+    elif p.is_dir() and p in (home_real, Path("/"), Path("/tmp"), Path("/private/tmp")):
+        print(f"cc-e2e-audit: refusing to serve sensitive root directory over HTTP: {p}", file=sys.stderr)
+        sys.exit(2)
+    else:
+        serve_dir = p.parent if p.is_file() else p
+        rel = p.name if p.is_file() else ""
 
-    class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    serve_root = serve_dir.resolve()
+
+    class ScopedStaticHandler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
 
-    q_handler = functools.partial(QuietHandler, directory=str(serve_dir))
+        def list_directory(self, path):
+            self.send_error(403, "Directory listing disabled")
+            return None
+
+        def send_head(self):
+            raw_path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+            parts = [seg for seg in raw_path.split("/") if seg]
+            if any(seg.startswith(".") or seg in ("..", "\\") for seg in parts):
+                self.send_error(403, "Hidden/dotfile access disabled")
+                return None
+            translated = Path(self.translate_path(self.path))
+            # Walk components to reject any symlink escaping serve_root
+            cur = translated
+            while True:
+                if cur.is_symlink():
+                    self.send_error(403, "Symlinks disabled")
+                    return None
+                if cur == serve_root or cur == cur.parent:
+                    break
+                cur = cur.parent
+            try:
+                translated.resolve(strict=False).relative_to(serve_root)
+            except ValueError:
+                self.send_error(403, "Path outside serve root")
+                return None
+            return super().send_head()
+
+    q_handler = functools.partial(ScopedStaticHandler, directory=str(serve_dir))
     httpd = ReusableThreadingTCPServer(("127.0.0.1", 0), q_handler)
     port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{port}/{rel}"
+    url = f"http://127.0.0.1:{port}/{urllib.parse.quote(rel)}"
 
 DOM_AUDIT_JS = r"""
 () => {
@@ -264,6 +309,8 @@ finally:
     if httpd is not None:
         httpd.shutdown()
         httpd.server_close()
+    if stage_dir is not None:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 (out_path / "api-captures.json").write_text(json.dumps(api_captures, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 (out_path / "report.json").write_text(json.dumps({"url": url, "results": results}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

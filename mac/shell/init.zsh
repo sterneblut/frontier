@@ -19,9 +19,18 @@ if [[ -o interactive ]]; then
     "$HOME/.frontier/bin/frontier-shell" "$@"
   }
 
+  # Compose cleanly with any pre-existing claude() shell wrapper (e.g. local architect claude-wrap.zsh)
+  if (( $+functions[claude] )) && (( ! $+functions[_frontier_orig_claude] )); then
+    functions -c claude _frontier_orig_claude
+  fi
+
   claude() {
     if [[ "${FRONTIER_LOCAL:-0}" == "1" ]]; then
-      command claude "$@"
+      if (( $+functions[_frontier_orig_claude] )); then
+        _frontier_orig_claude "$@"
+      else
+        command claude "$@"
+      fi
       return $?
     fi
     local wrap="0"
@@ -32,6 +41,10 @@ if [[ -o interactive ]]; then
       "$HOME/.frontier/bin/frontier-shell" --claude "$@"
       return $?
     fi
-    command claude "$@"
+    if (( $+functions[_frontier_orig_claude] )); then
+      _frontier_orig_claude "$@"
+    else
+      command claude "$@"
+    fi
   }
 fi

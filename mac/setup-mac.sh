@@ -15,13 +15,15 @@ while (( $# > 0 )); do
   esac
 done
 
-# If invoked from Claude Code's versioned plugin cache, stage a durable copy in ~/.frontier/app
+# If invoked from Claude Code's versioned plugin cache or macOS TCC-protected folders
+# (Desktop/Documents/Downloads), stage a durable copy in ~/.frontier/app while keeping
+# FRONTIER_REPO_PATH pointing at the source git checkout if one exists.
 INSTALL_ROOT="$REPO_ROOT"
 case "$REPO_ROOT" in
-  "$HOME/.claude/plugins/cache/"*)
+  "$HOME/.claude/plugins/cache/"*|"$HOME/Desktop/"*|"$HOME/Documents/"*|"$HOME/Downloads/"*)
     mkdir -p "$HOME/.frontier" && chmod 700 "$HOME/.frontier"
     TMP_APP="$(mktemp -d "$HOME/.frontier/.app-stage.XXXXXX")"
-    rsync -a --delete --exclude '.git' --exclude 'node_modules' --exclude '__pycache__' --exclude '.DS_Store' \
+    rsync -a --delete --exclude '.git' --exclude 'node_modules' --exclude '__pycache__' --exclude '.DS_Store' --exclude 'mac/bin/cc-pasteboard' \
       "$REPO_ROOT/" "$TMP_APP/"
     rm -rf "$HOME/.frontier/app.old"
     [[ -d "$HOME/.frontier/app" ]] && mv "$HOME/.frontier/app" "$HOME/.frontier/app.old"
@@ -30,6 +32,10 @@ case "$REPO_ROOT" in
     INSTALL_ROOT="$HOME/.frontier/app"
     ;;
 esac
+REPO_FOR_ENV="$INSTALL_ROOT"
+if [[ -d "$REPO_ROOT/.git" ]]; then
+  REPO_FOR_ENV="$REPO_ROOT"
+fi
 
 # Preserve caller-supplied env overrides before sourcing ~/.frontier/target.env
 CLI_ADMIN_USER="${FRONTIER_ADMIN_USER:-}"
@@ -77,7 +83,7 @@ install -m 755 "$INSTALL_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
 "$INSTALL_ROOT/bin/frontier" completion bash > "$HOME/.frontier/completions/frontier.bash" 2>/dev/null || true
 install -m 644 "$INSTALL_ROOT/mac/shell/init.zsh" "$HOME/.frontier/shell/init.zsh"
 install -m 644 "$INSTALL_ROOT/mac/shell/init.bash" "$HOME/.frontier/shell/init.bash"
-for f in frontier-shell cc-auth-browser cc-dictate cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
+for f in frontier-shell cc-pty-wrap.py cc-auth-browser cc-dictate cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
 done
@@ -134,7 +140,7 @@ if os.path.isfile(p):
 print("1")
 PY
 )
-python3 - "$TARGET_ENV" "$VPS_IP" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$INSTALL_ROOT" "$ADMIN_USER" "$SSH_KEY" "$DEFAULT_WRAP_CLAUDE" <<'PY'
+python3 - "$TARGET_ENV" "$VPS_IP" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$REPO_FOR_ENV" "$ADMIN_USER" "$SSH_KEY" "$DEFAULT_WRAP_CLAUDE" <<'PY'
 import os, shlex, sys, tempfile
 path, ip, loc, tz, repo, admin, key, default_wrap = sys.argv[1:9]
 updates = {
@@ -180,11 +186,18 @@ PY
 
 # 3. Render WezTerm and Ghostty configs safely (never overwrite an existing non-Frontier user config)
 mkdir -p "$HOME/.frontier/configs"
-python3 - "$SCRIPT_DIR/configs/wezterm.lua" "$HOME/.frontier/configs/wezterm.lua" "$VPS_IP" "${EXPECTED_CF_LOC:-VPS}" "$SSH_KEY" <<'PY'
+python3 - "$SCRIPT_DIR/configs/wezterm.lua" "$HOME/.frontier/configs/wezterm.lua" "$VPS_IP" "${EXPECTED_CF_LOC:-VPS}" "$SSH_KEY" "$HOME/.frontier/known_hosts" <<'PY'
 import sys
-src, dst, ip, loc, key = sys.argv[1:6]
+src, dst, ip, loc, key, kh = sys.argv[1:7]
+def lua_esc(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
 txt = open(src, encoding="utf-8").read()
-txt = txt.replace("__VPS_IP__", ip).replace("__CF_LOC__", loc).replace("__SSH_KEY__", key)
+txt = (
+    txt.replace("__VPS_IP__", lua_esc(ip))
+       .replace("__CF_LOC__", lua_esc(loc))
+       .replace("__SSH_KEY__", lua_esc(key))
+       .replace("__KNOWN_HOSTS__", lua_esc(kh))
+)
 open(dst, "w", encoding="utf-8").write(txt)
 PY
 WEZ_DST="$HOME/.config/wezterm/wezterm.lua"
@@ -195,8 +208,11 @@ fi
 python3 - "$SCRIPT_DIR/configs/ghostty.config" "$HOME/.frontier/configs/ghostty.config" "$HOME" "${EXPECTED_CF_LOC:-VPS}" <<'PY'
 import sys
 src, dst, home_dir, loc = sys.argv[1:5]
+shell_cmd = f"{home_dir}/.frontier/bin/frontier-shell"
+if " " in shell_cmd:
+    shell_cmd = f'"{shell_cmd}"'
 txt = open(src, encoding="utf-8").read()
-txt = txt.replace("__HOME__", home_dir).replace("__CF_LOC__", loc)
+txt = txt.replace("__FRONTIER_SHELL__", shell_cmd).replace("__HOME__", home_dir).replace("__CF_LOC__", loc)
 open(dst, "w", encoding="utf-8").write(txt)
 PY
 GHOSTTY_DST="$HOME/.config/ghostty/config"
@@ -221,13 +237,15 @@ python3 - "$SSH_CFG" "$VPS_IP" "$SSH_KEY" "$KNOWN_HOSTS" "$ADMIN_USER" <<'PY'
 import re, sys
 cfg_path, ip, key, kh, admin = sys.argv[1:6]
 text = open(cfg_path, encoding="utf-8").read()
+# OpenSSH ssh_config(5) is strictly first-match-wins: prepend BEFORE any user `Host *` block
+# and double-quote paths containing spaces.
 block = f"""# >>> FRONTIER VPS START >>>
 Host frontier-vps
     HostName {ip}
     User claude
-    IdentityFile {key}
+    IdentityFile "{key}"
     IdentitiesOnly yes
-    UserKnownHostsFile {kh}
+    UserKnownHostsFile "{kh}"
     StrictHostKeyChecking yes
     ForwardAgent no
     AddressFamily inet
@@ -243,9 +261,9 @@ Host frontier-vps
 Host frontier-vps-admin
     HostName {ip}
     User {admin}
-    IdentityFile {key}
+    IdentityFile "{key}"
     IdentitiesOnly yes
-    UserKnownHostsFile {kh}
+    UserKnownHostsFile "{kh}"
     StrictHostKeyChecking yes
     ForwardAgent no
     AddressFamily inet
@@ -255,17 +273,14 @@ Host frontier-vps-admin
     IPQoS ef
 # <<< FRONTIER VPS END <<<
 """
-pattern = re.compile(r"# >>> FRONTIER VPS START >>>.*?# <<< FRONTIER VPS END <<<\n?", re.S)
-if pattern.search(text):
-    text = pattern.sub(block, text)
-else:
-    if text and not text.endswith("\n"):
-        text += "\n"
-    text += "\n" + block
-open(cfg_path, "w", encoding="utf-8").write(text)
+pattern = re.compile(r"\n?# >>> FRONTIER VPS START >>>.*?# <<< FRONTIER VPS END <<<\n?", re.S)
+rest = pattern.sub("\n", text).lstrip("\n")
+new_text = block + ("\n" + rest if rest else "")
+open(cfg_path, "w", encoding="utf-8").write(new_text)
 PY
 
 CLAUDE_UID=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no frontier-vps 'id -u' 2>/dev/null || echo "1001")
+SOCKS_PORT="${CC_AUTH_SOCKS_PORT:-10880}"
 LAUNCH_PATH="${HOME}/.frontier/bin:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 # 5. LaunchAgent 1: Push-only client bridge daemon
@@ -309,7 +324,7 @@ cat > "$LINK_PLIST" <<PLIST
     <string>-o</string><string>ServerAliveCountMax=3</string>
     <string>-o</string><string>ExitOnForwardFailure=yes</string>
     <string>-R</string><string>/run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock</string>
-    <string>-D</string><string>127.0.0.1:10880</string>
+    <string>-D</string><string>127.0.0.1:${SOCKS_PORT}</string>
     <string>frontier-vps</string>
   </array>
   <key>EnvironmentVariables</key><dict>
@@ -377,10 +392,10 @@ if ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no frontier-vps tru
   VPS_REACHABLE=1
   launchctl bootout "$DOMAIN/com.frontier.vps-link" 2>/dev/null || true
   while IFS= read -r stale_pid; do
-    if [[ -n "$stale_pid" ]] && ps -p "$stale_pid" -o command= 2>/dev/null | grep -Eq 'ssh.*(frontier-vps|10880)'; then
+    if [[ -n "$stale_pid" ]] && ps -p "$stale_pid" -o command= 2>/dev/null | grep -Eq "ssh.*(frontier-vps|${SOCKS_PORT})"; then
       kill "$stale_pid" 2>/dev/null || true
     fi
-  done < <(lsof -tiTCP:10880 -sTCP:LISTEN 2>/dev/null || true)
+  done < <(lsof -tiTCP:"${SOCKS_PORT}" -sTCP:LISTEN 2>/dev/null || true)
   sleep 1
   : > "$HOME/.frontier/vps-link.err.log"
   launchctl bootstrap "$DOMAIN" "$LINK_PLIST"

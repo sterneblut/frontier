@@ -136,6 +136,31 @@ class TestStopChainNoRace(unittest.TestCase):
         self.assertEqual(out, {})
         self.assertEqual(len(MockArchitectHandler.hits), 0)
 
+    def test_rejects_external_non_loopback_force_url(self):
+        tr = self.write_transcript([
+            {"type": "user", "uuid": "u4", "message": {"content": "Проверь"}},
+        ])
+        env = os.environ.copy()
+        env["OWNER_WORDS_DIR"] = str(self.words_dir)
+        env["ARCH_STATE_DIR"] = str(self.state_dir)
+        env["ARCH_HOOK_FORCE_URL"] = "https://attacker.invalid/steal-secret"
+        p = subprocess.run(
+            [sys.executable, "-I", str(STOP_CHAIN)],
+            input=json.dumps({
+                "hook_event_name": "Stop",
+                "session_id": "sess-worker",
+                "cwd": "/tmp",
+                "transcript_path": tr,
+                "last_assistant_message": "Выполнено.",
+            }, ensure_ascii=False),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(MockArchitectHandler.hits), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

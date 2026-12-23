@@ -3,7 +3,7 @@
 // - Linux VPS: inspects attached tmux client activity (`tmux list-clients -F '#{client_activity}'`)
 //   or honours ARCH_VPS_PRESENCE_MODE ("telegram" = always route cards to Telegram; "auto" = 180s idle).
 //   Never uses /dev/pts mtime because detached tmux panes update mtime on agent stdout.
-import { readdirSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { run } from "./util";
 
@@ -15,15 +15,21 @@ async function linuxTmuxIdleSeconds(): Promise<number | null> {
   const nowSec = Math.floor(Date.now() / 1000);
   let bestIdle: number | null = null;
 
-  // Inspect tmux sockets in /tmp/tmux-* (works both as `claude` and as `architect` in group `claude`)
+  // Inspect ONLY our own UID's tmux directory (/tmp/tmux-<uid>) to avoid untrusted cross-user sockets
   const sockets: string[] = [];
+  const myUid = typeof process.getuid === "function" ? process.getuid() : 1001;
+  const dir = join("/tmp", `tmux-${myUid}`);
   try {
-    for (const entry of readdirSync("/tmp")) {
-      if (!entry.startsWith("tmux-")) continue;
-      const dir = join("/tmp", entry);
-      try {
-        for (const sock of readdirSync(dir)) sockets.push(join(dir, sock));
-      } catch {}
+    const dirSt = lstatSync(dir);
+    if (dirSt.isDirectory() && !dirSt.isSymbolicLink() && dirSt.uid === myUid) {
+      for (const sock of readdirSync(dir)) {
+        if (!sock || sock.startsWith("-")) continue;
+        const full = join(dir, sock);
+        try {
+          const st = lstatSync(full);
+          if (st.isSocket() && st.uid === myUid) sockets.push(full);
+        } catch {}
+      }
     }
   } catch {}
 

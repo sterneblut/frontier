@@ -18,15 +18,17 @@ try {
   if (!route || !input.session_id || !existsSync(join(STATE, "host.pid"))) done();
   // test sessions never reach the real host; their own test hook sets ARCH_STATE_DIR
   if (!process.env.ARCH_STATE_DIR && isTestCwd(String(input.cwd ?? ""))) done();
-  // sessions the architect started have their own hooks, with the policy gate
+  // Route worker sessions to /hook/<route> and interactive sessions to /hook/any/<route>
+  // so worker PermissionRequest / Stop events are never dropped under managed settings.
   let workers: Record<string, unknown> = {};
   try {
     workers = JSON.parse(readFileSync(join(STATE, "workers.json"), "utf8"));
   } catch {}
-  if (workers[input.session_id!]) done();
+  const isWorker = Boolean(workers[input.session_id!]);
   const secret = readHookSecret();
   if (!secret) done();
-  const res = await fetch(`http://127.0.0.1:${config.hookPort}/hook/any/${route}`, {
+  const endpoint = isWorker ? `/hook/${route}` : `/hook/any/${route}`;
+  const res = await fetch(`http://127.0.0.1:${config.hookPort}${endpoint}`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-arch-secret": secret },
     body: JSON.stringify(input),

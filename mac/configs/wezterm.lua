@@ -17,16 +17,17 @@ config.ssh_domains = {
     default_prog = {
       "/bin/bash",
       "-lc",
-      "printf '\\033]0;[VPS · __CF_LOC__] frontier\\007'; cd /home/claude/frontier 2>/dev/null || cd /home/claude; if tmux has-session -t '=frontier' 2>/dev/null; then exec tmux attach-session -t '=frontier'; else exec tmux new-session -s 'frontier' \"bash -lc 'claude; exec bash -l'\"; fi",
+      "printf '\\033]0;[VPS · __CF_LOC__] claude\\007'; cd /home/claude; if tmux has-session -t '=claude' 2>/dev/null; then exec tmux attach-session -t '=claude'; else exec tmux new-session -s 'claude' bash -lc 'source /opt/frontier/architect-linux/bin/claude-wrap.bash 2>/dev/null || true; claude; exec bash -l'; fi",
     },
     ssh_option = {
       identityfile = "__SSH_KEY__",
+      userknownhostsfile = "__KNOWN_HOSTS__",
+      forwardagent = "no",
     },
   },
 }
 
 config.font = wezterm.font_with_fallback({
-  "SF Mono",
   "JetBrains Mono",
   "Menlo",
 })
@@ -41,10 +42,10 @@ config.enable_csi_u_key_encoding = true
 config.enable_kitty_keyboard = false
 config.hyperlink_rules = wezterm.default_hyperlink_rules()
 
--- Strict VPS detection: only panes whose title starts with `[VPS ·`
+-- Match `[VPS ·` anywhere in title so Mosh or status glyphs never break detection
 local function is_vps_pane(pane)
   local title = pane:get_title() or ""
-  return title:find("^%[VPS ·") ~= nil
+  return title:find("%[VPS ·") ~= nil
 end
 
 wezterm.on("update-status", function(window, pane)
@@ -85,7 +86,7 @@ local function smart_paste(window, pane)
         pane:send_text("\x16")
         return
       elseif trimmed:sub(1, 6) == "FILES:" then
-        pane:send_text(trimmed:sub(7))
+        pane:send_paste(trimmed:sub(7) .. " ")
         return
       end
     end

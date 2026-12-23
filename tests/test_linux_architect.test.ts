@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyBash, classifyTool } from "../vps-stack/architect-linux/src/policy";
@@ -30,12 +31,18 @@ describe("Linux VPS policy.ts perimeter barrier", () => {
     expect(classifyBash("curl -s http://127.0.0.1:47301/botproxy/getMe", baseCtx).decision).toBe("deny");
   });
 
-  test("denies combined shell flags like bash -ec and sh -euc", () => {
+  test("denies combined shell flags, wrapper commands, process substitution, and dot-sourcing", () => {
     expect(classifyBash('bash -ec "nft flush ruleset"', baseCtx).decision).toBe("deny");
     expect(classifyBash('sh -euc "cat /etc/architect-secrets/hook.secret"', baseCtx).decision).toBe("deny");
+    expect(classifyBash("setsid nft flush ruleset", baseCtx).decision).toBe("deny");
+    expect(classifyBash("flock /tmp/x nft flush ruleset", baseCtx).decision).toBe("deny");
+    expect(classifyBash("strace cat /etc/architect-secrets/hook.secret", baseCtx).decision).toBe("deny");
+    expect(classifyBash("cat <(/usr/bin/cat /etc/architect-secrets/hook.secret)", baseCtx).decision).toBe("deny");
+    expect(classifyBash("source /etc/cc-hygiene/config.env", baseCtx).decision).toBe("deny");
+    expect(classifyBash(". /etc/cc-hygiene/config.env", baseCtx).decision).toBe("deny");
   });
 
-  test("denies non-Bash file tools (Read/Write/Edit/Grep/Glob) against VPS perimeter & Architect state", () => {
+  test("denies non-Bash file tools (Read/Write/Edit/Grep/Glob) against VPS perimeter, shell profiles & credentials", () => {
     expect(classifyTool("Read", { file_path: "/etc/architect-secrets/private/telegram-bot.token" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Write", { file_path: "/home/claude/.architect/state/owner.json" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Edit", { file_path: "/home/claude/.claude/settings.json" }, baseCtx).decision).toBe("deny");
@@ -44,15 +51,19 @@ describe("Linux VPS policy.ts perimeter barrier", () => {
     expect(classifyTool("Edit", { file_path: "/home/claude/.cursor-server/data/Machine/settings.json" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Write", { file_path: "/home/claude/.architect/config.local.json" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Write", { file_path: "/home/claude/.claude/CLAUDE.md" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Write", { file_path: "/home/claude/.claude/.credentials.json" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Edit", { file_path: "/home/claude/.ssh/id_ed25519_github" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Grep", { path: "/etc/architect-secrets" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Grep", { glob: "**/.credentials.json" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Glob", { path: "/etc/cc-hygiene" }, baseCtx).decision).toBe("deny");
   });
 
-  test("asks owner before stopping systemd units or altering Linux users", () => {
+  test("asks owner before stopping systemd units, altering Linux users, or mutating shell profiles", () => {
     expect(classifyBash("systemctl stop sapfir-architect.service", baseCtx).decision).toBe("ask");
     expect(classifyBash("systemctl --user disable cc-xvfb.service", baseCtx).decision).toBe("ask");
     expect(classifyBash("usermod -aG sudo claude", baseCtx).decision).toBe("ask");
     expect(classifyBash("chattr -i /home/claude/.claude/settings.json", baseCtx).decision).toBe("ask");
+    expect(classifyTool("Write", { file_path: "/home/claude/.bashrc" }, baseCtx).decision).toBe("ask");
   });
 
   test("allows safe read-only verification and normal dev commands", () => {
@@ -281,6 +292,132 @@ describe("Linux tg-proxy.ts token isolation & response scrubbing", () => {
         body: fdDup,
       });
       expect(badMultipartDup.status).toBe(403);
+
+      // Strict Bot API allowlist blocks non-allowlisted methods
+      for (const badMethod of ["banChatMember", "setMyDescription", "forwardMessage", "copyMessage"]) {
+        const res = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/${badMethod}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chat_id: 123456789 }),
+        });
+        expect(res.status).toBe(403);
+      }
+    } finally {
+      proc.kill();
+      await proc.exited;
+      upstream.stop(true);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces cryptographic pair.json pinning without TOFU and caps oversized bodies with HTTP 413", async () => {
+    const realToken = "999888777:AAABBBCCCDDDEEEFFFGGGHHHIIIJJJKKK333";
+    const tmp = mkdtempSync(join(tmpdir(), "frontier-tgpair-"));
+    const tokenFile = join(tmp, "telegram-bot.token");
+    const ownerFile = join(tmp, "owner.json");
+    const pairFile = join(tmp, "pair.json");
+    const pairCode = "482913";
+    writeFileSync(tokenFile, realToken + "\n", { mode: 0o600 });
+    writeFileSync(
+      pairFile,
+      JSON.stringify({
+        hash: createHash("sha256").update(pairCode).digest("hex"),
+        expires: Date.now() + 60_000,
+        attempts: 0,
+      }),
+      { mode: 0o640 },
+    );
+
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p.endsWith("/getUpdates")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: [
+                {
+                  update_id: 1,
+                  message: { chat: { id: 555666777, type: "private" }, from: { id: 555666777 }, text: `/start ${pairCode}` },
+                },
+              ],
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 9 } }), {
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const proxyPort = 47397;
+    const proc = Bun.spawn(
+      ["bun", join(import.meta.dir, "..", "vps-stack", "architect-linux", "src", "tg-proxy.ts")],
+      {
+        env: {
+          ...process.env,
+          TG_PROXY_PORT: String(proxyPort),
+          TG_PROXY_TOKEN_FILE: tokenFile,
+          TG_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.port}`,
+          ARCH_LOCKED_OWNER_FILE: ownerFile,
+          ARCH_LOCKED_PAIR_FILE: pairFile,
+          TG_PROXY_MAX_BODY_BYTES: "256",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+
+    try {
+      // Wait for proxy and verify pre-pairing sendMessage is REJECTED (no TOFU race!)
+      let prePair: Response | null = null;
+      for (let i = 0; i < 30; i++) {
+        try {
+          prePair = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ chat_id: 111222333, text: "attacker tofu" }),
+          });
+          break;
+        } catch {
+          await Bun.sleep(100);
+        }
+      }
+      expect(prePair?.status).toBe(403);
+      expect(existsSync(ownerFile)).toBe(false);
+
+      // Oversized body must fail with HTTP 413
+      const big = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: 555666777, text: "x".repeat(400) }),
+      });
+      expect(big.status).toBe(413);
+
+      // getUpdates delivering matching SHA-256 pair code pins owner.json and removes pair.json
+      const upd = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/getUpdates`);
+      expect(upd.status).toBe(200);
+      expect(existsSync(ownerFile)).toBe(true);
+      expect(existsSync(pairFile)).toBe(false);
+      expect((JSON.parse(readFileSync(ownerFile, "utf8")) as { id: number }).id).toBe(555666777);
+
+      // Paired owner now succeeds; attacker still gets 403
+      const okOwner = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: 555666777, text: "hello owner" }),
+      });
+      expect(okOwner.status).toBe(200);
+
+      const denyAttacker = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: 111222333, text: "nope" }),
+      });
+      expect(denyAttacker.status).toBe(403);
     } finally {
       proc.kill();
       await proc.exited;

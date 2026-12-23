@@ -32,7 +32,7 @@ elif [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; the
   if ! wl-paste --type image/png > "$TMP_PNG" 2>/dev/null; then
     exit 3
   fi
-elif command -v xclip >/dev/null 2>&1; then
+elif [[ -n "${DISPLAY:-}" ]] && command -v xclip >/dev/null 2>&1; then
   if ! xclip -selection clipboard -t image/png -o > "$TMP_PNG" 2>/dev/null; then
     exit 3
   fi
@@ -48,8 +48,18 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" '
   set -euo pipefail
   CLIP_DIR="/run/user/$(id -u)/cc-clip"
   mkdir -p "$CLIP_DIR" && chmod 700 "$CLIP_DIR"
-  cat > "$CLIP_DIR/latest.png"
-  chmod 600 "$CLIP_DIR/latest.png"
+  TMP_REMOTE="$CLIP_DIR/.latest.png.$$"
+  cat > "$TMP_REMOTE"
+  chmod 600 "$TMP_REMOTE"
+  mv -f "$TMP_REMOTE" "$CLIP_DIR/latest.png"
+  pkill -u "$(id -u)" -x xclip 2>/dev/null || true
   DISPLAY=:99 setsid -f xclip -selection clipboard -t image/png -i "$CLIP_DIR/latest.png" </dev/null >/dev/null 2>&1
-  sleep 0.15
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    if DISPLAY=:99 xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -q "image/png"; then
+      exit 0
+    fi
+    sleep 0.02
+  done
+  echo "cc-push-clip-image: Xvfb DISPLAY=:99 clipboard unavailable" >&2
+  exit 1
 ' < "$TMP_PNG"

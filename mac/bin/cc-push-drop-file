@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pushes an explicitly dropped/copied local file into VPS /home/claude/frontier/.inbox/
+# Pushes an explicitly dropped/copied local file into VPS /home/claude/.frontier/inbox/
 # via direct stdin streaming over SSH (zero VPS pull access).
 # If the file is already inside a Mutagen-synced project registered in ~/.frontier/projects.json
 # (and not in an ignored dir), returns its mapped remote path directly.
@@ -29,9 +29,14 @@ SRC="${1:?Usage: cc-push-drop-file [--paste] [--] <local_file_path>}"
 MAPPED=$(python3 - "$HOME/.frontier/projects.json" "$SRC" "${FRONTIER_SYNC_IGNORES:-}" <<'PY'
 import fnmatch, json, os, sys
 pf, src, extra_raw = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
-IGNORED = ("/.git/", "/node_modules/", "/__pycache__/", "/.venv/", "/.remote-open-cache/", "/.inbox/")
-if any(tok in src for tok in IGNORED):
-    sys.exit(0)
+BUILTIN_IGNORE_SEGS = {
+    ".remote-open-cache", ".inbox", "node_modules", "__pycache__", ".venv", ".DS_Store",
+    "target", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".build",
+    "DerivedData", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".terraform", "coverage",
+}
+BUILTIN_IGNORE_PATS = (
+    ".git/index.lock", ".git/HEAD.lock", ".git/*.lock", ".git/gc.pid", ".git/fsmonitor--daemon*",
+)
 extra = [p.strip() for p in extra_raw.split(",") if p.strip()]
 if os.path.isfile(pf):
     try:
@@ -43,7 +48,18 @@ if os.path.isfile(pf):
             if loc and rem and src.startswith(loc + os.sep):
                 rel = os.path.relpath(src, loc).replace(os.sep, "/")
                 rel_parts = rel.split("/")
-                if any(fnmatch.fnmatch(rel, pat) or any(fnmatch.fnmatch(seg, pat) for seg in rel_parts) for pat in extra):
+                proj_ignores = list(extra)
+                fignore = os.path.join(loc, ".frontierignore")
+                if os.path.isfile(fignore):
+                    for line in open(fignore, encoding="utf-8", errors="ignore"):
+                        s = line.strip()
+                        if s and not s.startswith("#"):
+                            proj_ignores.append(s)
+                if any(seg in BUILTIN_IGNORE_SEGS for seg in rel_parts):
+                    sys.exit(0)
+                if any(fnmatch.fnmatch(rel, pat) for pat in BUILTIN_IGNORE_PATS) or (rel.startswith(".git/") and rel.endswith(".lock")):
+                    sys.exit(0)
+                if any(fnmatch.fnmatch(rel, pat) or any(fnmatch.fnmatch(seg, pat) for seg in rel_parts) for pat in proj_ignores):
                     sys.exit(0)
                 print(f"{rem.rstrip('/')}/{rel}")
                 sys.exit(0)
@@ -70,7 +86,7 @@ ESCAPED=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$REMOT
 if (( PASTE_TMUX == 1 )); then
   printf '%s ' "$ESCAPED" | ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" '
     set -euo pipefail
-    TARGET=$(tmux list-clients -F "#{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$2}" || true)
+    TARGET=$(tmux list-clients -F "#{?#{m:*focused*,#{client_flags}},1,0} #{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$3}" || true)
     if [[ -n "$TARGET" ]]; then
       tmux load-buffer -b frontier_drop -
       tmux paste-buffer -d -p -b frontier_drop -t "$TARGET"

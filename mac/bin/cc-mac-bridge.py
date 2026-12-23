@@ -2,7 +2,7 @@
 """Frontier client-side bridge listener (`~/.frontier/mac-bridge.sock`).
 
 Security boundaries:
-  - Server-initiated actions: `open_url`, `open_synced`, `open_push_file`, `open_ide`,
+  - Server-initiated actions: `open_url`, `open_synced`, `open_synced_dir`, `open_push_file`, `open_ide`,
     `set_clipboard`, `notify`, and user-confirmed `confirm_and_push_file`.
   - No silent filesystem or clipboard reads: `confirm_and_push_file` is strictly limited to
     non-hidden regular files under Desktop/Downloads/Documents/Pictures/Movies (excluding
@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
@@ -111,7 +112,10 @@ def validate_shareable_user_file(raw_path: str) -> tuple[Path | None, tuple[int,
 
     Returns `(resolved_path, (st_dev, st_ino, st_size, st_mtime_ns))` or `(None, None)`.
     """
-    if not isinstance(raw_path, str) or not raw_path or any(ord(c) < 32 or ord(c) == 127 for c in raw_path):
+    if not isinstance(raw_path, str) or not raw_path or any(
+        ord(c) < 32 or ord(c) == 127 or unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
+        for c in raw_path
+    ):
         return None, None
     p = Path(raw_path)
     if not p.is_absolute() or ".." in p.parts:
@@ -203,22 +207,71 @@ def load_mirrored_ports() -> set[int]:
     return set()
 
 
-def resolve_project_root(project_name: str | None) -> Path | None:
+def resolve_project_entry(project_name: str | None) -> tuple[Path | None, str | None]:
     if PROJECTS_FILE.is_file():
         try:
             projs = json.loads(PROJECTS_FILE.read_text(encoding="utf-8")).get("projects") or []
             if project_name:
                 for p in projs:
                     if p.get("name") == project_name and p.get("local"):
-                        return Path(p["local"]).resolve()
+                        mut = str(p.get("mutagen") or "").strip() or None
+                        return Path(p["local"]).resolve(), mut
             elif projs and projs[0].get("local"):
-                return Path(projs[0]["local"]).resolve()
+                mut = str(projs[0].get("mutagen") or "").strip() or None
+                return Path(projs[0]["local"]).resolve(), mut
         except Exception:
             pass
     default_root = os.environ.get("CC_BRIDGE_DEFAULT_ROOT")
     if default_root:
-        return Path(default_root).resolve()
-    return None
+        return Path(default_root).resolve(), None
+    return None, None
+
+
+def resolve_project_root(project_name: str | None) -> Path | None:
+    root, _ = resolve_project_entry(project_name)
+    return root
+
+
+def wait_for_synced_path(raw_target: Path, mut_name: str | None, dry_run: bool) -> bool:
+    for _ in range(5):
+        if raw_target.exists():
+            return True
+        time.sleep(0.05)
+    if not dry_run and mut_name and shutil.which("mutagen"):
+        try:
+            subprocess.run(
+                ["mutagen", "sync", "flush", mut_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        for _ in range(60):
+            if raw_target.exists():
+                return True
+            time.sleep(0.05)
+    else:
+        for _ in range(11):
+            if raw_target.exists():
+                return True
+            time.sleep(0.05)
+    return raw_target.exists()
+
+
+def send_hud_notification(title: str, subtitle: str, style: str = "info") -> bool:
+    sock_path = FRONTIER_DIR / "ui.sock"
+    if not sock_path.exists():
+        return False
+    payload = (json.dumps({"style": style, "title": title, "subtitle": subtitle}, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)
+            s.connect(str(sock_path))
+            s.sendall(payload)
+        return True
+    except OSError:
+        return False
 
 
 def open_cmd() -> str:
@@ -250,6 +303,30 @@ def is_local_or_loopback_host(host: str) -> bool:
         return ip.is_loopback or ip.is_unspecified or ip.is_link_local
     except ValueError:
         return False
+
+
+def resolves_to_local_or_private(host: str, port: int) -> bool:
+    """Block wildcard loopback DNS bypasses (e.g. 127.0.0.1.nip.io:9222, localtest.me:9229)."""
+    h = host.lower().rstrip(".")
+    # Fast syntactic match for well-known loopback DNS tricks even offline (e.g. CI/unit tests)
+    if re.search(r"(^|\.)(nip\.io|sslip\.io|xip\.io|lvh\.me|localtest\.me|vcap\.me)$", h):
+        if re.search(r"(^|[.-])(127[.-]0[.-]0[.-]1|0[.-]0[.-]0[.-]0|169[.-]254[.-]|localhost|localtest|lvh|vcap)", h):
+            return True
+    try:
+        infos = socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for _, _, _, _, sockaddr in infos:
+        addr_s = sockaddr[0]
+        try:
+            ip = ipaddress.ip_address(addr_s)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            if ip.is_loopback or ip.is_unspecified or ip.is_link_local:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def has_symlink_under(root: Path, target: Path) -> bool:
@@ -323,15 +400,52 @@ def spawn_detached(cmd: list[str]) -> None:
 
 
 def is_local_port_in_use(port: int) -> bool:
-    for family, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+    import errno as _errno
+    for family, addr in (
+        (socket.AF_INET, "0.0.0.0"),
+        (socket.AF_INET, "127.0.0.1"),
+        (socket.AF_INET6, "::"),
+        (socket.AF_INET6, "::1"),
+    ):
+        s = None
         try:
-            with socket.socket(family, socket.SOCK_STREAM) as s:
-                s.settimeout(0.2)
-                if s.connect_ex((addr, port)) == 0:
-                    return True
-        except OSError:
-            pass
+            s = socket.socket(family, socket.SOCK_STREAM)
+            if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+                try:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                except OSError:
+                    pass
+            s.bind((addr, port))
+        except OSError as exc:
+            if family == socket.AF_INET6 and exc.errno in (
+                _errno.EAFNOSUPPORT,
+                _errno.EADDRNOTAVAIL,
+                getattr(_errno, "EPROTONOSUPPORT", -1),
+            ):
+                continue
+            if exc.errno in (_errno.EADDRINUSE, _errno.EACCES):
+                return True
+            if family == socket.AF_INET:
+                return True
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
     return False
+
+
+def record_mirrored_port(port: int) -> None:
+    try:
+        ports = load_mirrored_ports()
+        ports.add(port)
+        FRONTIER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = MIRRORED_PORTS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ports": sorted(ports), "ts": int(time.time())}) + "\n", encoding="utf-8")
+        os.replace(tmp, MIRRORED_PORTS_FILE)
+    except OSError:
+        pass
 
 
 def ensure_local_port_forward(port: int) -> bool:
@@ -347,7 +461,10 @@ def ensure_local_port_forward(port: int) -> bool:
         stderr=subprocess.DEVNULL,
         timeout=5,
     )
-    return r.returncode == 0
+    if r.returncode == 0:
+        record_mirrored_port(port)
+        return True
+    return False
 
 
 def handle_payload(req: dict) -> dict:
@@ -382,7 +499,7 @@ def handle_payload(req: dict) -> dict:
                 return {"ok": False, "error": msg}
             return {"ok": True, "route": "cc-auth-browser"}
 
-        if is_local_or_loopback_host(host):
+        if is_local_or_loopback_host(host) or resolves_to_local_or_private(host, port or (443 if parsed.scheme == "https" else 80)):
             if host not in ("localhost", "127.0.0.1"):
                 return {"ok": False, "error": f"non-canonical local host '{host}' is refused"}
             if port is None or port in protected_ports or not (1024 <= port <= 65535):
@@ -399,18 +516,14 @@ def handle_payload(req: dict) -> dict:
         return {"ok": True, "route": "mac-open-url"}
 
     if action == "open_synced":
-        proj_root = resolve_project_root(req.get("project"))
+        proj_root, mut_name = resolve_project_entry(req.get("project"))
         if proj_root is None:
             return {"ok": False, "error": "synced project root not registered"}
         rel = str(req.get("rel_path") or "").lstrip("/")
         if ".." in Path(rel).parts:
             return {"ok": False, "error": "path escapes project root"}
         raw_target = proj_root / rel
-        for _ in range(16):
-            if raw_target.exists():
-                break
-            time.sleep(0.05)
-        if not raw_target.exists():
+        if not wait_for_synced_path(raw_target, mut_name, dry_run):
             return {"ok": False, "error": "synced file not yet present locally"}
         if has_symlink_under(proj_root, raw_target):
             return {"ok": False, "error": "symlinks are refused"}
@@ -427,6 +540,32 @@ def handle_payload(req: dict) -> dict:
         spawn_detached([open_cmd(), str(target)])
         return {"ok": True, "route": "open-synced", "path": str(target)}
 
+    if action == "open_synced_dir":
+        proj_root, mut_name = resolve_project_entry(req.get("project"))
+        if proj_root is None:
+            return {"ok": False, "error": "synced project root not registered"}
+        rel = str(req.get("rel_path") or "").lstrip("/")
+        if ".." in Path(rel).parts:
+            return {"ok": False, "error": "path escapes project root"}
+        raw_target = proj_root if rel in ("", ".") else (proj_root / rel)
+        if not wait_for_synced_path(raw_target, mut_name, dry_run):
+            return {"ok": False, "error": "synced directory not yet present locally"}
+        if raw_target != proj_root and has_symlink_under(proj_root, raw_target):
+            return {"ok": False, "error": "symlinks are refused"}
+        try:
+            target = raw_target.resolve(strict=True)
+            target.relative_to(proj_root)
+        except (OSError, ValueError):
+            return {"ok": False, "error": "path escapes project root"}
+        if not target.is_dir():
+            return {"ok": False, "error": "target is not a directory"}
+        if any(part.lower().endswith((".app", ".pkg", ".bundle", ".framework")) for part in target.parts):
+            return {"ok": False, "error": "application bundles are refused"}
+        if dry_run:
+            return {"ok": True, "route": "open-synced-dir", "path": str(target)}
+        spawn_detached([open_cmd(), str(target)])
+        return {"ok": True, "route": "open-synced-dir", "path": str(target)}
+
     if action == "open_push_file":
         raw_obj = Path(Path(str(req.get("filename") or "file.bin")).name)
         raw_ext = re.sub(r"[^A-Za-z0-9.]+", "", raw_obj.suffix.lower())[:10]
@@ -442,10 +581,20 @@ def handle_payload(req: dict) -> dict:
             return {"ok": False, "error": "invalid base64"}
         if len(data) > 50 * 1024 * 1024:
             return {"ok": False, "error": "payload too large"}
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(CACHE_DIR, 0o700)
+        except OSError:
+            pass
         prune_cache()
         dest = CACHE_DIR / f"{time.time_ns()}-{safe_name}"
-        dest.write_bytes(data)
+        fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
         quarantine_and_strip_exec(dest)
         if dry_run:
             return {"ok": True, "route": "open-pushed-cache", "path": str(dest), "bytes": len(data)}
@@ -474,7 +623,7 @@ def handle_payload(req: dict) -> dict:
             )
         elif os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
             subprocess.run(["wl-copy"], input=raw_bytes, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4, check=True)
-        elif shutil.which("xclip"):
+        elif os.environ.get("DISPLAY") and shutil.which("xclip"):
             subprocess.run(["xclip", "-selection", "clipboard"], input=raw_bytes, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4, check=True)
         else:
             return {"ok": False, "error": "no clipboard utility found"}
@@ -577,11 +726,15 @@ def handle_payload(req: dict) -> dict:
 
             approved = False
             if sys.platform == "darwin":
-                # Cancel is ALWAYS the default button so an accidental Return press never approves upload
+                # Present via System Events so the prompt appears in front of the active terminal
+                # without leaving background Focus issues; Cancel is ALWAYS the default button.
                 script = (
                     "on run argv\n"
-                    "set r to display dialog (item 1 of argv) with title \"Frontier\" "
+                    "tell application \"System Events\"\n"
+                    "  activate\n"
+                    "  set r to display dialog (item 1 of argv) with title \"Frontier\" "
                     "buttons {(item 2 of argv), (item 3 of argv)} default button (item 2 of argv) cancel button (item 2 of argv) giving up after 20\n"
+                    "end tell\n"
                     "if gave up of r then return \"TIMEOUT\"\n"
                     "return button returned of r\n"
                     "end run"
@@ -636,11 +789,18 @@ def handle_payload(req: dict) -> dict:
             CONFIRM_PUSH_LOCK.release()
 
     if action == "notify":
-        title = re.sub(r"[\r\n]+", " ", str(req.get("title") or "Frontier")).strip()[:80]
-        body = re.sub(r"[\r\n]+", " ", str(req.get("body") or "")).strip()[:240]
+        def _clean_text(s: str) -> str:
+            s = re.sub(r"[\r\n\t]+", " ", s)
+            s = "".join(ch for ch in s if unicodedata.category(ch) not in ("Cc", "Cf"))
+            return re.sub(r" {2,}", " ", s).strip()
+
+        title = (_clean_text(str(req.get("title") or "Frontier")) or "Frontier")[:80]
+        body = _clean_text(str(req.get("body") or ""))[:240]
         if dry_run:
             return {"ok": True, "route": "mac-notify", "title": title, "body": body}
         if sys.platform == "darwin":
+            if send_hud_notification(title, body, style="info"):
+                return {"ok": True, "route": "mac-hud"}
             script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
             spawn_detached(["/usr/bin/osascript", "-e", script, "--", body, title])
         elif shutil.which("notify-send"):

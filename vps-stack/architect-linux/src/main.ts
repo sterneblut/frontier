@@ -40,8 +40,20 @@ if (existsSync(PID_FILE)) {
   try {
     if (old && old !== process.pid) {
       process.kill(old, 0);
-      console.error(tr(`Хост уже запущен (pid ${old}).`, `The host is already running (pid ${old}).`));
-      process.exit(1);
+      // On Linux verify /proc/<old>/cmdline still belongs to architect main.ts (prevents post-reboot PID-reuse crash loop)
+      let sameProcess = true;
+      if (process.platform === "linux") {
+        try {
+          const cmdline = readFileSync(`/proc/${old}/cmdline`, "utf8");
+          sameProcess = cmdline.includes("main.ts") || cmdline.includes("architect");
+        } catch {
+          sameProcess = false;
+        }
+      }
+      if (sameProcess) {
+        console.error(tr(`Хост уже запущен (pid ${old}).`, `The host is already running (pid ${old}).`));
+        process.exit(1);
+      }
     }
   } catch {}
 }
@@ -245,8 +257,8 @@ const morning = () => {
 };
 morning();
 // After a plugin update (each version gets its own folder) restart onto it when idle: no architect turn and nothing
-// from the owner for 10 minutes. launchd restarts after exit code 75 and the starter picks up the new folder.
-if (DATA)
+// from the owner for 10 minutes. Disabled on Linux VPS systemd installs under /opt/frontier.
+if (DATA && !(process.platform === "linux" && ARCH_HOME.startsWith("/opt/frontier/")))
   setInterval(() => {
     let now: string | undefined;
     try {

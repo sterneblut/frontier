@@ -129,14 +129,14 @@ case "$cmd" in
       done
     fi
 
-    CNH=$(ps aux | grep -E "Claude\.app/Contents/Helpers/chrome-native-host|\.claude/chrome/chrome-native-host" | grep -v grep | awk '{print $2}' || true)
+    CNH=$(ps auxww | grep -E "Claude\.app/Contents/Helpers/chrome-native-host|\.claude/chrome/chrome-native-host" | grep -v grep | grep -v ssh | awk '{print $2}' || true)
     if [[ -n "$CNH" ]]; then
       echo "  [ACTIVE PROC] chrome-native-host PID(s): $CNH"
     else
       echo "  [CLEAN]       chrome-native-host not running"
     fi
 
-    CC_DAEMON=$(ps aux | grep -E "\.claude/daemon|claude.*--daemon" | grep -v grep | awk '{print $2}' || true)
+    CC_DAEMON=$(ps auxww | grep -E "/\.claude/daemon|(^|/)(claude)([[:space:]]+.*)?[[:space:]]--daemon([[:space:]]|$)" | grep -v grep | grep -v ssh | awk '{print $2}' || true)
     if [[ -n "$CC_DAEMON" ]]; then
       echo "  [ACTIVE PROC] local claude daemon PID(s): $CC_DAEMON"
     else
@@ -173,7 +173,11 @@ case "$cmd" in
     done
     ;;
   apply|on)
-    mkdir -p "$BACKUP_DIR/items"
+    if ! mkdir -p "$BACKUP_DIR/items" 2>/dev/null; then
+      BACKUP_DIR="$HOME/.frontier/quarantine-backup"
+      MAP_FILE="$BACKUP_DIR/manifest-map.json"
+      mkdir -p "$BACKUP_DIR/items"
+    fi
     chmod 700 "$BACKUP_DIR" "$BACKUP_DIR/items"
     MANIFEST_LIST="$(discover_manifests)"
     python3 - "$BACKUP_DIR" "$MAP_FILE" "$URL_HANDLER" "$OS_NAME" "$MANIFEST_LIST" <<'PY'
@@ -240,6 +244,10 @@ PY
     echo "QUARANTINE_ON (restore anytime: frontier quarantine off)"
     ;;
   restore|off)
+    if [[ ! -f "$MAP_FILE" && -f "$HOME/.frontier/quarantine-backup/manifest-map.json" ]]; then
+      BACKUP_DIR="$HOME/.frontier/quarantine-backup"
+      MAP_FILE="$BACKUP_DIR/manifest-map.json"
+    fi
     if [[ -f "$MAP_FILE" ]]; then
       python3 - "$MAP_FILE" <<'PY'
 import json, os, pathlib, shutil, sys
@@ -251,15 +259,18 @@ for item in data.get("items") or []:
     kind = item.get("kind", "file")
     if not orig or not bak or not os.path.exists(bak):
         continue
-    pathlib.Path(orig).parent.mkdir(parents=True, exist_ok=True)
-    if kind == "dir" and os.path.isdir(bak):
-        if os.path.exists(orig):
-            shutil.rmtree(orig)
-        shutil.copytree(bak, orig, symlinks=True)
-        print(f"Restored app: {orig}")
-    elif os.path.isfile(bak):
-        shutil.copy2(bak, orig)
-        print(f"Restored: {orig}")
+    try:
+        pathlib.Path(orig).parent.mkdir(parents=True, exist_ok=True)
+        if kind == "dir" and os.path.isdir(bak):
+            if os.path.exists(orig):
+                shutil.rmtree(orig)
+            shutil.copytree(bak, orig, symlinks=True)
+            print(f"Restored app: {orig}")
+        elif os.path.isfile(bak):
+            shutil.copy2(bak, orig)
+            print(f"Restored: {orig}")
+    except OSError as exc:
+        print(f"WARN: could not restore {orig}: {exc}", file=sys.stderr)
 PY
     fi
     # Backward compatibility with pre-manifest-map backups

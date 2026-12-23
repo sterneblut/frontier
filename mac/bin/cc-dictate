@@ -73,13 +73,81 @@ fi
 
 [[ -s "$AUDIO_FILE" ]] || { echo "No audio recorded (empty file)." >&2; exit 1; }
 
-REMOTE_ARGS="--stdout -"
-if [[ -n "$LANG_CODE" ]]; then
-  REMOTE_ARGS="--language ${LANG_CODE} --stdout -"
-fi
+transcribe_local_mlx() {
+  [[ "$(uname -s)" == "Darwin" ]] || return 1
+  local mlx_bin=""
+  if command -v mlx_whisper >/dev/null 2>&1; then
+    mlx_bin="$(command -v mlx_whisper)"
+  else
+    local cand
+    for cand in \
+      /Library/Frameworks/Python.framework/Versions/*/bin/mlx_whisper \
+      "$HOME"/Library/Python/*/bin/mlx_whisper \
+      /opt/homebrew/bin/mlx_whisper; do
+      if [[ -x "$cand" ]]; then
+        mlx_bin="$cand"
+        break
+      fi
+    done
+  fi
+  [[ -n "$mlx_bin" ]] || return 1
 
-RAW_TEXT=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" \
-  "HF_HUB_OFFLINE=1 /usr/local/bin/cc-whisper ${REMOTE_ARGS}" < "$AUDIO_FILE")
+  local hf_hub="${HF_HOME:-$HOME/.cache/huggingface}/hub"
+  local mlx_repo=""
+  if [[ -d "$hf_hub" ]]; then
+    if [[ -d "$hf_hub/models--mlx-community--whisper-large-v3-turbo" ]]; then
+      mlx_repo="mlx-community/whisper-large-v3-turbo"
+    elif [[ -d "$hf_hub/models--mlx-community--whisper-large-v3-mlx" ]]; then
+      mlx_repo="mlx-community/whisper-large-v3-mlx"
+    else
+      local d
+      for d in "$hf_hub"/models--mlx-community--whisper-*; do
+        if [[ -d "$d" ]]; then
+          local base_d
+          base_d="$(basename "$d")"
+          mlx_repo="${base_d#models--}"
+          mlx_repo="${mlx_repo/--//}"
+          break
+        fi
+      done
+    fi
+  fi
+  [[ -n "$mlx_repo" ]] || return 1
+
+  local out_dir
+  out_dir="$(mktemp -d "${TMPDIR:-/tmp}/frontier-mlx.XXXXXX")"
+  local lang_args=()
+  [[ -n "$LANG_CODE" ]] && lang_args=(--language "$LANG_CODE")
+  local rc=0
+  HF_HUB_OFFLINE=1 "$mlx_bin" "$AUDIO_FILE" \
+    --model "$mlx_repo" \
+    --output-dir "$out_dir" \
+    --output-format txt \
+    "${lang_args[@]+"${lang_args[@]}"}" >/dev/null 2>&1 || rc=$?
+  local txt_file=""
+  if (( rc == 0 )); then
+    for f in "$out_dir"/*.txt; do
+      [[ -f "$f" ]] && { txt_file="$f"; break; }
+    done
+  fi
+  if [[ -n "$txt_file" ]]; then
+    cat "$txt_file"
+    rm -rf "$out_dir"
+    return 0
+  fi
+  rm -rf "$out_dir"
+  return 1
+}
+
+RAW_TEXT=""
+if ! RAW_TEXT="$(transcribe_local_mlx)"; then
+  REMOTE_ARGS="--stdout -"
+  if [[ -n "$LANG_CODE" ]]; then
+    REMOTE_ARGS="--language ${LANG_CODE} --stdout -"
+  fi
+  RAW_TEXT=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" \
+    "HF_HUB_OFFLINE=1 /usr/local/bin/cc-whisper ${REMOTE_ARGS}" < "$AUDIO_FILE")
+fi
 
 # Strip ASCII control / ESC bytes to prevent bracketed-paste breakout (`\x1b[201~`) in remote tmux
 TEXT=$(printf '%s' "$RAW_TEXT" | tr -d '\000-\037\177' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
@@ -92,15 +160,15 @@ fi
 if [[ "$(uname -s)" == "Darwin" ]]; then
   printf '%s' "$TEXT" | LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 /usr/bin/pbcopy
 elif [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-copy >/dev/null 2>&1; then
-  printf '%s' "$TEXT" | wl-copy
-elif command -v xclip >/dev/null 2>&1; then
-  printf '%s' "$TEXT" | xclip -selection clipboard
+  printf '%s' "$TEXT" | wl-copy >/dev/null 2>&1 || true
+elif [[ -n "${DISPLAY:-}" ]] && command -v xclip >/dev/null 2>&1; then
+  printf '%s' "$TEXT" | xclip -selection clipboard >/dev/null 2>&1 || true
 fi
 
 if (( PASTE_TMUX == 1 )); then
   PASTE_RES=$(printf '%s' "$TEXT" | ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" '
     set -euo pipefail
-    TARGET=$(tmux list-clients -F "#{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$2}" || true)
+    TARGET=$(tmux list-clients -F "#{?#{m:*focused*,#{client_flags}},1,0} #{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$3}" || true)
     if [[ -n "$TARGET" ]]; then
       tmux load-buffer -b frontier_voice -
       tmux paste-buffer -d -p -b frontier_voice -t "$TARGET"

@@ -28,14 +28,18 @@ TARGET_ENV="$HOME/.frontier/target.env"
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
 BACKUP_ROOT="${FRONTIER_BACKUP_DIR:-$HOME/.frontier/backups}"
 KEY_FILE="${FRONTIER_AGE_KEY:-$HOME/.frontier/backup-age.key}"
-mkdir -p "$BACKUP_ROOT" "$HOME/.frontier"
+mkdir -p "$HOME/.frontier"
+if ! mkdir -p "$BACKUP_ROOT" 2>/dev/null; then
+  BACKUP_ROOT="$HOME/.frontier/backups"
+  mkdir -p "$BACKUP_ROOT"
+fi
 chmod 700 "$HOME/.frontier" "$BACKUP_ROOT"
 
 if [[ ! -f "$KEY_FILE" ]]; then
   age-keygen -o "$KEY_FILE" 2>/dev/null
   chmod 600 "$KEY_FILE"
 fi
-PUB_KEY=$(grep '^# public key:' "$KEY_FILE" | awk '{print $NF}')
+PUB_KEY=$(age-keygen -y "$KEY_FILE")
 
 STAMP=$(date +"%Y%m%d-%H%M%S")
 OUT_FILE="$BACKUP_ROOT/vps-transcripts-${STAMP}.tar.gz.age"

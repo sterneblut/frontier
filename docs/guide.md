@@ -16,9 +16,9 @@ Or from a local git clone: `./bin/frontier connect 203.0.113.10`.
 `frontier connect` detects the server's CPU architecture, Cloudflare country code and timezone automatically (pass `--user`, `--key`, `--country` or `--tz` to override). If the server still uses password login, it offers to copy your SSH key in one step.
 
 During setup, Frontier:
-- locks outbound traffic to IPv4 (blocking IPv6 in `nftables` while keeping DHCPv4 open for cloud reboots, plus `cc-ipv6-lock.service` after boot) and blocks cloud metadata (`169.254.0.0/16`) for non-root users;
+- locks outbound traffic to IPv4 (blocking IPv6 in `nftables` while keeping DHCPv4 open for cloud reboots, plus `cc-ipv6-lock.service` after boot), enforces strict DNS-over-TLS (`1.1.1.1` / `9.9.9.9` / `8.8.8.8` on TCP `:853`, suppressing ISP DHCP DNS) and blocks cloud metadata (`169.254.0.0/16`) for non-root users;
 - installs hardened OpenSSH rules at `/etc/ssh/sshd_config.d/00-frontier.conf` (ahead of cloud-init defaults) and separates the `claude` user (no `sudo`) from the optional `architect` bot user;
-- wraps the official Claude Code binary behind `cc-hygiene preflight` and hashes local `~/.claude.json` device IDs with a random salt so accidental cloning onto the server is blocked;
+- enforces mandatory security hooks and environment via root-owned `/etc/claude-code/managed-settings.json`, wraps the official Claude Code binary behind `cc-hygiene preflight` and hashes local `~/.claude.json` device IDs with a random salt so accidental cloning onto the server is blocked;
 - installs server-side browser, document, data and offline voice tools (`Playwright`, `LibreOffice`, `Typst`, `DuckDB`, `faster-whisper`, `mosh`, `tmux`);
 - installs the local client services, shell integration (`~/.frontier/shell/init.zsh` / `init.bash` — keeping `/usr/bin/cc` untouched for compilers and builds), completions and VS Code / Cursor remote pinning (backing up existing editor settings before updating, and leaving existing WezTerm/Ghostty configs untouched).
 
@@ -33,25 +33,25 @@ claude
 
 All native Claude Code flags and pipes work transparently (`claude -c`, `claude -r`, `claude -w feat`, `claude agents`, `git diff | claude -p "review"`), and if the server is unreachable the wrapper fails closed instead of silently falling back to your local IP (bypass with `FRONTIER_LOCAL=1 claude` or toggle with `frontier wrap off`).
 
-If the folder is not synced yet, Frontier asks once whether to sync it, starts two-way Mutagen sync, mirrors the path on the server and opens Claude Code straight inside that directory. You can also add folders from **Projects → Add Project Folder…** in `Frontier.app` or via `frontier sync add .`. Pass `cc --shell` for a plain server bash shell instead of launching `claude` directly.
+If the folder is not synced yet, Frontier syncs project folders (those with markers like `.git` or `package.json`, as well as dedicated subdirectories under `~/Desktop`, `~/Documents`, `~/Downloads`, etc.) automatically, or asks once for top-level unmarked folders, starts two-way Mutagen sync, mirrors the path on the server and opens Claude Code straight inside that directory. You can also connect folders from **Projects → Add Folder…** in `Frontier.app`, drop a folder onto the menu bar icon, or run `frontier sync add .`. Pass `cc --shell` for a plain server bash shell instead of launching `claude` directly.
 
 Mutagen keeps `.git` synced (skipping only transient lockfiles and local `fsmonitor` sockets) so `git status`, `git diff`, `git commit` and `claude --worktree` work natively on the server, while excluding heavy cross-OS build directories (`node_modules`, `target`, `.next`, `.build`, `.venv`, `__pycache__`, etc.). Add extra per-project exclusions in `.frontierignore`. For GitHub SSH auth on the server, `frontier ssh-key` copies `/home/claude/.ssh/id_ed25519_github.pub` to your clipboard.
 
 ## 3. Clipboard, screenshots, local files, editors and ports
 
 - **Text:** `Cmd+C` / `Cmd+V` work both ways. Server `pbcopy` and `tmux` mouse selection push UTF-8 back to your computer over the reverse bridge, so copying works even in Apple `Terminal.app`. Use `Shift+Enter` for a newline.
-- **Screenshots:** on macOS, `Frontier.app` mirrors image-only clipboard items (never text or passwords) to the server clipboard. Press `Ctrl+Option+V` (`frontier paste`) in any terminal (`Terminal.app`, Ghostty, iTerm2, VS Code), `Cmd+V` in WezTerm or `Ctrl+V` directly.
+- **Screenshots:** take a screenshot and press `Cmd+V` or `Ctrl+V` directly in `Terminal.app`, Ghostty, iTerm2 or WezTerm. Frontier uploads images strictly on demand (no background clipboard mirroring, never touching text or password managers).
 - **Local files:** three ways, without manual `scp`:
-  1. Drag any file into your terminal — if it is outside synced folders, a confirmation dialog (with Cancel as the default button) offers to upload it into `.inbox/` (auto-cleaned after 14 days) so Claude can read it right away.
-  2. Copy a file in Finder (`Cmd+C`) and press `Ctrl+Option+V`, or drop it onto the menu bar icon.
+  1. Drag 1–20 files from Finder straight into your terminal — `cc-pty-wrap.py` uploads them into `~/.frontier/inbox/` (auto-cleaned after 14 days) and rewrites the local paths in-flight (dotfiles, symlinks and secret folders like `~/.ssh` are refused).
+  2. Copy files in Finder (`Cmd+C`) and press `Cmd+V` in your terminal, or drop files/folders onto the `Frontier.app` menu bar icon.
   3. Run `frontier push <file>`.
-- **Voice input:** press `Ctrl+Option+D` (or click **Dictate to Claude** in `Frontier.app`, or run `frontier dictate`) to record from your mic, transcribe offline on the server via Whisper and paste into the active `tmux` prompt.
-- **Opening files, editors and ports:** on the server, `open report.pdf` opens locally, `code .`, `code src/app.ts:42`, `code -d old.ts new.ts` or `cursor .` opens local VS Code or Cursor over Remote-SSH at that exact file, line or side-by-side diff, and `cc-notify "Title" "Text"` sends a local notification. Dev ports opened by Claude appear on `localhost:<port>` within seconds.
+- **Voice input:** press `Ctrl+Option+D` (or click **Voice Input** in `Frontier.app`, or run `frontier dictate`) to record from your mic. Uses local offline `mlx-whisper` on Apple Silicon when cached (`< 1 s`, zero audio leaves your Mac), falling back to offline Whisper on the server, and pastes straight into the active `tmux` prompt.
+- **Opening files, editors and ports:** on the server, `open report.pdf` and `open .` open synced files and folders locally (flushing Mutagen first so edits never land in an ephemeral cache), `code .`, `code src/app.ts:42`, `code -d old.ts new.ts` or `cursor .` opens local VS Code or Cursor over Remote-SSH at that exact file, line or side-by-side diff, and `cc-notify "Title" "Text"` shows a native non-activating HUD pill on macOS. Dev ports opened by Claude appear on `localhost:<port>` within seconds.
 - **Phone preview:** click **Ports → Phone Preview :3000 (QR)…** in `Frontier.app` for a QR window (closes its LAN tunnel when dismissed), or run `frontier preview 3000` in a terminal. Traffic stays on your local Wi-Fi; your phone never contacts Anthropic.
 
 ## 4. Keeping one static IP and signing in
 
-1. Pause local Claude browser extensions and URL handlers: `frontier quarantine on` (or toggle **Safety & Settings → Mac Quarantine** in `Frontier.app`). Restore anytime with `frontier quarantine off`.
+1. Pause local Claude browser extensions and URL handlers: `frontier quarantine on` (or click **Local Plugins Paused** directly in the `Frontier.app` menu). Restore anytime with `frontier quarantine off`.
 2. Close `/Applications/Claude.app` on your computer and sign out of the mobile Claude app on your phone.
 3. Run `frontier login`. OAuth opens in a separate Chromium profile routed strictly through the server's SSH SOCKS5 tunnel (`127.0.0.1:10880`) with non-proxied WebRTC UDP and QUIC disabled. Complete login and 2FA yourself in that window.
 4. Use `frontier browser` whenever you need `claude.ai` or billing later.
@@ -66,7 +66,7 @@ frontier telegram setup
 
 `frontier telegram setup` reads your `@BotFather` token without echoing it, stores it under `architect` (`0600`) on the server, starts the proxy and bot, and prints the one-tap Telegram pairing link. Manage it anytime with `frontier telegram status|pair|logs|off`.
 
-Your folders, sites and GitHub settings stay in `/home/claude/.architect/config.local.json` and survive updates.
+Your folders, sites and GitHub settings stay in `/etc/architect-secrets/config.local.json` (root-owned, readable by `claude` and `architect`) and survive updates.
 
 ## 6. Pause, update, roll back, back up and move servers
 

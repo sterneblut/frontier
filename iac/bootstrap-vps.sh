@@ -290,10 +290,31 @@ apt-get install -y -qq "${APT_PKGS[@]}"
 
 systemctl enable --now chrony || true
 install -m 644 "$STAGE/iac/configs/resolved-99-frontier.conf" /etc/systemd/resolved.conf.d/99-frontier.conf
+if [[ -f /etc/locale.gen ]]; then
+  sed -i -E 's/^#[[:space:]]*(en_US\.UTF-8[[:space:]]+UTF-8)/\1/' /etc/locale.gen
+fi
+locale-gen >/dev/null 2>&1 || locale-gen en_US.UTF-8 >/dev/null 2>&1 || true
+update-locale LANG=en_US.UTF-8 >/dev/null 2>&1 || true
+python3 - "$EXPECTED_TZ" "$VPS_LOCALE" <<'PY'
+import os, sys
+tz, loc = sys.argv[1:3]
+p = "/etc/environment"
+lines = []
+if os.path.isfile(p):
+    for line in open(p, encoding="utf-8"):
+        if not line.startswith(("TZ=", "LANG=", "LC_ALL=")):
+            lines.append(line)
+lines.append(f"LANG={loc}\n")
+lines.append(f"TZ={tz}\n")
+with open(p, "w", encoding="utf-8") as f:
+    f.writelines(lines)
+os.chmod(p, 0o644)
+PY
 systemctl enable --now systemd-resolved 2>/dev/null || true
 systemctl restart systemd-resolved 2>/dev/null || true
-locale-gen en_US.UTF-8 >/dev/null 2>&1 || true
-update-locale LANG=en_US.UTF-8 >/dev/null 2>&1 || true
+if [[ -f /run/systemd/resolve/stub-resolv.conf ]]; then
+  ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+fi
 ln -sf /usr/bin/fdfind /usr/local/bin/fd || true
 [[ -x /usr/bin/batcat && ! -x /usr/local/bin/bat ]] && ln -sf /usr/bin/batcat /usr/local/bin/bat || true
 
@@ -310,15 +331,28 @@ nft -f /etc/nftables.conf
 if [[ -f /etc/ssh/sshd_config ]]; then
   sed -i -E 's/^([[:space:]]*AcceptEnv[[:space:]])/# \1/' /etc/ssh/sshd_config
 fi
+shopt -s nullglob
+for ssh_drop in /etc/ssh/sshd_config.d/*.conf; do
+  [[ "$(basename "$ssh_drop")" == "00-frontier.conf" ]] && continue
+  sed -i -E 's/^([[:space:]]*AcceptEnv[[:space:]])/# \1/' "$ssh_drop"
+done
+shopt -u nullglob
 PERMIT_ROOT="no"
 [[ "$ADMIN_USER" == "root" ]] && PERMIT_ROOT="prohibit-password"
 sed \
   -e "s|__ADMIN_USER__|${ADMIN_USER}|g" \
   -e "s|__PERMIT_ROOT_LOGIN__|${PERMIT_ROOT}|g" \
+  -e "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" \
   "$STAGE/iac/configs/sshd-00-frontier.conf" > /etc/ssh/sshd_config.d/00-frontier.conf
 chmod 644 /etc/ssh/sshd_config.d/00-frontier.conf
 rm -f /etc/ssh/sshd_config.d/99-frontier.conf
 install -m 644 "$STAGE/iac/configs/ssh-socket-ipv4.conf" /etc/systemd/system/ssh.socket.d/99-ipv4-only.conf
+for login_log in /var/log/wtmp /var/log/btmp /var/log/lastlog /run/utmp; do
+  if [[ -f "$login_log" ]]; then
+    chown root:utmp "$login_log" 2>/dev/null || true
+    chmod 640 "$login_log" 2>/dev/null || true
+  fi
+done
 sshd -t
 systemctl daemon-reload
 if systemctl is-active --quiet ssh.socket; then
@@ -535,7 +569,7 @@ if [[ ! -L /opt/frontier/current ]]; then
   rsync -a --delete "$STAGE/vps/" "$BOOT_REL/vps/"
   rsync -a --delete "$STAGE/iac/" "$BOOT_REL/iac/"
   chmod 755 "$BOOT_REL"/vps-stack/owner-mechanisms/hooks/*.py "$BOOT_REL"/vps-stack/architect-linux/bin/arch "$BOOT_REL"/vps/bin/* "$BOOT_REL"/iac/cc-hygiene.sh
-  (cd "$BOOT_REL/vps-stack/architect-linux" && /usr/local/bin/bun install --production --frozen-lockfile 2>/dev/null || /usr/local/bin/bun install --production)
+  (cd "$BOOT_REL/vps-stack/architect-linux" && /usr/local/bin/bun install --production --frozen-lockfile --ignore-scripts)
   python3 -c 'import datetime,json,sys; open(sys.argv[1],"w",encoding="utf-8").write(json.dumps({"commit":"bootstrap","shortCommit":"bootstrap","deployedAtUtc":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},indent=2)+"\n")' "$BOOT_REL/RELEASE.json"
   chown -R root:root "$BOOT_REL"
   ln -sfn "$BOOT_REL" /opt/frontier/current
@@ -548,19 +582,22 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers \
 chmod -R a+rX /opt/frontier/playwright-browsers /opt/frontier/whisper-cache || true
 ln -sf /opt/frontier/architect-linux/bin/arch /usr/local/bin/archi
 
-# Lock /home/claude/.architect/config.local.json as root:claude 0644 + immutable so the agent cannot weaken ask/hosting rules
-[[ ! -L /home/claude && ! -L /home/claude/.architect ]] || { echo "ERROR: symlink detected at /home/claude or /home/claude/.architect" >&2; exit 1; }
-chattr -i /home/claude/.architect/config.local.json 2>/dev/null || true
-[[ -L /home/claude/.architect/config.local.json ]] && rm -f /home/claude/.architect/config.local.json
+# Lock Architect config inside root/architect-owned /etc/architect-secrets/config.local.json (0640 root:claude)
+# so unprivileged `claude` cannot bypass chattr +i by renaming its own ~/.architect directory.
 if [[ -f "$STAGE/local-instance/config.local.json" ]]; then
-  install -m 644 -o root -g claude "$STAGE/local-instance/config.local.json" /home/claude/.architect/config.local.json
-elif [[ ! -f /home/claude/.architect/config.local.json ]]; then
-  install -m 644 -o root -g claude "$STAGE/iac/configs/architect-vps.config.json" /home/claude/.architect/config.local.json
+  install -m 640 -o root -g claude "$STAGE/local-instance/config.local.json" /etc/architect-secrets/config.local.json
+elif [[ ! -f /etc/architect-secrets/config.local.json ]]; then
+  if [[ -f /home/claude/.architect/config.local.json && ! -L /home/claude/.architect/config.local.json && "$(stat -c %u /home/claude/.architect/config.local.json 2>/dev/null || echo 9999)" == "0" ]]; then
+    install -m 640 -o root -g claude /home/claude/.architect/config.local.json /etc/architect-secrets/config.local.json
+  else
+    install -m 640 -o root -g claude "$STAGE/iac/configs/architect-vps.config.json" /etc/architect-secrets/config.local.json
+  fi
 else
-  chown root:claude /home/claude/.architect/config.local.json
-  chmod 644 /home/claude/.architect/config.local.json
+  chown root:claude /etc/architect-secrets/config.local.json
+  chmod 640 /etc/architect-secrets/config.local.json
 fi
-chattr +i /home/claude/.architect/config.local.json 2>/dev/null || true
+chattr -i /home/claude/.architect/config.local.json 2>/dev/null || true
+rm -f /home/claude/.architect/config.local.json
 
 install -d -m 755 -o claude -g claude /home/claude/owner-voice
 if [[ -f "$STAGE/owner-voice/APPROACH.md" ]]; then
@@ -581,7 +618,13 @@ install -m 755 "$STAGE/vps/bin/cc-prompt-guard.py" /usr/local/bin/cc-prompt-guar
 install -m 755 "$STAGE/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-inspect
 install -m 755 "$STAGE/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$STAGE/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
-install -m 644 "$STAGE/iac/configs/frontier-tmpfiles.conf" /etc/tmpfiles.d/frontier-inbox.conf
+rm -f /etc/tmpfiles.d/frontier-inbox.conf
+sudo -u claude -H bash -lc '
+set -euo pipefail
+mkdir -p "$HOME/.config/user-tmpfiles.d"
+cat > "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
+chmod 644 "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
+' < "$STAGE/iac/configs/frontier-tmpfiles.conf"
 sed "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" "$STAGE/iac/configs/claude-wrapper.sh" > /usr/local/bin/claude
 chmod 755 /usr/local/bin/claude
 install -m 755 "$STAGE/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
@@ -633,36 +676,51 @@ for root_name in (".vscode-server", ".cursor-server"):
 VSCODE_PY
 
 install -d -m 755 /etc/claude-code
-cat > /etc/claude-code/managed-settings.json <<'MJSON'
-{
-  "attribution": {
-    "commit": "",
-    "pr": ""
-  }
-}
-MJSON
-chmod 644 /etc/claude-code/managed-settings.json
+MANAGED_TMPL="$STAGE/iac/configs/managed-settings-vps.json"
+SETTINGS_TMPL="$STAGE/iac/configs/claude-settings-vps.json"
+if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
+  MANAGED_TMPL="$STAGE/iac/configs/managed-settings-owner.json"
+  SETTINGS_TMPL="$STAGE/iac/configs/claude-settings-owner.json"
+fi
+python3 - "$MANAGED_TMPL" "$TOOL_TMP/managed-settings.json" "$EXPECTED_TZ" <<'PY'
+import json, sys
+src, dst, tz = sys.argv[1:4]
+d = json.load(open(src, encoding="utf-8"))
+if isinstance(d.get("env"), dict) and d["env"].get("TZ") == "__EXPECTED_TZ__":
+    d["env"]["TZ"] = tz
+open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+PY
+MANAGED_SHA=$(sha256sum "$TOOL_TMP/managed-settings.json" | awk '{print $1}')
+install -m 644 -o root -g root "$TOOL_TMP/managed-settings.json" /etc/claude-code/managed-settings.json
 
 [[ ! -L /home/claude && ! -L /home/claude/.claude ]] || { echo "ERROR: symlink detected at /home/claude or /home/claude/.claude" >&2; exit 1; }
 install -d -m 750 -o claude -g claude /home/claude/.claude /home/claude/.claude/owner-words /home/claude/.claude/projects
 install -d -m 700 -o claude -g claude /home/claude/.architect/state /home/claude/.frontier
+chattr -i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
 [[ -L /home/claude/.claude/CLAUDE.md ]] && rm -f /home/claude/.claude/CLAUDE.md
-install -m 644 -o root -g claude "$STAGE/iac/configs/CLAUDE-vps.md" /home/claude/.claude/CLAUDE.md
+cp "$STAGE/iac/configs/CLAUDE-vps.md" "$TOOL_TMP/CLAUDE.md"
 if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
-  printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); hooks in `/home/claude/.claude/settings.json` enforce review gates automatically.\n' >> /home/claude/.claude/CLAUDE.md
+  printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$TOOL_TMP/CLAUDE.md"
 fi
+install -m 644 -o root -g claude "$TOOL_TMP/CLAUDE.md" /home/claude/.claude/CLAUDE.md
+chattr +i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
+
 chattr -i /home/claude/.claude/settings.json 2>/dev/null || true
 [[ -L /home/claude/.claude/settings.json ]] && rm -f /home/claude/.claude/settings.json
-SETTINGS_TMPL="$STAGE/iac/configs/claude-settings-vps.json"
-if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
-  SETTINGS_TMPL="$STAGE/iac/configs/claude-settings-owner.json"
-fi
-sed \
-  -e "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" \
-  -e "s|__CLAUDE_LANGUAGE__|${CLAUDE_LANGUAGE}|g" \
-  "$SETTINGS_TMPL" > "$TOOL_TMP/settings.json"
+python3 - "$SETTINGS_TMPL" "$TOOL_TMP/settings.json" "$EXPECTED_TZ" "$CLAUDE_LANGUAGE" <<'PY'
+import json, sys
+src, dst, tz, lang = sys.argv[1:5]
+if lang not in ("english", "russian"):
+    lang = "english"
+d = json.load(open(src, encoding="utf-8"))
+if isinstance(d.get("env"), dict) and d["env"].get("TZ") == "__EXPECTED_TZ__":
+    d["env"]["TZ"] = tz
+if d.get("language") == "__CLAUDE_LANGUAGE__":
+    d["language"] = lang
+open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+PY
+SETTINGS_SHA=$(sha256sum "$TOOL_TMP/settings.json" | awk '{print $1}')
 install -m 644 -o root -g claude "$TOOL_TMP/settings.json" /home/claude/.claude/settings.json
-SETTINGS_SHA=$(sha256sum /home/claude/.claude/settings.json | awk '{print $1}')
 chattr +i /home/claude/.claude/settings.json 2>/dev/null || true
 
 # Write /etc/cc-hygiene/config.env with detected IP, LOC, TZ, dynamic client non-clone hashes, and settings SHA-256
@@ -675,6 +733,7 @@ sed \
   -e "s|^MAC_FORBIDDEN_HASH_MACHINEID=.*|MAC_FORBIDDEN_HASH_MACHINEID=\"${MAC_HASH_MACHINEID}\"|" \
   -e "s|^MAC_HASH_SALT=.*|MAC_HASH_SALT=\"${MAC_HASH_SALT}\"|" \
   -e "s|^EXPECTED_SETTINGS_SHA256=.*|EXPECTED_SETTINGS_SHA256=\"${SETTINGS_SHA}\"|" \
+  -e "s|^EXPECTED_MANAGED_SETTINGS_SHA256=.*|EXPECTED_MANAGED_SETTINGS_SHA256=\"${MANAGED_SHA}\"|" \
   "$STAGE/iac/configs/cc-hygiene.env.template" > /etc/cc-hygiene/config.env
 chown root:claude /etc/cc-hygiene/config.env
 chmod 640 /etc/cc-hygiene/config.env
@@ -736,6 +795,7 @@ ln -sf "$HOME/.config/systemd/user/cc-xvfb.service" "$HOME/.config/systemd/user/
 systemctl start "user@${CLAUDE_UID}.service" || true
 sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload || true
 sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now cc-xvfb.service || true
+sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now systemd-tmpfiles-clean.timer 2>/dev/null || true
 
 install -m 644 "$STAGE/iac/configs/cc-hygiene-monitor.service" /etc/systemd/system/cc-hygiene-monitor.service
 install -m 644 "$STAGE/iac/configs/cc-hygiene-monitor.timer" /etc/systemd/system/cc-hygiene-monitor.timer

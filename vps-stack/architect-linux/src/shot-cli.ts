@@ -35,8 +35,9 @@ if (keychain) {
 }
 const browser = await D.engine.launch({ headless: true });
 try {
-  // the owner's locale, as they would see the site
-  const ctx = await browser.newContext({ viewport: { width: D.width, height: D.height }, deviceScaleFactor: D.scale, isMobile: D.mobile, hasTouch: D.mobile, locale: tr("ru-RU", "en-US"), httpCredentials });
+  // Match VPS egress locale on Linux (never send ru-RU from a non-RU server)
+  const browserLocale = process.env.FRONTIER_BROWSER_LOCALE || (process.platform === "linux" ? "en-US" : tr("ru-RU", "en-US"));
+  const ctx = await browser.newContext({ viewport: { width: D.width, height: D.height }, deviceScaleFactor: D.scale, isMobile: D.mobile, hasTouch: D.mobile, locale: browserLocale, httpCredentials });
   const page = await ctx.newPage();
   const res = await page.goto(url, { waitUntil: "load", timeout: 45_000 });
   await page.waitForTimeout(2500);

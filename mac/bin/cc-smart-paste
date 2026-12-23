@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Terminal-agnostic smart paste into the active attached remote VPS tmux pane (`frontier paste`).
 # Works across Terminal.app, Ghostty, iTerm2, VS Code, Cursor, and WezTerm on macOS and Linux:
-#   - Finder / file manager file URLs -> maps synced path or uploads to .inbox/ and pastes into tmux
+#   - Finder / file manager file URLs -> maps synced path or uploads to /home/claude/.frontier/inbox/ and pastes into tmux
 #   - Clipboard image / screenshot    -> pushes PNG to VPS DISPLAY=:99 xclip and triggers Ctrl+V in tmux
 #   - UTF-8 text                      -> bracketed-pastes byte-exact UTF-8 into active tmux pane
 set -euo pipefail
@@ -17,7 +17,7 @@ paste_text_to_tmux() {
   # Strip ESC (`\x1b`) to block bracketed-paste breakout (`\x1b[201~`) while preserving newlines/tabs
   tr -d '\033' | ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" '
     set -euo pipefail
-    TARGET=$(tmux list-clients -F "#{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$2}" || true)
+    TARGET=$(tmux list-clients -F "#{?#{m:*focused*,#{client_flags}},1,0} #{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$3}" || true)
     if [[ -n "$TARGET" ]]; then
       tmux load-buffer -b frontier_paste -
       tmux paste-buffer -d -p -b frontier_paste -t "$TARGET"
@@ -33,7 +33,7 @@ paste_text_to_tmux() {
 trigger_image_paste_in_tmux() {
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" '
     set -euo pipefail
-    TARGET=$(tmux list-clients -F "#{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$2}" || true)
+    TARGET=$(tmux list-clients -F "#{?#{m:*focused*,#{client_flags}},1,0} #{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$3}" || true)
     if [[ -n "$TARGET" ]]; then
       tmux send-keys -t "$TARGET" C-v
       echo "IMAGE_PASTED"
@@ -59,35 +59,48 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     echo "FILES_PASTED:${PATHS}"
     exit 0
   else
-    CLIP_TEXT="$(LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 /usr/bin/pbpaste)"
-    if [[ -z "$CLIP_TEXT" ]]; then
+    TMP_CLIP="$(mktemp "${TMPDIR:-/tmp}/frontier-clip.XXXXXX")"
+    trap 'rm -f "$TMP_CLIP"' EXIT
+    LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 /usr/bin/pbpaste > "$TMP_CLIP"
+    if [[ ! -s "$TMP_CLIP" ]]; then
       echo "CLIPBOARD_EMPTY" >&2
       exit 3
     fi
-    printf '%s' "$CLIP_TEXT" | paste_text_to_tmux
+    paste_text_to_tmux < "$TMP_CLIP"
     exit 0
   fi
 fi
 
-# Linux Wayland / X11 desktop smart paste (gate wl-paste on WAYLAND_DISPLAY so X11 falls through to xclip)
+# Linux Wayland / X11 desktop smart paste (gate wl-paste on WAYLAND_DISPLAY and xclip on DISPLAY)
 TYPES=""
 if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; then
   TYPES="$(wl-paste --list-types 2>/dev/null || true)"
-elif command -v xclip >/dev/null 2>&1; then
+elif [[ -n "${DISPLAY:-}" ]] && command -v xclip >/dev/null 2>&1; then
   TYPES="$(xclip -selection clipboard -t TARGETS -o 2>/dev/null || true)"
 fi
 
-if printf '%s\n' "$TYPES" | grep -qx 'text/uri-list'; then
+if [[ -z "$TYPES" ]]; then
+  echo "CLIPBOARD_EMPTY" >&2
+  exit 3
+fi
+
+# Never auto-upload password manager clipboard entries on Linux (KDE/Wayland hint)
+IS_SENSITIVE=0
+if printf '%s\n' "$TYPES" | grep -qFx 'x-kde-passwordManagerHint'; then
+  IS_SENSITIVE=1
+fi
+
+if (( IS_SENSITIVE == 0 )) && printf '%s\n' "$TYPES" | grep -qFx 'text/uri-list'; then
   URI_RAW=""
   if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; then
     URI_RAW="$(wl-paste --type text/uri-list 2>/dev/null || true)"
-  else
+  elif [[ -n "${DISPLAY:-}" ]] && command -v xclip >/dev/null 2>&1; then
     URI_RAW="$(xclip -selection clipboard -t text/uri-list -o 2>/dev/null || true)"
   fi
   OUT_PATHS=()
   while IFS= read -r fpath; do
     [[ -n "$fpath" && -f "$fpath" ]] || continue
-    p="$(cc-push-drop-file --paste -- "$fpath")"
+    p="$(cc-push-drop-file -- "$fpath")"
     OUT_PATHS+=("$p")
   done < <(python3 - "$URI_RAW" <<'PY'
 import sys, urllib.parse
@@ -98,23 +111,34 @@ for line in sys.argv[1].splitlines():
 PY
 )
   if (( ${#OUT_PATHS[@]} > 0 )); then
+    printf '%s ' "${OUT_PATHS[*]}" | paste_text_to_tmux >/dev/null
     echo "FILES_PASTED:${OUT_PATHS[*]}"
     exit 0
   fi
 fi
 
-if printf '%s\n' "$TYPES" | grep -qx 'image/png'; then
+# Prefer image paste only when image/png is offered and no text/plain precedes it (and not sensitive)
+TEXT_LINE=$(printf '%s\n' "$TYPES" | grep -nE '^text/plain(;|$)' | head -n1 | cut -d: -f1 || true)
+IMG_LINE=$(printf '%s\n' "$TYPES" | grep -nFx 'image/png' | head -n1 | cut -d: -f1 || true)
+if (( IS_SENSITIVE == 0 )) && [[ -n "$IMG_LINE" ]] && ([[ -z "$TEXT_LINE" ]] || (( IMG_LINE < TEXT_LINE ))); then
   if cc-push-clip-image; then
     trigger_image_paste_in_tmux
     exit 0
   fi
 fi
 
+TMP_CLIP="$(mktemp "${TMPDIR:-/tmp}/frontier-clip.XXXXXX")"
+trap 'rm -f "$TMP_CLIP"' EXIT
 if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; then
-  wl-paste --no-newline | paste_text_to_tmux
-elif command -v xclip >/dev/null 2>&1; then
-  xclip -selection clipboard -o | paste_text_to_tmux
+  wl-paste --no-newline > "$TMP_CLIP" 2>/dev/null || true
+elif [[ -n "${DISPLAY:-}" ]] && command -v xclip >/dev/null 2>&1; then
+  xclip -selection clipboard -o > "$TMP_CLIP" 2>/dev/null || true
 else
   echo "No Linux clipboard tool found (install wl-clipboard or xclip)." >&2
   exit 1
 fi
+if [[ ! -s "$TMP_CLIP" ]]; then
+  echo "CLIPBOARD_EMPTY" >&2
+  exit 3
+fi
+paste_text_to_tmux < "$TMP_CLIP"

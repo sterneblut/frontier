@@ -42,16 +42,22 @@ else
   export LANG="C.UTF-8"
 fi
 
+PROD_MODE=0
 if [[ "$SELF_PATH" == "/usr/local/bin/claude" ]]; then
+  PROD_MODE=1
   if [[ "$("$ID_BIN" -u)" != "0" ]]; then
     export HOME="${HOME:-/home/claude}"
   fi
   HYGIENE_BIN="/usr/local/bin/cc-hygiene"
   REAL_BIN="/usr/local/lib/frontier/claude-real"
+  MANAGED_SETTINGS_PATH="/etc/claude-code/managed-settings.json"
+  ALLOWED_WORKER_SETTINGS="/home/claude/.architect/state/worker-settings.json"
   PATH="/usr/local/bin:/usr/bin:/bin" "$HYGIENE_BIN" preflight
 else
   HYGIENE_BIN="${CLAUDE_WRAPPER_HYGIENE_BIN:-/usr/local/bin/cc-hygiene}"
   REAL_BIN="${CLAUDE_WRAPPER_REAL_BIN:-/usr/local/lib/frontier/claude-real}"
+  MANAGED_SETTINGS_PATH="${CLAUDE_WRAPPER_MANAGED_SETTINGS:-/etc/claude-code/managed-settings.json}"
+  ALLOWED_WORKER_SETTINGS="${CLAUDE_WRAPPER_ALLOWED_WORKER_SETTINGS:-/home/claude/.architect/state/worker-settings.json}"
   "$HYGIENE_BIN" preflight
 fi
 
@@ -61,7 +67,7 @@ if [[ $# -ge 1 && "${1:-}" == /* && -f "$1" && -x "$1" ]]; then
   if [[ "$CAND_REAL" == "$REAL_BIN" || "$CAND_REAL" == "$SELF_PATH" ]]; then
     TARGET_BIN="$REAL_BIN"
     shift
-  elif [[ "$SELF_PATH" == "/usr/local/bin/claude" ]]; then
+  elif (( PROD_MODE == 1 )); then
     case "$CAND_REAL" in
       /home/claude/.vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude|\
       /home/claude/.cursor-server/extensions/anthropic.claude-code-*/resources/native-binary/claude|\
@@ -77,15 +83,89 @@ if [[ $# -ge 1 && "${1:-}" == /* && -f "$1" && -x "$1" ]]; then
   fi
 fi
 
-# Block CLI settings/source overrides that would bypass root-locked settings.json & hooks
-for _arg in "$@"; do
+validate_worker_settings_path() {
+  local cand="$1"
+  [[ -n "$cand" && "$cand" == /* && ! -L "$cand" && -f "$cand" ]] || return 1
+  local cand_real allow_real
+  cand_real="$("$REALPATH_BIN" "$cand" 2>/dev/null || true)"
+  allow_real="$("$REALPATH_BIN" "$ALLOWED_WORKER_SETTINGS" 2>/dev/null || echo "$ALLOWED_WORKER_SETTINGS")"
+  [[ -n "$cand_real" && "$cand_real" == "$allow_real" ]] || return 1
+  local py_bin="python3"
+  [[ -x /usr/bin/python3 ]] && py_bin="/usr/bin/python3"
+  "$py_bin" - "$cand_real" <<'PY' 2>/dev/null
+import json, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p, encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict) or set(d.keys()) != {"hooks"}:
+    sys.exit(1)
+hooks = d.get("hooks")
+if not isinstance(hooks, dict) or not hooks or not set(hooks.keys()).issubset({"Notification"}):
+    sys.exit(1)
+for entries in hooks.values():
+    if not isinstance(entries, list) or not entries:
+        sys.exit(1)
+    for group in entries:
+        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+            sys.exit(1)
+        for h in group["hooks"]:
+            cmd = str((h or {}).get("command") or "")
+            if "/opt/frontier/architect-linux/src/hook.ts" not in cmd:
+                sys.exit(1)
+sys.exit(0)
+PY
+}
+
+managed_settings_intact() {
+  [[ -f "$MANAGED_SETTINGS_PATH" && ! -L "$MANAGED_SETTINGS_PATH" ]] || return 1
+  if (( PROD_MODE == 1 )); then
+    local uid
+    uid="$(/usr/bin/stat -c %u "$MANAGED_SETTINGS_PATH" 2>/dev/null || echo 9999)"
+    [[ "$uid" == "0" ]] || return 1
+  fi
+  return 0
+}
+
+# Block CLI flags that bypass root-locked managed policy/hooks while allowing Architect SDK
+# (`--setting-sources` when root-owned managed-settings.json is intact) and validated worker-settings.json.
+ARGS=("$@")
+i=0
+while (( i < ${#ARGS[@]} )); do
+  _arg="${ARGS[$i]}"
   [[ "$_arg" == "--" ]] && break
   case "$_arg" in
-    --settings|--settings=*|--setting-sources|--setting-sources=*)
-      echo "CC-HYGIENE FAIL-CLOSED: custom --settings / --setting-sources overrides are blocked on Frontier VPS (use 'frontier settings' instead)." >&2
+    --restricted|--bare|--safe-mode|--managed-settings|--managed-settings=*)
+      echo "CC-HYGIENE FAIL-CLOSED: ${_arg%%=*} is blocked on Frontier VPS to keep managed security hooks enforced." >&2
       exit 77
       ;;
+    --setting-sources|--setting-sources=*)
+      if ! managed_settings_intact; then
+        echo "CC-HYGIENE FAIL-CLOSED: --setting-sources refused because managed-settings.json is missing or untrusted." >&2
+        exit 77
+      fi
+      [[ "$_arg" == "--setting-sources" ]] && i=$((i + 1))
+      ;;
+    --settings=*)
+      _val="${_arg#--settings=}"
+      if ! managed_settings_intact || ! validate_worker_settings_path "$_val"; then
+        echo "CC-HYGIENE FAIL-CLOSED: custom --settings overrides are blocked on Frontier VPS (use 'frontier settings' instead)." >&2
+        exit 77
+      fi
+      ;;
+    --settings)
+      _next_idx=$((i + 1))
+      _val=""
+      (( _next_idx < ${#ARGS[@]} )) && _val="${ARGS[$_next_idx]}"
+      if ! managed_settings_intact || ! validate_worker_settings_path "$_val"; then
+        echo "CC-HYGIENE FAIL-CLOSED: custom --settings overrides are blocked on Frontier VPS (use 'frontier settings' instead)." >&2
+        exit 77
+      fi
+      i=$((i + 1))
+      ;;
   esac
+  i=$((i + 1))
 done
 
 if [[ ! -x "$TARGET_BIN" ]]; then

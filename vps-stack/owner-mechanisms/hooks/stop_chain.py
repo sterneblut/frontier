@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -69,14 +70,21 @@ def architect_route(inp: dict) -> str:
 def resolve_hook_port() -> str:
     if os.environ.get("ARCH_HOOK_PORT"):
         return os.environ["ARCH_HOOK_PORT"]
-    cfg_path = os.environ.get("ARCH_CONFIG") or os.path.expanduser("~/.architect/config.local.json")
-    try:
-        with open(cfg_path, encoding="utf-8") as f:
-            port = json.load(f).get("hookPort")
-            if isinstance(port, int) and 1024 <= port <= 65535:
-                return str(port)
-    except Exception:
-        pass
+    cfg_candidates = []
+    if os.environ.get("ARCH_CONFIG"):
+        cfg_candidates.append(os.environ["ARCH_CONFIG"])
+    cfg_candidates.extend([
+        "/etc/architect-secrets/config.local.json",
+        os.path.expanduser("~/.architect/config.local.json"),
+    ])
+    for cfg_path in cfg_candidates:
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                port = json.load(f).get("hookPort")
+                if isinstance(port, int) and 1024 <= port <= 65535:
+                    return str(port)
+        except Exception:
+            continue
     return "47300"
 
 
@@ -91,16 +99,31 @@ def host_is_alive(pid_file: str) -> bool:
         return False
 
 
+def resolve_force_url() -> str | None:
+    """Allow ARCH_HOOK_FORCE_URL only in isolated test runs targeting loopback."""
+    raw = (os.environ.get("ARCH_HOOK_FORCE_URL") or "").strip()
+    if not raw or not os.environ.get("ARCH_STATE_DIR"):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost"):
+            return raw
+    except ValueError:
+        pass
+    return None
+
+
 def forward_to_architect(inp: dict) -> dict | None:
     state_dir = resolve_state_dir()
     pid_file = os.path.join(state_dir, "host.pid")
-    if not os.environ.get("ARCH_HOOK_FORCE_URL") and not host_is_alive(pid_file):
+    force_url = resolve_force_url()
+    if not force_url and not host_is_alive(pid_file):
         return None
     secret = read_hook_secret()
     if not secret:
         return None
     port = resolve_hook_port()
-    base_url = os.environ.get("ARCH_HOOK_FORCE_URL") or f"http://127.0.0.1:{port}"
+    base_url = force_url or f"http://127.0.0.1:{port}"
     url = base_url.rstrip("/") + architect_route(inp)
     req = urllib.request.Request(
         url,
@@ -109,8 +132,9 @@ def forward_to_architect(inp: dict) -> dict | None:
         method="POST",
     )
     timeout = float(os.environ.get("ARCH_STOP_FORWARD_TIMEOUT", "7200"))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace").strip()
             return json.loads(raw) if raw else None
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):

@@ -48,6 +48,22 @@ main() {
     *) die "Unsupported operating system: $OS (macOS or Linux required)" ;;
   esac
 
+  if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$CLIENT_ONLY" -eq 1 ] && [ "$OS" = "Linux" ]; then
+      if [ -f "$(dirname "$0")/../linux/setup-linux-client.sh" ]; then
+        LOCAL_REPO="$(cd "$(dirname "$0")/.." && pwd)"
+        if [ "$NO_SHELL_RC" -eq 1 ]; then
+          "$LOCAL_REPO/linux/setup-linux-client.sh" --dry-run --no-shell-rc "$@"
+        else
+          "$LOCAL_REPO/linux/setup-linux-client.sh" --dry-run "$@"
+        fi
+        return 0
+      fi
+    fi
+    printf 'DRY_RUN_OK (would stage %s, wire %s, no files modified)\n' "$APP" "$HOME/.local/bin/frontier"
+    return 0
+  fi
+
   mkdir -p "$DIR" "$HOME/.local/bin"
   chmod 700 "$DIR"
 
@@ -106,21 +122,12 @@ main() {
         "$APP/mac/setup-mac.sh" "$@"
       fi
     else
-      if [ "$DRY_RUN" -eq 1 ] && [ "$NO_SHELL_RC" -eq 1 ]; then
-        "$APP/linux/setup-linux-client.sh" --dry-run --no-shell-rc "$@"
-      elif [ "$DRY_RUN" -eq 1 ]; then
-        "$APP/linux/setup-linux-client.sh" --dry-run "$@"
-      elif [ "$NO_SHELL_RC" -eq 1 ]; then
+      if [ "$NO_SHELL_RC" -eq 1 ]; then
         "$APP/linux/setup-linux-client.sh" --no-shell-rc "$@"
       else
         "$APP/linux/setup-linux-client.sh" "$@"
       fi
     fi
-    return 0
-  fi
-
-  if [ "$DRY_RUN" -eq 1 ] && [ "$CLIENT_ONLY" -eq 0 ]; then
-    printf 'DRY_RUN_OK (staged %s)\n' "$APP"
     return 0
   fi
 

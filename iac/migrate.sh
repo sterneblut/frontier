@@ -78,21 +78,28 @@ else
   fi
 
   echo "=== Step 2/5: Stop old timers, Architect, tmux & clean Claude logout on ${OLD_HOST} ==="
-  ssh -o BatchMode=yes "$OLD_ADMIN" 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO="sudo"; $SUDO systemctl disable --now sapfir-architect.service sapfir-tg-proxy.service cc-hygiene-monitor.timer cc-hygiene-asn.timer' 2>/dev/null || true
-  ssh -o BatchMode=yes "$OLD_HOST" "tmux kill-server 2>/dev/null || true; /usr/local/bin/cc-hygiene decommission" || true
+  ssh -o BatchMode=yes "$OLD_ADMIN" 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO="sudo"; $SUDO systemctl disable --now sapfir-architect.service sapfir-tg-proxy.service cc-hygiene-monitor.timer cc-hygiene-asn.timer' || {
+    echo "ERROR: could not stop services on ${OLD_ADMIN}; aborting to avoid dual-IP overlap (or use --offline-old if old server is dead)." >&2
+    exit 1
+  }
+  ssh -o BatchMode=yes "$OLD_HOST" "tmux kill-server 2>/dev/null || true; /usr/local/bin/cc-hygiene decommission" || {
+    echo "ERROR: clean Claude logout (decommission) failed on ${OLD_HOST}; aborting to prevent dual-IP overlap." >&2
+    exit 1
+  }
+  ssh -o BatchMode=yes "$OLD_ADMIN" 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO="sudo"; $SUDO loginctl terminate-user claude 2>/dev/null || true' || true
 fi
 
 echo "=== Step 3/5: Provision new VPS ${NEW_IP} ==="
-"$SCRIPT_DIR/bootstrap-vps.sh" "$NEW_IP" "$NEW_LOC" "$NEW_TZ"
+FRONTIER_CF_LOC="$NEW_LOC" FRONTIER_TZ="$NEW_TZ" "$SCRIPT_DIR/bootstrap-vps.sh" "$NEW_IP" "$NEW_LOC" "$NEW_TZ"
 
-# Pin the newly provisioned server's Ed25519 host key before streaming decrypted transcripts
+# Pin the newly provisioned server's Ed25519 host key read over the authenticated SSH session
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
 mkdir -p "$HOME/.frontier" && chmod 700 "$HOME/.frontier"
 touch "$KNOWN_HOSTS" && chmod 600 "$KNOWN_HOSTS"
-NEW_SCAN=$(ssh-keyscan -4 -T 5 -t ed25519 "$NEW_IP" 2>/dev/null || true)
-if [[ -n "$NEW_SCAN" ]]; then
+NEW_PUB=$(ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -- "${ADMIN_USER}@${NEW_IP}" 'cat /etc/ssh/ssh_host_ed25519_key.pub' 2>/dev/null | awk '{print $1" "$2; exit}' || true)
+if [[ -n "$NEW_PUB" ]]; then
   ssh-keygen -R "$NEW_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1 || true
-  printf '%s\n' "$NEW_SCAN" >> "$KNOWN_HOSTS"
+  printf '%s %s\n' "$NEW_IP" "$NEW_PUB" >> "$KNOWN_HOSTS"
 fi
 
 # Read auto-detected CF_LOC & TZ from the newly provisioned server if omitted on CLI
@@ -137,4 +144,4 @@ PY
 fi
 
 echo "MIGRATION_DONE. Wait 15 minutes before signing in so the old and new IPs do not overlap, then run: frontier login"
-echo "If moving Telegram Architect, set the token on the new server: ssh -t frontier-vps-admin 'sudo archi token'"
+echo "If moving Telegram Architect, configure the bot on the new server: frontier telegram setup"

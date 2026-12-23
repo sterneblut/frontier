@@ -1,8 +1,8 @@
 [Unit]
-Description=Frontier Post-Boot IPv6 Interface Lock (runs after IPv4 network bring-up)
-After=network-online.target systemd-networkd.service
-Wants=network-online.target
-PartOf=systemd-networkd.service
+Description=Frontier Post-Boot IPv6 & ISP-DNS Lock (runs after IPv4 network and systemd-resolved bring-up)
+After=network-online.target systemd-networkd.service systemd-resolved.service
+Wants=network-online.target systemd-resolved.service
+PartOf=systemd-networkd.service systemd-resolved.service
 Before=sapfir-architect.service cc-hygiene-monitor.service cc-hygiene-monitor.timer
 
 [Service]

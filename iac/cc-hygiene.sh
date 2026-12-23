@@ -133,6 +133,21 @@ check_env_vars() {
     PYTHONSTARTUP
     PYTHONPATH
     CLAUDE_CODE_SUBAGENT_MODEL_FORCE
+    CLAUDE_CODE_OAUTH_TOKEN
+    CLAUDE_CODE_SIMPLE
+    CLAUDE_CODE_SAFE_MODE
+    AWS_BEARER_TOKEN_BEDROCK
+    ANTHROPIC_FOUNDRY_RESOURCE
+    NO_PROXY no_proxy
+    NODE_USE_ENV_PROXY
+    TZDIR
+    HOSTALIASES
+    LOCPATH
+    NLSPATH
+    GCONV_PATH
+    RES_OPTIONS
+    LD_AUDIT
+    ARCH_HOOK_FORCE_URL
   )
   if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" && "$(id -u)" != "0" && "${HOME:-}" != "/home/claude" ]]; then
     add_fail "HOME override mismatch: HOME=${HOME:-UNSET} expected=/home/claude"
@@ -227,6 +242,45 @@ check_dns_clean() {
     add_fail "DNS resolution failed for api.anthropic.com (IPv4)"
   elif [[ "$resolved_ip" =~ ^(0\.|127\.|10\.|169\.254\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|172\.(1[6-9]|2[0-9]|3[0-1])\.) ]]; then
     add_fail "DNS hijacking detected for api.anthropic.com -> $resolved_ip"
+  fi
+  if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" ]]; then
+    local resolv_real
+    resolv_real="$("$REALPATH_BIN" /etc/resolv.conf 2>/dev/null || echo "")"
+    if [[ "$resolv_real" != "/run/systemd/resolve/stub-resolv.conf" ]]; then
+      local bad_ns
+      bad_ns=$(awk '/^[[:space:]]*nameserver[[:space:]]+/{if ($2 != "127.0.0.53") print $2}' /etc/resolv.conf 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+      if [[ -n "$bad_ns" ]]; then
+        add_fail "/etc/resolv.conf bypasses systemd-resolved stub (nameservers=$bad_ns)"
+      fi
+    fi
+    if command -v resolvectl >/dev/null 2>&1; then
+      local bad_dns
+      bad_dns=$(resolvectl dns 2>/dev/null | python3 -c '
+import re, sys
+allowed = {"1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112", "8.8.8.8", "8.8.4.4"}
+bad = []
+for line in sys.stdin:
+    for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", line):
+        if ip not in allowed and ip not in bad:
+            bad.append(ip)
+print(",".join(bad))
+' 2>/dev/null || true)
+      if [[ -n "$bad_dns" ]]; then
+        add_fail "non-allowlisted DNS resolver active in systemd-resolved ($bad_dns)"
+      fi
+    fi
+    if [[ "$(id -u)" == "0" ]]; then
+      if command -v nft >/dev/null 2>&1 && ! nft list table inet frontier_filter >/dev/null 2>&1; then
+        add_fail "nftables table inet frontier_filter is not loaded"
+      fi
+      if command -v sshd >/dev/null 2>&1; then
+        local active_acceptenv
+        active_acceptenv=$(sshd -T 2>/dev/null | awk '$1=="acceptenv" && $2!="" {print $2}' | tr '\n' ',' | sed 's/,$//' || true)
+        if [[ -n "$active_acceptenv" ]]; then
+          add_fail "sshd still allows AcceptEnv ($active_acceptenv)"
+        fi
+      fi
+    fi
   fi
 }
 
@@ -327,6 +381,11 @@ FORBIDDEN_ENV = {
     "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "DENO_CERT",
     "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS", "BUN_OPTIONS",
     "BASH_ENV", "ENV", "PYTHONSTARTUP", "PYTHONPATH",
+    "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE",
+    "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_RESOURCE",
+    "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY",
+    "TZDIR", "HOSTALIASES", "LOCPATH", "NLSPATH", "GCONV_PATH", "RES_OPTIONS",
+    "LD_AUDIT", "ARCH_HOOK_FORCE_URL",
 }
 
 def scan_file(path: Path, label: str) -> list[str]:
@@ -425,6 +484,83 @@ PY
   fi
   if [[ -n "${CLAUDE_REAL_BIN:-}" && ! -x "$CLAUDE_REAL_BIN" ]]; then
     add_fail "official Claude binary missing or non-executable at $CLAUDE_REAL_BIN"
+  fi
+
+  # Verify enterprise managed-settings.json (root-owned policy enforced even under --restricted/--setting-sources)
+  local mp="${EXPECTED_MANAGED_SETTINGS_PATH:-/etc/claude-code/managed-settings.json}"
+  if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" || -n "${EXPECTED_MANAGED_SETTINGS_SHA256:-}" ]]; then
+    if [[ -L "$(dirname "$mp")" || -L "$mp" ]]; then
+      add_fail "symlink detected at managed settings path ($mp)"
+    elif [[ ! -r "$mp" ]]; then
+      add_fail "missing managed-settings.json at $mp"
+    else
+      if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" ]]; then
+        local mp_uid
+        mp_uid=$(stat -c %u "$mp" 2>/dev/null || echo 9999)
+        if [[ "$mp_uid" != "0" ]]; then
+          add_fail "managed-settings.json is not owned by root (uid=$mp_uid)"
+        fi
+      fi
+      if [[ -n "${EXPECTED_MANAGED_SETTINGS_SHA256:-}" ]]; then
+        local cur_msha
+        cur_msha=$(sha256sum "$mp" | awk '{print $1}')
+        if [[ "$cur_msha" != "$EXPECTED_MANAGED_SETTINGS_SHA256" ]]; then
+          add_fail "managed-settings.json integrity hash mismatch"
+        fi
+      fi
+      local bad_managed
+      bad_managed=$(python3 - "$mp" <<'PY'
+import json, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p, encoding="utf-8"))
+except Exception as e:
+    print(f"invalid JSON ({e})")
+    sys.exit(0)
+if not isinstance(d, dict):
+    print("non-object JSON")
+    sys.exit(0)
+errs = []
+env = d.get("env") or {}
+if str(env.get("DISABLE_TELEMETRY") or "") != "1":
+    errs.append("missing DISABLE_TELEMETRY=1")
+if str(env.get("DISABLE_AUTOUPDATER") or "") != "1":
+    errs.append("missing DISABLE_AUTOUPDATER=1")
+hooks = d.get("hooks") or {}
+for ev in ("PreToolUse", "UserPromptSubmit", "PermissionRequest", "Stop"):
+    groups = hooks.get(ev)
+    if not isinstance(groups, list) or not groups:
+        errs.append(f"missing required hook {ev}")
+        continue
+    cmds = []
+    for g in groups:
+        for h in (g.get("hooks") or []):
+            cmd = str((h or {}).get("command") or "")
+            if cmd:
+                cmds.append(cmd)
+    if not cmds or not all(("/usr/local/bin/" in c or "/opt/frontier/" in c) for c in cmds):
+        errs.append(f"untrusted hook command in {ev}")
+if errs:
+    print(", ".join(errs))
+PY
+)
+      if [[ -n "$bad_managed" ]]; then
+        add_fail "managed-settings.json policy invalid ($bad_managed)"
+      fi
+    fi
+  fi
+
+  if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" ]]; then
+    local acfg="/etc/architect-secrets/config.local.json"
+    if [[ -L "$acfg" ]]; then
+      add_fail "symlink detected at $acfg"
+    elif [[ -f "$acfg" ]]; then
+      local ac_uid
+      ac_uid=$(stat -c %u "$acfg" 2>/dev/null || echo 9999)
+      if [[ "$ac_uid" != "0" ]]; then
+        add_fail "architect config $acfg is not owned by root (uid=$ac_uid)"
+      fi
+    fi
   fi
 }
 

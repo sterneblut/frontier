@@ -14,7 +14,9 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
+import time
 
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
 
@@ -68,10 +70,47 @@ def request_client_file_share(local_path: str) -> str | None:
     return None
 
 
+def verify_production_hygiene() -> str | None:
+    """Fail-closed hygiene check in production VPS so direct claude-real calls cannot bypass cc-hygiene."""
+    if os.environ.get("CC_PROMPT_GUARD_NO_HYGIENE") == "1" or not os.path.isfile("/etc/cc-hygiene/config.env"):
+        return None
+    cache = "/run/cc-hygiene/preflight.ok"
+    try:
+        st = os.stat(cache)
+        if st.st_uid == 0 and (time.time() - st.st_mtime) < 360:
+            return None
+    except OSError:
+        pass
+    try:
+        r = subprocess.run(
+            ["/usr/local/bin/cc-hygiene", "preflight"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if r.returncode == 0:
+            return None
+        return (r.stderr or r.stdout or f"cc-hygiene exited {r.returncode}").strip()[:240]
+    except Exception as exc:
+        return f"cc-hygiene check failed: {exc}"
+
+
 def main() -> int:
     try:
         data = json.load(sys.stdin)
     except Exception:
+        return 0
+    hyg_err = verify_production_hygiene()
+    if hyg_err:
+        print(
+            json.dumps(
+                {
+                    "decision": "block",
+                    "reason": f"Frontier fail-closed hygiene guard blocked prompt: {hyg_err}",
+                },
+                ensure_ascii=False,
+            )
+        )
         return 0
     prompt = str(data.get("prompt") or "")
     if "/Users/" not in prompt and "/home/" not in prompt:

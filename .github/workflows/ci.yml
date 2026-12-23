@@ -73,7 +73,7 @@ jobs:
 
       - name: Python syntax & unit/security/race/hooks tests
         run: |
-          python3 -m py_compile mac/bin/cc-mac-bridge.py mac/bin/cc-port-watcher.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py tests/contracts/run_hurl_contracts.py tests/check_repo_hygiene.py
+          python3 -m py_compile mac/bin/cc-mac-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py tests/contracts/run_hurl_contracts.py tests/check_repo_hygiene.py
           python3 tests/test_stop_race.py
           python3 tests/test_hygiene_and_bridge.py
           python3 vps-stack/owner-mechanisms/tests/test_hooks.py
@@ -91,9 +91,12 @@ jobs:
 
       - name: Validate Linux workstation setup & one-command installer (dry-run)
         run: |
+          TMP_ZERO=$(mktemp -d)
+          HOME="$TMP_ZERO" sh ./bin/install.sh --dry-run 203.0.113.10 | grep -q "DRY_RUN_OK"
+          test -z "$(ls -A "$TMP_ZERO")"
+          rm -rf "$TMP_ZERO"
           TMP_HOME=$(mktemp -d)
           FRONTIER_INSTALL_SOURCE_DIR="$PWD" HOME="$TMP_HOME" sh ./bin/install.sh --client-only --dry-run 203.0.113.10 DE Europe/Berlin
-          test -f "$TMP_HOME/.frontier/app/bin/frontier"
           test -f "$TMP_HOME/.frontier/target.env"
           test -f "$TMP_HOME/.frontier/shell/init.bash"
           test -f "$TMP_HOME/.frontier/shell/init.zsh"

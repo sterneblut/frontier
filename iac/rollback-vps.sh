@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Atomic VPS release rollback (`iac/rollback-vps.sh`)
-# Reverts `/opt/frontier/current` -> `/opt/frontier/previous` and verifies hygiene.
+# Reverts `/opt/frontier/current` -> `/opt/frontier/previous`, resyncs all configs safely, and verifies hygiene.
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -19,9 +19,16 @@ fi
 [[ "$VPS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid IPv4: $VPS_IP" >&2; exit 2; }
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid admin user: $ADMIN_USER" >&2; exit 2; }
 SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$HOME/.frontier/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=15)
+RB_ARGS_Q=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$ADMIN_USER")
 
-ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO="sudo"; exec $SUDO bash -s' <<'REMOTE_RB'
+ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" \
+  "SUDO=''; [ \$(id -u) -eq 0 ] || SUDO='sudo'; exec \$SUDO bash -s -- ${RB_ARGS_Q}" <<'REMOTE_RB'
 set -euo pipefail
+ADMIN_USER="$1"
+STAGE_DIR="$(mktemp -d /run/frontier-rb.XXXXXX)"
+chmod 700 "$STAGE_DIR"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
 if [[ ! -L /opt/frontier/previous ]]; then
   echo "ROLLBACK ERROR: /opt/frontier/previous symlink does not exist" >&2
   exit 1
@@ -53,32 +60,96 @@ install -m 755 "$PREV_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$PREV_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 install -m 755 "$PREV_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 [[ -f "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
+
+CUR_TZ="UTC"
+if [[ -r /etc/cc-hygiene/config.env ]]; then
+  CUR_TZ=$(awk -F= '/^EXPECTED_TZ=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
+  CUR_TZ="${CUR_TZ:-UTC}"
+fi
+
+if [[ -f "$PREV_DIR/iac/configs/sysctl-99-cc-hygiene.conf" ]]; then
+  install -m 644 "$PREV_DIR/iac/configs/sysctl-99-cc-hygiene.conf" /etc/sysctl.d/99-cc-hygiene.conf
+  sysctl --system >/dev/null 2>&1 || true
+fi
+if [[ -f "$PREV_DIR/iac/configs/resolved-99-frontier.conf" ]]; then
+  install -d -m 755 /etc/systemd/resolved.conf.d
+  install -m 644 "$PREV_DIR/iac/configs/resolved-99-frontier.conf" /etc/systemd/resolved.conf.d/99-frontier.conf
+  systemctl restart systemd-resolved 2>/dev/null || true
+fi
 [[ -f "$PREV_DIR/iac/configs/cc-ipv6-lock.sh" ]] && install -m 755 "$PREV_DIR/iac/configs/cc-ipv6-lock.sh" /usr/local/libexec/cc-ipv6-lock
-if [[ -f "$PREV_DIR/iac/configs/cc-ipv6-lock.service" ]]; then
-  install -m 644 "$PREV_DIR/iac/configs/cc-ipv6-lock.service" /etc/systemd/system/cc-ipv6-lock.service
-  systemctl daemon-reload
-  systemctl reenable cc-ipv6-lock.service
-  systemctl restart cc-ipv6-lock.service
+[[ -f "$PREV_DIR/iac/configs/cc-ipv6-lock.service" ]] && install -m 644 "$PREV_DIR/iac/configs/cc-ipv6-lock.service" /etc/systemd/system/cc-ipv6-lock.service
+[[ -f "$PREV_DIR/iac/configs/cc-hygiene-monitor.service" ]] && install -m 644 "$PREV_DIR/iac/configs/cc-hygiene-monitor.service" /etc/systemd/system/cc-hygiene-monitor.service
+[[ -f "$PREV_DIR/iac/configs/cc-hygiene-monitor.timer" ]] && install -m 644 "$PREV_DIR/iac/configs/cc-hygiene-monitor.timer" /etc/systemd/system/cc-hygiene-monitor.timer
+[[ -f "$PREV_DIR/iac/configs/cc-hygiene-asn.service" ]] && install -m 644 "$PREV_DIR/iac/configs/cc-hygiene-asn.service" /etc/systemd/system/cc-hygiene-asn.service
+[[ -f "$PREV_DIR/iac/configs/cc-hygiene-asn.timer" ]] && install -m 644 "$PREV_DIR/iac/configs/cc-hygiene-asn.timer" /etc/systemd/system/cc-hygiene-asn.timer
+[[ -f "$PREV_DIR/iac/configs/sapfir-tg-proxy.service" ]] && install -m 644 "$PREV_DIR/iac/configs/sapfir-tg-proxy.service" /etc/systemd/system/sapfir-tg-proxy.service
+if [[ -f "$PREV_DIR/iac/configs/sapfir-architect.service" ]]; then
+  sed \
+    -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
+    -e "s|__VPS_LOCALE__|en_US.UTF-8|g" \
+    "$PREV_DIR/iac/configs/sapfir-architect.service" > /etc/systemd/system/sapfir-architect.service
+  chmod 644 /etc/systemd/system/sapfir-architect.service
 fi
-if [[ -f "$PREV_DIR/iac/configs/sapfir-tg-proxy.service" ]]; then
-  install -m 644 "$PREV_DIR/iac/configs/sapfir-tg-proxy.service" /etc/systemd/system/sapfir-tg-proxy.service
-  systemctl daemon-reload
+if [[ -f "$PREV_DIR/iac/configs/ssh-socket-ipv4.conf" ]]; then
+  install -d -m 755 /etc/systemd/system/ssh.socket.d
+  install -m 644 "$PREV_DIR/iac/configs/ssh-socket-ipv4.conf" /etc/systemd/system/ssh.socket.d/99-ipv4-only.conf
 fi
+systemctl daemon-reload
+systemctl reenable cc-ipv6-lock.service >/dev/null 2>&1 || true
+systemctl restart cc-ipv6-lock.service
+
 if [[ -f "$PREV_DIR/iac/configs/nftables.conf" ]] && nft -c -f "$PREV_DIR/iac/configs/nftables.conf" >/dev/null 2>&1; then
   install -m 644 "$PREV_DIR/iac/configs/nftables.conf" /etc/nftables.conf
   nft -f /etc/nftables.conf
 fi
+if [[ -f "$PREV_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
+  PERMIT_ROOT="no"
+  [[ "$ADMIN_USER" == "root" ]] && PERMIT_ROOT="prohibit-password"
+  sed \
+    -e "s|__ADMIN_USER__|${ADMIN_USER}|g" \
+    -e "s|__PERMIT_ROOT_LOGIN__|${PERMIT_ROOT}|g" \
+    -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
+    "$PREV_DIR/iac/configs/sshd-00-frontier.conf" > /etc/ssh/sshd_config.d/00-frontier.conf
+  chmod 644 /etc/ssh/sshd_config.d/00-frontier.conf
+  sshd -t
+  if systemctl is-active --quiet ssh.socket; then
+    systemctl restart ssh.socket
+  fi
+  systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+fi
+
 [[ ! -L /home/claude && ! -L /home/claude/.claude ]] || { echo "ROLLBACK REFUSED: symlink at /home/claude or /home/claude/.claude" >&2; exit 1; }
 if [[ -f "$PREV_DIR/iac/configs/CLAUDE-vps.md" ]]; then
+  chattr -i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
   [[ -L /home/claude/.claude/CLAUDE.md ]] && rm -f /home/claude/.claude/CLAUDE.md
-  install -m 644 -o root -g claude "$PREV_DIR/iac/configs/CLAUDE-vps.md" /home/claude/.claude/CLAUDE.md
+  cp "$PREV_DIR/iac/configs/CLAUDE-vps.md" "$STAGE_DIR/CLAUDE.md"
   if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
-    printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); hooks in `/home/claude/.claude/settings.json` enforce review gates automatically.\n' >> /home/claude/.claude/CLAUDE.md
+    printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$STAGE_DIR/CLAUDE.md"
   fi
+  install -m 644 -o root -g claude "$STAGE_DIR/CLAUDE.md" /home/claude/.claude/CLAUDE.md
+  chattr +i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
 fi
+
+NEW_MANAGED_SHA=""
+MANAGED_TMPL="$PREV_DIR/iac/configs/managed-settings-vps.json"
+if [[ -f /home/claude/owner-voice/APPROACH.md && -f "$PREV_DIR/iac/configs/managed-settings-owner.json" ]]; then
+  MANAGED_TMPL="$PREV_DIR/iac/configs/managed-settings-owner.json"
+fi
+if [[ -f "$MANAGED_TMPL" ]]; then
+  install -d -m 755 /etc/claude-code
+  python3 - "$MANAGED_TMPL" "$STAGE_DIR/managed-settings.json" "$CUR_TZ" <<'PY'
+import json, sys
+src, dst, tz = sys.argv[1:4]
+d = json.load(open(src, encoding="utf-8"))
+if isinstance(d.get("env"), dict) and d["env"].get("TZ") == "__EXPECTED_TZ__":
+    d["env"]["TZ"] = tz
+open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+PY
+  NEW_MANAGED_SHA=$(sha256sum "$STAGE_DIR/managed-settings.json" | awk '{print $1}')
+  install -m 644 -o root -g root "$STAGE_DIR/managed-settings.json" /etc/claude-code/managed-settings.json
+fi
+
 if [[ -r /etc/cc-hygiene/config.env ]]; then
-  CUR_TZ=$(awk -F= '/^EXPECTED_TZ=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
-  CUR_TZ="${CUR_TZ:-UTC}"
   if [[ -f "$PREV_DIR/iac/configs/claude-wrapper.sh" ]]; then
     sed "s|__EXPECTED_TZ__|${CUR_TZ}|g" "$PREV_DIR/iac/configs/claude-wrapper.sh" > /usr/local/bin/claude
     chmod 755 /usr/local/bin/claude
@@ -88,19 +159,76 @@ if [[ -r /etc/cc-hygiene/config.env ]]; then
     SETTINGS_TMPL="$PREV_DIR/iac/configs/claude-settings-owner.json"
   fi
   if [[ -f "$SETTINGS_TMPL" ]]; then
-    CUR_LANG=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("language") or "english")' /home/claude/.claude/settings.json 2>/dev/null || echo "english")
+    python3 - "$SETTINGS_TMPL" "$STAGE_DIR/settings.json" "/home/claude/.claude/settings.json" "$CUR_TZ" <<'PY'
+import json, os, sys
+tmpl_p, dst_p, cur_p, tz = sys.argv[1:5]
+d = json.load(open(tmpl_p, encoding="utf-8"))
+preserved = {}
+try:
+    if os.path.isfile(cur_p) and not os.path.islink(cur_p) and os.stat(cur_p).st_uid == 0:
+        old = json.load(open(cur_p, encoding="utf-8"))
+        if isinstance(old, dict):
+            if old.get("language") in ("english", "russian"):
+                preserved["language"] = old["language"]
+            if old.get("theme") in ("dark", "light"):
+                preserved["theme"] = old["theme"]
+            if old.get("tui") in ("fullscreen", "inline"):
+                preserved["tui"] = old["tui"]
+            old_env = old.get("env")
+            if isinstance(old_env, dict) and old_env.get("CLAUDE_CODE_EFFORT_LEVEL") in ("low", "medium", "high", "max"):
+                preserved["effort"] = old_env["CLAUDE_CODE_EFFORT_LEVEL"]
+            old_perms = old.get("permissions")
+            if isinstance(old_perms, dict) and old_perms.get("defaultMode") in ("plan", "auto"):
+                preserved["mode"] = old_perms["defaultMode"]
+except Exception:
+    pass
+
+if isinstance(d.get("env"), dict) and d["env"].get("TZ") == "__EXPECTED_TZ__":
+    d["env"]["TZ"] = tz
+d["language"] = preserved.get("language", "english")
+if "theme" in preserved:
+    d["theme"] = preserved["theme"]
+if "tui" in preserved:
+    d["tui"] = preserved["tui"]
+if "effort" in preserved:
+    d.setdefault("env", {})["CLAUDE_CODE_EFFORT_LEVEL"] = preserved["effort"]
+if "mode" in preserved:
+    d.setdefault("permissions", {})["defaultMode"] = preserved["mode"]
+
+open(dst_p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+PY
+    NEW_SHA=$(sha256sum "$STAGE_DIR/settings.json" | awk '{print $1}')
     chattr -i /home/claude/.claude/settings.json 2>/dev/null || true
     [[ -L /home/claude/.claude/settings.json ]] && rm -f /home/claude/.claude/settings.json
-    TMP_SET="$(mktemp /tmp/frontier-rb-settings.XXXXXX)"
-    sed \
-      -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
-      -e "s|__CLAUDE_LANGUAGE__|${CUR_LANG}|g" \
-      "$SETTINGS_TMPL" > "$TMP_SET"
-    install -m 644 -o root -g claude "$TMP_SET" /home/claude/.claude/settings.json
-    rm -f "$TMP_SET"
-    NEW_SHA=$(sha256sum /home/claude/.claude/settings.json | awk '{print $1}')
-    sed -i "s|^EXPECTED_SETTINGS_SHA256=.*|EXPECTED_SETTINGS_SHA256=\"${NEW_SHA}\"|" /etc/cc-hygiene/config.env
+    install -m 644 -o root -g claude "$STAGE_DIR/settings.json" /home/claude/.claude/settings.json
     chattr +i /home/claude/.claude/settings.json 2>/dev/null || true
+
+    python3 - "/etc/cc-hygiene/config.env" "$NEW_SHA" "$NEW_MANAGED_SHA" <<'PY'
+import os, sys
+cfg_p, s_sha, m_sha = sys.argv[1:4]
+lines = open(cfg_p, encoding="utf-8").readlines()
+out = []
+seen_s = seen_ms = False
+for line in lines:
+    if line.startswith("EXPECTED_SETTINGS_SHA256="):
+        out.append(f'EXPECTED_SETTINGS_SHA256="{s_sha}"\n')
+        seen_s = True
+    elif line.startswith("EXPECTED_MANAGED_SETTINGS_SHA256="):
+        out.append(f'EXPECTED_MANAGED_SETTINGS_SHA256="{m_sha}"\n')
+        seen_ms = True
+    else:
+        out.append(line)
+if not seen_s:
+    out.append(f'EXPECTED_SETTINGS_SHA256="{s_sha}"\n')
+if not seen_ms:
+    out.append(f'EXPECTED_MANAGED_SETTINGS_SHA256="{m_sha}"\n')
+tmp = cfg_p + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.writelines(out)
+os.chmod(tmp, 0o640)
+os.replace(tmp, cfg_p)
+PY
+    chown root:claude /etc/cc-hygiene/config.env
   fi
 fi
 

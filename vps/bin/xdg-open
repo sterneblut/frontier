@@ -108,20 +108,37 @@ def handle_target(arg: str) -> int:
         print(f"cc-open error: file not found: {p}", file=sys.stderr)
         return 1
     if p.is_dir():
+        for proj_name, remote_root in load_synced_projects():
+            try:
+                rel = p.relative_to(remote_root)
+                rel_s = "." if str(rel) == "." else str(rel)
+                res = send_request({"action": "open_synced_dir", "project": proj_name, "rel_path": rel_s})
+                if res.get("ok"):
+                    return 0
+                err_msg = str(res.get("error") or "synced directory unavailable locally")
+                if "synced project root not registered" in err_msg:
+                    continue
+                print(f"cc-open error: {err_msg}", file=sys.stderr)
+                return 1
+            except ValueError:
+                continue
         print(f"cc-open error: opening directories is refused for safety: {p}", file=sys.stderr)
         return 1
 
-    # Check if file resides inside any synced project directory
+    # Check if file resides inside any synced project directory.
+    # Never fall through to the ephemeral 24h cache for registered synced projects
+    # (editing a cached copy instead of the live synced file would silently lose edits).
     for proj_name, remote_root in load_synced_projects():
         try:
             rel = p.relative_to(remote_root)
             res = send_request({"action": "open_synced", "project": proj_name, "rel_path": str(rel)})
             if res.get("ok"):
                 return 0
-            err_msg = str(res.get("error") or "")
-            if any(m in err_msg for m in POLICY_REFUSAL_MARKERS):
-                print(f"cc-open error: {err_msg}", file=sys.stderr)
-                return 1
+            err_msg = str(res.get("error") or "synced file unavailable locally")
+            if "synced project root not registered" in err_msg:
+                continue
+            print(f"cc-open error: {err_msg}", file=sys.stderr)
+            return 1
         except ValueError:
             continue
 

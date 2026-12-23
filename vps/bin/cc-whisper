@@ -58,6 +58,18 @@ if [[ "$AUDIO" == "-" ]]; then
   head -c 104857600 > "$AUDIO"
 fi
 
+if [[ "$OUT_NAME" == *"/"* || ! "$OUT_NAME" =~ ^[A-Za-z0-9._-]+$ || "$OUT_NAME" == "." || "$OUT_NAME" == ".." ]]; then
+  echo "cc-whisper: invalid --output-name: $OUT_NAME" >&2
+  exit 2
+fi
+if [[ "$MODEL" == *"/"* && "$MODEL" == *"mlx"* ]]; then
+  MODEL="small"
+fi
+if [[ ! "$MODEL" =~ ^(tiny|tiny\.en|base|base\.en|small|small\.en|medium|medium\.en|large-v3|large-v3-turbo|distil-large-v3)$ ]]; then
+  echo "cc-whisper: unsupported model '$MODEL'" >&2
+  exit 2
+fi
+
 [[ -n "$AUDIO" && -f "$AUDIO" ]] || { echo "cc-whisper: missing audio file" >&2; exit 2; }
 if [[ -z "$PROMPT" && "$PRINT_STDOUT" -eq 1 ]]; then
   PROMPT="Claude Code, /goal, Git, TypeScript, Python, Bash, Linux, macOS, tmux, Docker"
@@ -76,8 +88,7 @@ import numpy as np
 from faster_whisper import WhisperModel
 
 audio, model_name, lang, prompt, out_path, print_stdout = sys.argv[1:7]
-if "/" in model_name and "mlx" in model_name:
-    model_name = "small"
+audio = os.path.abspath(audio)
 # Decode strictly local file (protocol_whitelist=file blocks SSRF/HLS/concat) and cap duration at 30 min
 pcm_bytes = subprocess.check_output(
     [

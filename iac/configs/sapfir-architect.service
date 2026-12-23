@@ -11,7 +11,7 @@ Group=claude
 WorkingDirectory=/opt/frontier/architect-linux
 Environment=HOME=/home/claude
 Environment=ARCH_DATA=/home/claude/.architect
-Environment=ARCH_CONFIG=/home/claude/.architect/config.local.json
+Environment=ARCH_CONFIG=/etc/architect-secrets/config.local.json
 Environment=ARCH_TG_API=http://127.0.0.1:47301
 Environment=ARCH_SECRETS_DIR=/etc/architect-secrets
 Environment=ARCH_VPS_PRESENCE_MODE=auto

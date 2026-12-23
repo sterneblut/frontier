@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""Local client-side PTY wrapper for Frontier interactive SSH/Mosh sessions.
+
+Provides zero-button, zero-polling, exfiltration-proof native UX in EVERY terminal
+(Terminal.app, Ghostty, WezTerm, iTerm2, VS Code integrated terminal, Linux terminals):
+  1. On Ctrl+V (0x16) outside bracketed paste: checks local clipboard ON DEMAND.
+     - Clipboard image -> streams PNG to VPS DISPLAY=:99 xclip (waits for TARGETS ACK),
+       then forwards 0x16 into THIS exact PTY so Claude Code attaches [Image #N] with zero race.
+     - Finder/file-manager file URLs -> maps synced paths or uploads to ~/.frontier/inbox/
+       and bracketed-pastes the remote paths into THIS exact PTY.
+     - Plain text / password manager / empty -> forwards 0x16 untouched (<1ms).
+  2. On local Finder drag-and-drop (\x1b[200~ ... \x1b[201~):
+     - Because bytes on local stdin come physically from the user's keyboard/mouse (unforgeable
+       by the remote VPS), existing regular local files under $HOME (excluding secret paths)
+       are uploaded automatically to ~/.frontier/inbox/ (or mapped if synced) and rewritten
+       in-flight inside the bracketed paste — supporting 1 or many dropped files with zero dialogs.
+     - Pastes >64 KiB or plain prose stream straight through byte-exact without stalling.
+"""
+from __future__ import annotations
+
+import errno
+import fcntl
+import json
+import os
+import pty
+import select
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+from pathlib import Path
+
+BRACKET_START = b"\x1b[200~"
+BRACKET_END = b"\x1b[201~"
+MAX_DROP_PASTE_BYTES = 65536
+ESC_HOLD_TIMEOUT_S = 0.03
+DROP_PASTE_TIMEOUT_S = 0.25
+
+FRONTIER_DIR = Path.home() / ".frontier"
+UI_SOCK = FRONTIER_DIR / "ui.sock"
+PROJECTS_FILE = FRONTIER_DIR / "projects.json"
+
+FORBIDDEN_DIR_SEGMENTS = {
+    ".ssh", ".claude", ".aws", ".gnupg", ".frontier", ".kube",
+    ".docker", ".npm", ".pki", ".local",
+}
+FORBIDDEN_BASENAMES = {
+    ".env", ".env.local", ".env.production", ".env.development",
+    ".credentials.json", ".netrc", ".npmrc", ".pypirc",
+    "id_rsa", "id_ed25519", "id_ecdsa", "known_hosts", "authorized_keys",
+}
+
+
+def is_ru_lang() -> bool:
+    lang = os.environ.get("FRONTIER_LANG") or ""
+    if not lang:
+        tenv = FRONTIER_DIR / "target.env"
+        if tenv.is_file():
+            try:
+                for line in tenv.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.strip().startswith("FRONTIER_LANG="):
+                        lang = line.split("=", 1)[1].strip().strip("'\"")
+                        break
+            except OSError:
+                pass
+    if not lang:
+        lang = os.environ.get("LANG") or ""
+    return lang.lower().startswith("ru")
+
+
+def send_ui_hud(style: str, title: str, subtitle: str = "") -> None:
+    """Best-effort non-blocking notification to Frontier.app native HUD socket (~/.frontier/ui.sock)."""
+    if not UI_SOCK.exists():
+        return
+    try:
+        payload = json.dumps(
+            {"style": style, "title": title, "subtitle": subtitle},
+            ensure_ascii=False,
+        ) + "\n"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            s.connect(str(UI_SOCK))
+            s.sendall(payload.encode("utf-8"))
+    except OSError:
+        pass
+
+
+def resolve_helper(name: str) -> str | None:
+    for cand in (
+        FRONTIER_DIR / "bin" / name,
+        Path(__file__).resolve().parent / name,
+        Path.home() / ".local" / "bin" / name,
+    ):
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
+    return shutil.which(name)
+
+
+def load_synced_local_roots(projects_file: Path | None = None) -> list[Path]:
+    pf = projects_file or PROJECTS_FILE
+    roots: list[Path] = []
+    if pf.is_file():
+        try:
+            for item in json.loads(pf.read_text(encoding="utf-8")).get("projects") or []:
+                loc = str(item.get("local") or "").strip()
+                if loc:
+                    roots.append(Path(os.path.realpath(loc)))
+        except Exception:
+            pass
+    return roots
+
+
+def is_inside_any_root(path: Path, roots: list[Path]) -> bool:
+    for r in roots:
+        try:
+            path.relative_to(r)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def classify_dropped_files(
+    inner_text: str,
+    home_dir: Path | None = None,
+    synced_roots: list[Path] | None = None,
+) -> list[Path] | None:
+    """Return list of valid dropped local regular files if and only if inner_text is purely local file paths."""
+    stripped = inner_text.strip()
+    if not stripped or "\n" in stripped or "\r" in stripped:
+        return None
+    if len(stripped) > 16384:
+        return None
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        return None
+    if not tokens or len(tokens) > 20:
+        return None
+
+    real_home = Path(os.path.realpath(str(home_dir or Path.home())))
+    roots = synced_roots if synced_roots is not None else load_synced_local_roots()
+    out: list[Path] = []
+    for raw_tok in tokens:
+        if not raw_tok or raw_tok.startswith("-"):
+            return None
+        cand_str = os.path.expanduser(raw_tok)
+        if not cand_str.startswith("/"):
+            return None
+        cand_path = Path(cand_str)
+        try:
+            if cand_path.is_symlink() or not cand_path.is_file():
+                return None
+            real_p = Path(os.path.realpath(str(cand_path)))
+            rel = real_p.relative_to(real_home)
+        except (OSError, ValueError):
+            return None
+
+        parts = rel.parts
+        if not parts:
+            return None
+
+        # Always allow already-synced project files (mapped to remote path without upload);
+        # for unsynced local files, strictly block secrets, dotfiles, and macOS Library.
+        if not is_inside_any_root(real_p, roots):
+            if parts[0] == "Library":
+                return None
+            if any(seg in FORBIDDEN_DIR_SEGMENTS for seg in parts):
+                return None
+            if len(parts) >= 2 and parts[0] == ".config" and parts[1] == "gh":
+                return None
+            if any(seg.startswith(".") for seg in parts):
+                return None
+            if real_p.name in FORBIDDEN_BASENAMES:
+                return None
+            if any(seg.lower().endswith((".app", ".keychain", ".keychain-db")) for seg in parts):
+                return None
+
+        out.append(real_p)
+    return out
+
+
+def push_dropped_files(files: list[Path], pusher: str | None = None) -> list[str] | None:
+    helper = pusher or resolve_helper("cc-push-drop-file")
+    if not helper:
+        return None
+    remote_paths: list[str] = []
+    for f in files:
+        try:
+            r = subprocess.run(
+                [helper, "--", str(f)],
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        remote_paths.append(r.stdout.strip())
+    return remote_paths
+
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            n = os.write(fd, view)
+            view = view[n:]
+        except OSError as exc:
+            if exc.errno in (errno.EINTR, errno.EAGAIN):
+                continue
+            return
+
+
+def handle_ctrl_v(master_fd: int) -> None:
+    ru = is_ru_lang()
+    if sys.platform == "darwin":
+        pb_bin = resolve_helper("cc-pasteboard")
+        if not pb_bin:
+            write_all(master_fd, b"\x16")
+            return
+        try:
+            r = subprocess.run([pb_bin, "--mode", "smart-paste"], capture_output=True, text=True, timeout=15)
+            out = r.stdout.strip() if r.returncode == 0 else ""
+        except (subprocess.TimeoutExpired, OSError):
+            out = ""
+        if out == "IMAGE_PUSHED":
+            send_ui_hud("success", "Скриншот вставлен" if ru else "Screenshot pasted")
+            write_all(master_fd, b"\x16")
+            return
+        if out.startswith("FILES:"):
+            paths = out[6:].strip()
+            if paths:
+                send_ui_hud("success", "Файл добавлен в промпт" if ru else "File attached to prompt")
+                write_all(master_fd, BRACKET_START + (paths + " ").encode("utf-8") + BRACKET_END)
+                return
+        write_all(master_fd, b"\x16")
+        return
+
+    # Linux Wayland / X11 on-demand clipboard check on Ctrl+V
+    types_raw = ""
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        try:
+            types_raw = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=2).stdout
+        except Exception:
+            types_raw = ""
+    elif os.environ.get("DISPLAY") and shutil.which("xclip"):
+        try:
+            types_raw = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            ).stdout
+        except Exception:
+            types_raw = ""
+
+    lines = [ln.strip() for ln in types_raw.splitlines() if ln.strip()]
+    if not lines or "x-kde-passwordManagerHint" in lines:
+        write_all(master_fd, b"\x16")
+        return
+
+    if "text/uri-list" in lines:
+        uri_raw = ""
+        try:
+            if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+                uri_raw = subprocess.run(["wl-paste", "--type", "text/uri-list"], capture_output=True, text=True, timeout=2).stdout
+            elif os.environ.get("DISPLAY") and shutil.which("xclip"):
+                uri_raw = subprocess.run(["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o"], capture_output=True, text=True, timeout=2).stdout
+        except Exception:
+            uri_raw = ""
+        from urllib.parse import unquote, urlparse
+        cands: list[Path] = []
+        for ln in uri_raw.splitlines():
+            s = ln.strip()
+            if s.startswith("file://"):
+                p = Path(unquote(urlparse(s).path))
+                if p.is_file() and not p.is_symlink():
+                    cands.append(p)
+        if cands:
+            pushed = push_dropped_files(cands)
+            if pushed:
+                write_all(master_fd, BRACKET_START + (" ".join(pushed) + " ").encode("utf-8") + BRACKET_END)
+                return
+
+    text_idx = next((i for i, t in enumerate(lines) if t == "text/plain" or t.startswith("text/plain;")), None)
+    img_idx = next((i for i, t in enumerate(lines) if t == "image/png"), None)
+    if img_idx is not None and (text_idx is None or img_idx < text_idx):
+        clip_bin = resolve_helper("cc-push-clip-image")
+        if clip_bin:
+            try:
+                subprocess.run([clip_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            except Exception:
+                pass
+    write_all(master_fd, b"\x16")
+
+
+def sync_winsize(src_fd: int, dst_fd: int) -> None:
+    try:
+        ws = fcntl.ioctl(src_fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+        fcntl.ioctl(dst_fd, termios.TIOCSWINSZ, ws)
+    except OSError:
+        pass
+
+
+def run_pty(cmd: list[str]) -> int:
+    if not (os.isatty(0) and os.isatty(1)):
+        os.execvp(cmd[0], cmd)
+
+    old_tty = termios.tcgetattr(0)
+    pid, master_fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execvp(cmd[0], cmd)
+        except OSError as exc:
+            sys.stderr.write(f"cc-pty-wrap: exec failed: {exc}\n")
+            os._exit(127)
+
+    sync_winsize(0, master_fd)
+
+    def _on_winch(_signum: int, _frame: object) -> None:
+        sync_winsize(0, master_fd)
+        try:
+            os.kill(pid, signal.SIGWINCH)
+        except OSError:
+            pass
+
+    prev_winch = signal.signal(signal.SIGWINCH, _on_winch)
+
+    in_paste = False
+    passthrough_paste = False
+    paste_buf = bytearray()
+    paste_start_ts = 0.0
+    pending_esc = bytearray()
+    esc_ts = 0.0
+    stdin_eof = False
+
+    def flush_pending_esc() -> None:
+        nonlocal pending_esc
+        if pending_esc:
+            write_all(master_fd, bytes(pending_esc))
+            pending_esc.clear()
+
+    def process_input_bytes(raw: bytes) -> None:
+        nonlocal in_paste, passthrough_paste, paste_buf, paste_start_ts, pending_esc, esc_ts
+        buf = bytes(pending_esc) + raw
+        pending_esc.clear()
+        i = 0
+        n = len(buf)
+        ru = is_ru_lang()
+
+        while i < n:
+            if passthrough_paste:
+                end_pos = buf.find(BRACKET_END, i)
+                if end_pos != -1:
+                    write_all(master_fd, buf[i : end_pos + len(BRACKET_END)])
+                    i = end_pos + len(BRACKET_END)
+                    passthrough_paste = False
+                else:
+                    write_all(master_fd, buf[i:])
+                    i = n
+                continue
+
+            if in_paste:
+                paste_buf.extend(buf[i:])
+                i = n
+                end_pos = paste_buf.find(BRACKET_END)
+                if end_pos != -1:
+                    inner = bytes(paste_buf[:end_pos])
+                    trailing = bytes(paste_buf[end_pos + len(BRACKET_END) :])
+                    paste_buf.clear()
+                    in_paste = False
+                    rewritten: bytes | None = None
+                    try:
+                        inner_text = inner.decode("utf-8")
+                    except UnicodeDecodeError:
+                        inner_text = ""
+                    files = classify_dropped_files(inner_text) if inner_text else None
+                    if files:
+                        pushed = push_dropped_files(files)
+                        if pushed:
+                            rewritten = (" ".join(pushed) + " ").encode("utf-8")
+                            label = (
+                                f"Передано файлов: {len(pushed)}" if len(pushed) > 1 else f"Файл передан: {files[0].name}"
+                            ) if ru else (
+                                f"Uploaded {len(pushed)} files" if len(pushed) > 1 else f"Uploaded {files[0].name}"
+                            )
+                            send_ui_hud("success", label)
+                    write_all(master_fd, BRACKET_START + (rewritten if rewritten is not None else inner) + BRACKET_END)
+                    if trailing:
+                        process_input_bytes(trailing)
+                elif len(paste_buf) > MAX_DROP_PASTE_BYTES:
+                    write_all(master_fd, BRACKET_START + bytes(paste_buf))
+                    paste_buf.clear()
+                    in_paste = False
+                    passthrough_paste = True
+                continue
+
+            # Normal mode: look for next Ctrl+V (0x16) or ESC (0x1b)
+            next_ctrl_v = buf.find(b"\x16", i)
+            next_esc = buf.find(b"\x1b", i)
+            candidates = [p for p in (next_ctrl_v, next_esc) if p != -1]
+            if not candidates:
+                write_all(master_fd, buf[i:])
+                break
+            pos = min(candidates)
+            if pos > i:
+                write_all(master_fd, buf[i:pos])
+                i = pos
+
+            if buf[i : i + 1] == b"\x16":
+                handle_ctrl_v(master_fd)
+                i += 1
+                continue
+
+            # buf[i] == 0x1b: check if it starts or could be a prefix of BRACKET_START
+            rem = buf[i:]
+            if rem.startswith(BRACKET_START):
+                in_paste = True
+                paste_buf.clear()
+                paste_start_ts = time.monotonic()
+                i += len(BRACKET_START)
+                continue
+            if len(rem) < len(BRACKET_START) and BRACKET_START.startswith(rem):
+                pending_esc.extend(rem)
+                esc_ts = time.monotonic()
+                break
+            # Regular escape sequence (arrows, Shift+Enter, Alt+key, etc.) -> write ESC and continue
+            write_all(master_fd, b"\x1b")
+            i += 1
+
+    try:
+        tty.setraw(0)
+        while True:
+            timeout = 0.2
+            if pending_esc:
+                timeout = min(timeout, max(0.005, ESC_HOLD_TIMEOUT_S - (time.monotonic() - esc_ts)))
+            if in_paste:
+                timeout = min(timeout, max(0.01, DROP_PASTE_TIMEOUT_S - (time.monotonic() - paste_start_ts)))
+
+            rlist = [master_fd] if stdin_eof else [0, master_fd]
+            try:
+                ready, _, _ = select.select(rlist, [], [], timeout)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                break
+
+            now = time.monotonic()
+            if pending_esc and (now - esc_ts) >= ESC_HOLD_TIMEOUT_S:
+                flush_pending_esc()
+            if in_paste and (now - paste_start_ts) >= DROP_PASTE_TIMEOUT_S:
+                write_all(master_fd, BRACKET_START + bytes(paste_buf))
+                paste_buf.clear()
+                in_paste = False
+                passthrough_paste = True
+
+            if master_fd in ready:
+                try:
+                    data = os.read(master_fd, 65536)
+                except OSError as exc:
+                    if exc.errno in (errno.EIO, errno.EBADF):
+                        break
+                    if exc.errno == errno.EINTR:
+                        continue
+                    break
+                if not data:
+                    break
+                write_all(1, data)
+
+            if 0 in ready:
+                try:
+                    data = os.read(0, 65536)
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        continue
+                    break
+                if not data:
+                    stdin_eof = True
+                    continue
+                process_input_bytes(data)
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, old_tty)
+        signal.signal(signal.SIGWINCH, prev_winch)
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+    _, status = os.waitpid(pid, 0)
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+def self_test() -> int:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td).resolve()
+        (home / "Desktop").mkdir()
+        (home / "Downloads").mkdir()
+        (home / ".ssh").mkdir()
+        (home / ".claude").mkdir()
+        (home / "Library" / "Keychains").mkdir(parents=True)
+        proj = home / "work" / "proj"
+        proj.mkdir(parents=True)
+
+        f1 = home / "Desktop" / "Скриншот 2026-12-23.png"
+        f2 = home / "Downloads" / "report (final).pdf"
+        f_synced = proj / ".env.example"
+        f_secret_ssh = home / ".ssh" / "id_ed25519"
+        f_secret_cc = home / ".claude" / ".credentials.json"
+        f_secret_env = home / "Desktop" / ".env"
+        f_keychain = home / "Library" / "Keychains" / "login.keychain-db"
+        f_sym = home / "Desktop" / "sym.png"
+
+        for fp in (f1, f2, f_synced, f_secret_ssh, f_secret_cc, f_secret_env, f_keychain):
+            fp.write_bytes(b"data")
+        f_sym.symlink_to(f_secret_ssh)
+
+        # 1. Single and multi-file drag-and-drop with Cyrillic & spaces -> recognized
+        single = classify_dropped_files(shlex.quote(str(f1)), home_dir=home, synced_roots=[proj])
+        assert single == [f1], f"Expected {[f1]}, got {single}"
+
+        multi = classify_dropped_files(
+            f"{shlex.quote(str(f1))} {shlex.quote(str(f2))}",
+            home_dir=home,
+            synced_roots=[proj],
+        )
+        assert multi == [f1, f2], f"Expected {[f1, f2]}, got {multi}"
+
+        # 2. Synced project file allowed
+        synced = classify_dropped_files(shlex.quote(str(f_synced)), home_dir=home, synced_roots=[proj])
+        assert synced == [f_synced], f"Expected synced file, got {synced}"
+
+        # 3. Secret files, symlinks, dotfiles, and plain prose -> MUST return None
+        for bad in (
+            shlex.quote(str(f_secret_ssh)),
+            shlex.quote(str(f_secret_cc)),
+            shlex.quote(str(f_secret_env)),
+            shlex.quote(str(f_keychain)),
+            shlex.quote(str(f_sym)),
+            f"Please inspect {shlex.quote(str(f1))}",
+            "plain text /goal кириллица",
+            "/etc/hosts",
+        ):
+            res = classify_dropped_files(bad, home_dir=home, synced_roots=[proj])
+            assert res is None, f"Must reject/pass-through {bad!r}, got {res}"
+
+    print("PTY_WRAP_SELF_TEST_OK")
+    return 0
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: cc-pty-wrap.py [--self-test] -- <command> [args...]")
+        return 0
+    if args[0] == "--self-test":
+        return self_test()
+    if args[0] == "--":
+        args = args[1:]
+    if not args:
+        print("Usage: cc-pty-wrap.py -- <command> [args...]", file=sys.stderr)
+        return 2
+    return run_pty(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

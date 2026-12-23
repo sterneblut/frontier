@@ -44,3 +44,16 @@ POST http://127.0.0.1:{{proxy_port}}/botproxy-isolated/getMe/../setWebhook
 HTTP 403
 [Asserts]
 jsonpath "$.ok" == false
+
+# 7. Non-allowlisted Bot API methods MUST be blocked with HTTP 403
+POST http://127.0.0.1:{{proxy_port}}/botproxy-isolated/banChatMember
+{"chat_id": 123456, "user_id": 999}
+HTTP 403
+[Asserts]
+jsonpath "$.ok" == false
+
+POST http://127.0.0.1:{{proxy_port}}/botproxy-isolated/setMyDescription
+{"description": "hijacked"}
+HTTP 403
+[Asserts]
+jsonpath "$.ok" == false
