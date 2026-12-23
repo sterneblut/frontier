@@ -25,11 +25,11 @@ help:
 lint:
 	actionlint .github/workflows/*.yml
 	shellcheck -S warning \
-		bin/frontier \
+		bin/frontier bin/install.sh \
 		iac/*.sh iac/configs/*.sh \
 		linux/setup-linux-client.sh \
-		mac/setup-mac.sh mac/app/build-apps.sh \
-		mac/bin/cc mac/bin/cc-auth-browser mac/bin/cc-dictate mac/bin/cc-smart-paste mac/bin/cc-mac-quarantine.sh \
+		mac/setup-mac.sh mac/app/build-apps.sh mac/shell/init.bash \
+		mac/bin/frontier-shell mac/bin/cc-auth-browser mac/bin/cc-dictate mac/bin/cc-smart-paste mac/bin/cc-mac-quarantine.sh \
 		mac/bin/cc-push-clip-image mac/bin/cc-push-drop-file \
 		vps/bin/pbpaste vps/bin/cc-visual-inspect vps/bin/cc-e2e-audit vps/bin/cc-whisper \
 		tests/verify_live_vps.sh

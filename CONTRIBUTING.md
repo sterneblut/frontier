@@ -23,9 +23,9 @@ Live checks against a running server are in `tests/verify_live_vps.sh` (`frontie
 ## Layout
 
 - `.claude-plugin/` and `skills/`: Claude Code plugin manifest and `/frontier:connect`, `/frontier:off` skills.
-- `bin/frontier`: unified user CLI.
-- `iac/`: server provisioning (`bootstrap-vps.sh`), egress guard (`cc-hygiene.sh`), CI-gated atomic deploy/rollback, encrypted backup, migration and config templates in `iac/configs/`.
-- `mac/`: macOS client setup (`setup-mac.sh`), shell entry (`cc`), isolated SOCKS5 browser (`cc-auth-browser`), reverse bridge (`cc-mac-bridge.py`), port forwarder (`cc-port-watcher.py`), quarantine script, terminal templates and Swift sources for `Frontier.app` and `cc-pasteboard`.
+- `bin/frontier` and `bin/install.sh`: unified user CLI and one-command installer.
+- `iac/`: server provisioning (`bootstrap-vps.sh`), egress guard (`cc-hygiene.sh`), CI-gated atomic deploy/rollback, encrypted backup, migration and config templates in `iac/configs/` (validated with `sudo nft -c` and `systemd-analyze verify` in CI).
+- `mac/`: macOS client setup (`setup-mac.sh`), shell entry (`bin/frontier-shell` and `shell/init.{zsh,bash}` — keeping `/usr/bin/cc` untouched), isolated SOCKS5 browser (`cc-auth-browser`), reverse bridge (`cc-mac-bridge.py`), port forwarder (`cc-port-watcher.py`), quarantine script, terminal templates and Swift sources for `Frontier.app` and `cc-pasteboard`.
 - `linux/`: Linux workstation client setup (`setup-linux-client.sh`).
 - `vps/bin/`: server-side `open`/`xdg-open`, `code`/`cursor`, `pbcopy`/`pbpaste`, `cc-notify`, `cc-prompt-guard.py`, visual inspection, E2E audit and offline Whisper wrappers.
 - `vps-stack/`: Linux port of Architect (`architect-linux/`) and session hooks (`owner-mechanisms/`).

@@ -5,7 +5,7 @@ local act = wezterm.action
 local config = wezterm.config_builder()
 local home = os.getenv("HOME") or ""
 
-config.default_prog = { home .. "/.frontier/bin/cc" }
+config.default_prog = { home .. "/.frontier/bin/frontier-shell" }
 
 config.ssh_domains = {
   {
@@ -17,7 +17,7 @@ config.ssh_domains = {
     default_prog = {
       "/bin/bash",
       "-lc",
-      "printf '\\033]0;[VPS · __CF_LOC__] frontier\\007'; cd /home/claude/frontier 2>/dev/null || cd /home/claude; exec tmux new-session -A -s frontier",
+      "printf '\\033]0;[VPS · __CF_LOC__] frontier\\007'; cd /home/claude/frontier 2>/dev/null || cd /home/claude; if tmux has-session -t '=frontier' 2>/dev/null; then exec tmux attach-session -t '=frontier'; else exec tmux new-session -s 'frontier' \"bash -lc 'claude; exec bash -l'\"; fi",
     },
     ssh_option = {
       identityfile = "__SSH_KEY__",
@@ -65,8 +65,8 @@ wezterm.on("update-status", function(window, pane)
 end)
 
 config.launch_menu = {
-  { label = "VPS (SSH + tmux)", args = { home .. "/.frontier/bin/cc" } },
-  { label = "VPS (Mosh UDP)", args = { home .. "/.frontier/bin/cc", "--mosh" } },
+  { label = "VPS (SSH + tmux)", args = { home .. "/.frontier/bin/frontier-shell" } },
+  { label = "VPS (Mosh UDP)", args = { home .. "/.frontier/bin/frontier-shell", "--mosh" } },
   { label = "VPS (WezTerm SSH Domain)", domain = { DomainName = "frontier-vps" } },
   { label = "Local Shell", args = { os.getenv("SHELL") or "/bin/zsh", "-l" } },
 }
@@ -96,8 +96,8 @@ end
 config.keys = {
   { key = "v", mods = "SUPER", action = wezterm.action_callback(smart_paste) },
   { key = "c", mods = "SUPER", action = act.CopyTo("Clipboard") },
-  { key = "t", mods = "SUPER", action = act.SpawnCommandInNewTab({ args = { home .. "/.frontier/bin/cc" } }) },
-  { key = "m", mods = "SUPER|SHIFT", action = act.SpawnCommandInNewTab({ args = { home .. "/.frontier/bin/cc", "--mosh" } }) },
+  { key = "t", mods = "SUPER", action = act.SpawnCommandInNewTab({ args = { home .. "/.frontier/bin/frontier-shell" } }) },
+  { key = "m", mods = "SUPER|SHIFT", action = act.SpawnCommandInNewTab({ args = { home .. "/.frontier/bin/frontier-shell", "--mosh" } }) },
   { key = "t", mods = "SUPER|SHIFT", action = act.SpawnCommandInNewTab({ args = { os.getenv("SHELL") or "/bin/zsh", "-l" } }) },
   { key = "Enter", mods = "SHIFT", action = act.SendString("\x1b\r") },
 }

@@ -2,8 +2,13 @@
 # Encrypted age backup of VPS Claude transcripts (~/.claude/projects, history.jsonl, owner-words)
 # and Architect state (~/.architect/state).
 set -euo pipefail
+umask 077
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 || {
+  echo "ERROR: 'age' is required for encrypted backups (brew install age / apt install age)." >&2
+  exit 1
+}
 TARGET_ENV="$HOME/.frontier/target.env"
 # shellcheck disable=SC1090
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"

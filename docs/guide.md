@@ -5,13 +5,13 @@ Frontier runs the official native Claude Code binary on a Linux server while kee
 ## 1. First setup
 
 1. Create a fresh Ubuntu 24.04/26.04 LTS or Debian server (`x86_64` or `arm64`) in a supported region with a dedicated static IPv4 address.
-2. Run the guided setup (`/frontier:connect` inside Claude Code, or from a terminal):
+2. Run the one-command installer (or `/frontier:connect` inside Claude Code):
 
 ```sh
-git clone https://github.com/sterneblut/frontier.git
-cd frontier
-./bin/frontier connect 203.0.113.10
+curl -fsSL https://raw.githubusercontent.com/sterneblut/frontier/main/bin/install.sh | sh -s -- 203.0.113.10
 ```
+
+Or from a local git clone: `./bin/frontier connect 203.0.113.10`.
 
 `frontier connect` detects the server's CPU architecture, Cloudflare country code and timezone automatically (pass `--user`, `--key`, `--country` or `--tz` to override). If the server still uses password login, it offers to copy your SSH key in one step.
 
@@ -20,28 +20,22 @@ During setup, Frontier:
 - installs hardened OpenSSH rules at `/etc/ssh/sshd_config.d/00-frontier.conf` (ahead of cloud-init defaults) and separates the `claude` user (no `sudo`) from the optional `architect` bot user;
 - wraps the official Claude Code binary behind `cc-hygiene preflight` and hashes local `~/.claude.json` device IDs with a random salt so accidental cloning onto the server is blocked;
 - installs server-side browser, document, data and offline voice tools (`Playwright`, `LibreOffice`, `Typst`, `DuckDB`, `faster-whisper`, `mosh`, `tmux`);
-- installs the local client services, shell completions and VS Code / Cursor remote pinning (backing up existing editor settings before updating, and leaving existing WezTerm/Ghostty configs untouched).
-
-Add `~/.local/bin` before `/usr/bin` in your shell `PATH` so `cc` runs Frontier instead of `/usr/bin/cc` (or use `frontier shell`):
-
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-source ~/.frontier/completions/_frontier        # zsh (after compinit)
-source ~/.frontier/completions/frontier.bash    # bash
-```
+- installs the local client services, shell integration (`~/.frontier/shell/init.zsh` / `init.bash` — keeping `/usr/bin/cc` untouched for compilers and builds), completions and VS Code / Cursor remote pinning (backing up existing editor settings before updating, and leaving existing WezTerm/Ghostty configs untouched).
 
 ## 2. Working across projects
 
-Just `cd` into any folder and run `cc`:
+Just `cd` into any folder and run `claude` (or `cc`):
 
 ```sh
 cd ~/work/my-api
-cc
+claude
 ```
 
-If the folder is not synced yet, `cc` asks once whether to sync it, starts two-way Mutagen sync, mirrors the path on the server and opens Claude Code straight inside that directory. You can also add folders from **Projects → Add Project Folder…** in `Frontier.app` or via `frontier sync add .`. Pass `cc --shell` for a plain server bash shell instead of launching `claude` directly.
+All native Claude Code flags and pipes work transparently (`claude -c`, `claude -r`, `claude -w feat`, `claude agents`, `git diff | claude -p "review"`), and if the server is unreachable the wrapper fails closed instead of silently falling back to your local IP (bypass with `FRONTIER_LOCAL=1 claude` or toggle with `frontier wrap off`).
 
-By default, Mutagen skips `.git`, `node_modules`, `__pycache__`, `.venv`, `.DS_Store`, `.inbox` and `.remote-open-cache` to prevent concurrent Git index corruption. Make commits either locally or in a dedicated clone on the server using `/home/claude/.ssh/id_ed25519_github` (`frontier ssh-key` copies it to your clipboard).
+If the folder is not synced yet, Frontier asks once whether to sync it, starts two-way Mutagen sync, mirrors the path on the server and opens Claude Code straight inside that directory. You can also add folders from **Projects → Add Project Folder…** in `Frontier.app` or via `frontier sync add .`. Pass `cc --shell` for a plain server bash shell instead of launching `claude` directly.
+
+Mutagen keeps `.git` synced (skipping only transient lockfiles and local `fsmonitor` sockets) so `git status`, `git diff`, `git commit` and `claude --worktree` work natively on the server, while excluding heavy cross-OS build directories (`node_modules`, `target`, `.next`, `.build`, `.venv`, `__pycache__`, etc.). Add extra per-project exclusions in `.frontierignore`. For GitHub SSH auth on the server, `frontier ssh-key` copies `/home/claude/.ssh/id_ed25519_github.pub` to your clipboard.
 
 ## 3. Clipboard, screenshots, local files, editors and ports
 
@@ -67,8 +61,10 @@ By default, Mutagen skips `.git`, `node_modules`, `__pycache__`, `.venv`, `.DS_S
 Frontier includes a Linux port of [Architect](https://github.com/sternblut/architect) with the bot token isolated in `/etc/architect-secrets/private/telegram-bot.token` (`architect:architect 0600`) behind a local proxy (`127.0.0.1:47301`).
 
 ```sh
-ssh -t frontier-vps-admin 'sudo archi token && sudo archi pair'
+frontier telegram setup
 ```
+
+`frontier telegram setup` reads your `@BotFather` token without echoing it, stores it under `architect` (`0600`) on the server, starts the proxy and bot, and prints the one-tap Telegram pairing link. Manage it anytime with `frontier telegram status|pair|logs|off`.
 
 Your folders, sites and GitHub settings stay in `/home/claude/.architect/config.local.json` and survive updates.
 

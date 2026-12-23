@@ -136,6 +136,14 @@ check_tz_and_ntp() {
   if [[ -n "${TZ:-}" && "$TZ" != "$EXPECTED_TZ" ]]; then
     add_fail "process TZ override mismatch: TZ=$TZ expected=$EXPECTED_TZ"
   fi
+  if [[ -n "${EXPECTED_CF_LOC:-}" && "$EXPECTED_CF_LOC" != "RU" ]]; then
+    local lv
+    for lv in LANG LC_ALL LC_MESSAGES LANGUAGE; do
+      if [[ "${!lv:-}" =~ ^[Rr][Uu]($|[_.-]) ]]; then
+        add_fail "regional locale leak in env on ${EXPECTED_CF_LOC} server: ${lv}=${!lv}"
+      fi
+    done
+  fi
   local synced
   synced=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo "no")
   if [[ "$synced" != "yes" ]]; then
@@ -233,9 +241,20 @@ PY
 
 check_settings_and_binary() {
   local sp="${EXPECTED_SETTINGS_PATH:-/home/claude/.claude/settings.json}"
-  if [[ ! -r "$sp" ]]; then
+  local sp_dir
+  sp_dir="$(dirname "$sp")"
+  if [[ -L "$sp_dir" || -L "$sp" ]]; then
+    add_fail "symlink detected at Claude settings path ($sp)"
+  elif [[ ! -r "$sp" ]]; then
     add_fail "missing Claude settings.json at $sp"
   else
+    if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" ]]; then
+      local sp_uid
+      sp_uid=$(stat -c %u "$sp" 2>/dev/null || echo 9999)
+      if [[ "$sp_uid" != "0" ]]; then
+        add_fail "settings.json is not owned by root (uid=$sp_uid)"
+      fi
+    fi
     if [[ -n "${EXPECTED_SETTINGS_SHA256:-}" ]]; then
       local cur_sha
       cur_sha=$(sha256sum "$sp" | awk '{print $1}')
@@ -244,9 +263,12 @@ check_settings_and_binary() {
       fi
     fi
     local bad_settings
-    bad_settings=$(python3 - "$sp" <<'PY'
-import json, sys
-p = sys.argv[1]
+    bad_settings=$(python3 - "$sp" "$PWD" <<'PY'
+import json, os, sys
+from pathlib import Path
+
+sp = Path(sys.argv[1])
+cwd = Path(sys.argv[2])
 FORBIDDEN_ENV = {
     "ANTHROPIC_BASE_URL", "ANTHROPIC_API_HOST", "ANTHROPIC_ASSETS_HOST",
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS",
@@ -270,34 +292,67 @@ FORBIDDEN_ENV = {
     "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
     "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "DENO_CERT",
 }
-try:
-    d = json.load(open(p, encoding="utf-8"))
-except Exception as e:
-    print(f"invalid JSON ({e})")
-    sys.exit(0)
-hits = []
-env_map = d.get("env") or {}
-if isinstance(env_map, dict):
-    for k, v in env_map.items():
-        if k in FORBIDDEN_ENV and str(v or "").strip():
-            hits.append(f"env.{k}")
-        if isinstance(v, str) and v.startswith("ocx-"):
-            hits.append(f"env.{k}={v}")
-for helper_key in ("apiKeyHelper", "otelHeadersHelper", "awsAuthRefresh"):
-    if d.get(helper_key):
-        hits.append(helper_key)
-for mk in ("model", "fallbackModel"):
-    if isinstance(d.get(mk), str) and d[mk].startswith("ocx-"):
-        hits.append(f"{mk}={d[mk]}")
-plugins = d.get("enabledPlugins") or {}
-if isinstance(plugins, dict) and plugins.get("ponytail@ponytail") is True:
-    hits.append("enabledPlugins.ponytail@ponytail")
+
+def scan_file(path: Path, label: str) -> list[str]:
+    found: list[str] = []
+    if path.is_symlink():
+        return [f"{label}:symlink"]
+    try:
+        d = json.load(open(path, encoding="utf-8"))
+    except Exception as e:
+        return [f"{label}:invalid JSON ({e})"]
+    if not isinstance(d, dict):
+        return [f"{label}:non-object JSON"]
+    env_map = d.get("env") or {}
+    if isinstance(env_map, dict):
+        for k, v in env_map.items():
+            if k in FORBIDDEN_ENV and str(v or "").strip():
+                found.append(f"{label}:env.{k}")
+            if isinstance(v, str) and v.startswith("ocx-"):
+                found.append(f"{label}:env.{k}={v}")
+    for helper_key in ("apiKeyHelper", "otelHeadersHelper", "awsAuthRefresh"):
+        if d.get(helper_key):
+            found.append(f"{label}:{helper_key}")
+    for mk in ("model", "fallbackModel"):
+        if isinstance(d.get(mk), str) and d[mk].startswith("ocx-"):
+            found.append(f"{label}:{mk}={d[mk]}")
+    plugins = d.get("enabledPlugins") or {}
+    if isinstance(plugins, dict) and plugins.get("ponytail@ponytail") is True:
+        found.append(f"{label}:enabledPlugins.ponytail@ponytail")
+    return found
+
+hits = scan_file(sp, "settings.json")
+
+# Scan user settings.local.json and every ancestor project .claude/settings*.json from $PWD
+seen: set[str] = {str(sp)}
+aux_candidates: list[Path] = [sp.parent / "settings.local.json"]
+cur = cwd
+for _ in range(32):
+    cdir = cur / ".claude"
+    if cdir.is_dir() or cdir.is_symlink():
+        if cdir.is_symlink():
+            hits.append(f"{cdir}:symlink")
+        else:
+            aux_candidates.append(cdir / "settings.json")
+            aux_candidates.append(cdir / "settings.local.json")
+    if cur == cur.parent:
+        break
+    cur = cur.parent
+
+for cand in aux_candidates:
+    key = str(cand)
+    if key in seen:
+        continue
+    seen.add(key)
+    if cand.exists() or cand.is_symlink():
+        hits.extend(scan_file(cand, str(cand)))
+
 if hits:
     print(", ".join(hits))
 PY
 )
     if [[ -n "$bad_settings" ]]; then
-      add_fail "forbidden proxy, helper, or blocked plugin entries in $sp ($bad_settings)"
+      add_fail "forbidden proxy, helper, symlink, or blocked plugin entries in Claude settings ($bad_settings)"
     fi
   fi
   if [[ -n "${CLAUDE_REAL_BIN:-}" && ! -x "$CLAUDE_REAL_BIN" ]]; then

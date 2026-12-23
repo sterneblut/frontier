@@ -8,6 +8,7 @@
   "plugins": [
     {
       "name": "frontier",
+      "version": "0.1.0",
       "source": "./",
       "description": "Run Claude Code on a Linux server as if it were local.",
       "category": "productivity"

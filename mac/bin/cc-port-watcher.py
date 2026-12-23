@@ -13,6 +13,7 @@ Runs one lightweight SSH probe every 4 seconds over the warm ControlMaster to:
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -29,7 +30,7 @@ FRONTIER_DIR = Path.home() / ".frontier"
 PORTS_STATE_FILE = FRONTIER_DIR / "mirrored-ports.json"
 RUNTIME_STATUS_FILE = FRONTIER_DIR / "runtime-status.json"
 TARGET_ENV_FILE = FRONTIER_DIR / "target.env"
-POLL_SEC = float(os.environ.get("CC_PORT_POLL_SEC") or "4.0")
+POLL_SEC = float(os.environ.get("CC_PORT_POLL_SEC") or "2.0")
 
 DEFAULT_PROTECTED_PORTS = {9222, 9229, 10880, 47300, 47301}
 IPV4_BIND_HEX = ("0100007F", "00000000")
@@ -114,12 +115,30 @@ def unit_state(name):
 usage = shutil.disk_usage("/")
 load1 = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
 
+claude_procs = 0
+try:
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            st = os.stat(f"/proc/{entry}")
+            if st.st_uid != uid:
+                continue
+            comm = open(f"/proc/{entry}/comm", encoding="utf-8", errors="ignore").read().strip()
+            if comm in ("claude", "claude-real"):
+                claude_procs += 1
+        except OSError:
+            continue
+except OSError:
+    pass
+
 print(json.dumps({
     "ports": sorted(ports),
     "hygieneOk": hyg_ok,
     "hygieneLine": hyg_line,
     "hygieneAgeSec": hyg_age,
     "tmuxSessions": tmux_sessions,
+    "claudeProcesses": claude_procs,
     "architectState": unit_state("sapfir-architect.service"),
     "tgProxyState": unit_state("sapfir-tg-proxy.service"),
     "diskFreeGb": round(usage.free / (1024 ** 3), 1),
@@ -180,16 +199,55 @@ def load_protected_ports(target_env: dict[str, str] | None = None) -> set[int]:
 
 
 def is_local_port_bound(port: int) -> bool:
-    """Non-intrusive check for whether 127.0.0.1:<port> or ::1:<port> is already bound."""
+    """Non-intrusive check for whether 127.0.0.1:<port> or ::1:<port> is already bound.
+
+    Ignores EAFNOSUPPORT / EADDRNOTAVAIL / EPROTONOSUPPORT on AF_INET6 so IPv6-disabled
+    Linux workstations do not misreport every port as busy.
+    """
     for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-        s = socket.socket(family, socket.SOCK_STREAM)
+        s = None
         try:
+            s = socket.socket(family, socket.SOCK_STREAM)
             s.bind((host, port))
-        except OSError:
-            return True
+        except OSError as exc:
+            if family == socket.AF_INET6 and exc.errno in (
+                errno.EAFNOSUPPORT,
+                errno.EADDRNOTAVAIL,
+                getattr(errno, "EPROTONOSUPPORT", -1),
+            ):
+                continue
+            if exc.errno in (errno.EADDRINUSE, errno.EACCES):
+                return True
+            if family == socket.AF_INET:
+                return True
         finally:
-            s.close()
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
     return False
+
+
+def is_tcp_reachable(host: str, port: int = 22, timeout: float = 1.5) -> bool:
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def resolve_shell_helper() -> Path | None:
+    for cand in (
+        FRONTIER_DIR / "bin" / "frontier-shell",
+        Path(__file__).resolve().parent / "frontier-shell",
+        Path.home() / ".local" / "bin" / "frontier-shell",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
 
 
 def filter_allowed_ports(raw_ports: list[int], protected: set[int] | None = None) -> set[int]:
@@ -343,6 +401,8 @@ def main() -> None:
     local_tick = 0
     mut_status = "Checking..."
     q_active = False
+    consecutive_failures = 0
+    last_heal_ts = 0.0
 
     while True:
         tenv = load_target_env()
@@ -351,6 +411,29 @@ def main() -> None:
         protected = load_protected_ports(tenv)
 
         online, rtt_ms, data = run_remote_probe()
+        if online:
+            consecutive_failures = 0
+        else:
+            consecutive_failures += 1
+            now_mono = time.monotonic()
+            # Headless stale-ControlMaster recovery (works on Linux & when Frontier.app is closed)
+            if not once and consecutive_failures >= 2 and target_ip and (now_mono - last_heal_ts) >= 15.0:
+                if is_tcp_reachable(target_ip, 22, timeout=1.5):
+                    last_heal_ts = now_mono
+                    shell_bin = resolve_shell_helper()
+                    if shell_bin is not None:
+                        try:
+                            subprocess.run(
+                                [str(shell_bin), "--reconnect", "--force"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=12,
+                            )
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
+                    online, rtt_ms, data = run_remote_probe()
+                    if online:
+                        consecutive_failures = 0
         vps_ports = filter_allowed_ports(data.get("ports", []), protected) if online else set()
 
         # Evict phantom forwards (e.g., ControlMaster restarted or Mac rebooted) before diffing
@@ -385,7 +468,7 @@ def main() -> None:
             except (subprocess.TimeoutExpired, OSError):
                 pass
 
-        if once or local_tick % 3 == 0:
+        if once or local_tick % 5 == 0:
             mut_status = local_mutagen_status()
             q_active = local_quarantine_active()
         local_tick += 1
@@ -413,6 +496,7 @@ def main() -> None:
                 "quarantineActive": q_active,
                 "mirroredPorts": sorted(forwarded),
                 "vpsAgentsCount": len(tmux_sessions),
+                "claudeProcesses": data.get("claudeProcesses") if online else 0,
                 "tmuxSessions": tmux_sessions,
                 "architectState": data.get("architectState", "unknown") if online else "offline",
                 "tgProxyState": data.get("tgProxyState", "unknown") if online else "offline",

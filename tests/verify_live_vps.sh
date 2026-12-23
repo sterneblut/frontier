@@ -41,8 +41,9 @@ ssh frontier-vps '
   [[ "$RC1" -eq 77 && "$RC2" -eq 77 ]]
 '
 
-echo "--- Isolated SOCKS5 Auth Browser self-test ---"
+echo "--- Isolated SOCKS5 Auth Browser self-test & headless leak audit ---"
 cc-auth-browser --self-test
+cc-auth-browser --headless-audit
 
 if [[ -n "${FRONTIER_LOCAL_VERIFY_HOOK:-}" && -x "${FRONTIER_LOCAL_VERIFY_HOOK}" ]]; then
   echo "--- Optional local perimeter verification hook ---"

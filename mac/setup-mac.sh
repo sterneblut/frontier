@@ -1,11 +1,35 @@
 #!/usr/bin/env bash
 # Frontier macOS client setup (works on both Apple Silicon and Intel Macs).
-# Usage: ./mac/setup-mac.sh <vps_ip> [cf_country_code] [iana_timezone]
+# Usage: ./mac/setup-mac.sh [--no-shell-rc] <vps_ip> [cf_country_code] [iana_timezone]
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+NO_SHELL_RC="${FRONTIER_NO_SHELL_RC:-0}"
+while (( $# > 0 )); do
+  case "$1" in
+    --no-shell-rc) NO_SHELL_RC=1; shift ;;
+    *) break ;;
+  esac
+done
+
+# If invoked from Claude Code's versioned plugin cache, stage a durable copy in ~/.frontier/app
+INSTALL_ROOT="$REPO_ROOT"
+case "$REPO_ROOT" in
+  "$HOME/.claude/plugins/cache/"*)
+    mkdir -p "$HOME/.frontier" && chmod 700 "$HOME/.frontier"
+    TMP_APP="$(mktemp -d "$HOME/.frontier/.app-stage.XXXXXX")"
+    rsync -a --delete --exclude '.git' --exclude 'node_modules' --exclude '__pycache__' --exclude '.DS_Store' \
+      "$REPO_ROOT/" "$TMP_APP/"
+    rm -rf "$HOME/.frontier/app.old"
+    [[ -d "$HOME/.frontier/app" ]] && mv "$HOME/.frontier/app" "$HOME/.frontier/app.old"
+    mv "$TMP_APP" "$HOME/.frontier/app"
+    rm -rf "$HOME/.frontier/app.old"
+    INSTALL_ROOT="$HOME/.frontier/app"
+    ;;
+esac
 
 # Preserve caller-supplied env overrides before sourcing ~/.frontier/target.env
 CLI_ADMIN_USER="${FRONTIER_ADMIN_USER:-}"
@@ -33,31 +57,59 @@ command -v swiftc >/dev/null 2>&1 || {
   exit 1
 }
 
-chmod +x "$REPO_ROOT/bin/frontier" "$SCRIPT_DIR"/bin/* "$SCRIPT_DIR"/app/build-apps.sh
+chmod +x "$INSTALL_ROOT/bin/frontier" "$INSTALL_ROOT/bin/install.sh" "$INSTALL_ROOT"/mac/bin/* "$INSTALL_ROOT"/mac/app/build-apps.sh
 
-# 1. Symlink CLI for terminal use AND install TCC-safe copies into ~/.frontier/{bin,docs,completions} for LaunchAgents/Frontier.app
-mkdir -p "$HOME/.local/bin" "$HOME/.frontier" "$HOME/.frontier/bin" "$HOME/.frontier/docs" "$HOME/.frontier/completions" "$HOME/.config/wezterm" "$HOME/.config/ghostty" "$HOME/.ssh" "$HOME/Library/LaunchAgents"
+# 1. Symlink CLI for terminal use AND install TCC-safe copies into ~/.frontier/{bin,docs,completions,shell}
+mkdir -p "$HOME/.local/bin" "$HOME/.frontier" "$HOME/.frontier/bin" "$HOME/.frontier/docs" "$HOME/.frontier/completions" "$HOME/.frontier/shell" "$HOME/.config/wezterm" "$HOME/.config/ghostty" "$HOME/.ssh" "$HOME/Library/LaunchAgents"
 chmod 700 "$HOME/.frontier" "$HOME/.ssh"
 
-ln -sf "$REPO_ROOT/bin/frontier" "$HOME/.local/bin/frontier"
-install -m 755 "$REPO_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
-"$REPO_ROOT/bin/frontier" completion zsh > "$HOME/.frontier/completions/_frontier" 2>/dev/null || true
-"$REPO_ROOT/bin/frontier" completion bash > "$HOME/.frontier/completions/frontier.bash" 2>/dev/null || true
-for f in cc cc-auth-browser cc-dictate cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
-  ln -sf "$SCRIPT_DIR/bin/$f" "$HOME/.local/bin/$f"
-  install -m 755 "$SCRIPT_DIR/bin/$f" "$HOME/.frontier/bin/$f"
+# Remove any legacy ~/.local/bin/cc symlink pointing to Frontier so /usr/bin/cc remains the C compiler
+if [[ -L "$HOME/.local/bin/cc" ]]; then
+  LEGACY_CC_TARGET="$(readlink "$HOME/.local/bin/cc" 2>/dev/null || true)"
+  case "$LEGACY_CC_TARGET" in
+    *frontier*|*mac/bin/cc) rm -f "$HOME/.local/bin/cc" ;;
+  esac
+fi
+
+ln -sf "$INSTALL_ROOT/bin/frontier" "$HOME/.local/bin/frontier"
+install -m 755 "$INSTALL_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
+"$INSTALL_ROOT/bin/frontier" completion zsh > "$HOME/.frontier/completions/_frontier" 2>/dev/null || true
+"$INSTALL_ROOT/bin/frontier" completion bash > "$HOME/.frontier/completions/frontier.bash" 2>/dev/null || true
+install -m 644 "$INSTALL_ROOT/mac/shell/init.zsh" "$HOME/.frontier/shell/init.zsh"
+install -m 644 "$INSTALL_ROOT/mac/shell/init.bash" "$HOME/.frontier/shell/init.bash"
+for f in frontier-shell cc-auth-browser cc-dictate cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
+  ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
+  install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
 done
-install -m 755 "$REPO_ROOT/iac/backup-logs.sh" "$HOME/.frontier/bin/cc-backup-logs"
-ln -sf "$SCRIPT_DIR/bin/cc-mac-quarantine.sh" "$HOME/.local/bin/cc-mac-quarantine"
+rm -f "$HOME/.frontier/bin/cc"
+install -m 755 "$INSTALL_ROOT/iac/backup-logs.sh" "$HOME/.frontier/bin/cc-backup-logs"
+ln -sf "$INSTALL_ROOT/mac/bin/cc-mac-quarantine.sh" "$HOME/.local/bin/cc-mac-quarantine"
 for pdf in cheatsheet.pdf cheatsheet.ru.pdf; do
-  if [[ -f "$REPO_ROOT/docs/$pdf" ]]; then
-    install -m 644 "$REPO_ROOT/docs/$pdf" "$HOME/.frontier/docs/$pdf"
+  if [[ -f "$INSTALL_ROOT/docs/$pdf" ]]; then
+    install -m 644 "$INSTALL_ROOT/docs/$pdf" "$HOME/.frontier/docs/$pdf"
   fi
 done
 
+if (( NO_SHELL_RC == 0 )); then
+  for pair in "$HOME/.zshrc:$HOME/.frontier/shell/init.zsh" "$HOME/.bashrc:$HOME/.frontier/shell/init.bash"; do
+    rc_f="${pair%%:*}"; init_f="${pair#*:}"
+    if [[ -f "$rc_f" ]] && grep -Fq "# >>> frontier >>>" "$rc_f" 2>/dev/null; then
+      continue
+    fi
+    if [[ ! -f "$rc_f" && "$(basename "$rc_f")" != ".zshrc" ]]; then
+      continue
+    fi
+    {
+      printf '\n# >>> frontier >>>\n'
+      printf '[ -r "%s" ] && . "%s"\n' "$init_f" "$init_f"
+      printf '# <<< frontier <<<\n'
+    } >> "$rc_f"
+  done
+fi
+
 DOMAIN="gui/$(id -u)"
 launchctl bootout "$DOMAIN/com.frontier.menubar" 2>/dev/null || true
-"$SCRIPT_DIR/app/build-apps.sh"
+"$INSTALL_ROOT/mac/app/build-apps.sh"
 if [[ -w /Applications && -x /Applications/Frontier.app/Contents/MacOS/Frontier ]]; then
   APP_BIN="/Applications/Frontier.app/Contents/MacOS/Frontier"
 elif [[ -x "$HOME/Applications/Frontier.app/Contents/MacOS/Frontier" ]]; then
@@ -67,9 +119,24 @@ else
 fi
 
 # 2. Merge target parameters safely into ~/.frontier/target.env (atomic 0600, shlex-quoted)
-python3 - "$TARGET_ENV" "$VPS_IP" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$REPO_ROOT" "$ADMIN_USER" "$SSH_KEY" <<'PY'
+# Default FRONTIER_WRAP_CLAUDE=1 on clean machines (preserve 0 if a local custom ANTHROPIC_BASE_URL gateway is active)
+DEFAULT_WRAP_CLAUDE=$(python3 - "$HOME/.claude/settings.json" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+if os.path.isfile(p):
+    try:
+        env_map = (json.load(open(p, encoding="utf-8")).get("env") or {})
+        if isinstance(env_map, dict) and str(env_map.get("ANTHROPIC_BASE_URL") or "").strip():
+            print("0")
+            sys.exit(0)
+    except Exception:
+        pass
+print("1")
+PY
+)
+python3 - "$TARGET_ENV" "$VPS_IP" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$INSTALL_ROOT" "$ADMIN_USER" "$SSH_KEY" "$DEFAULT_WRAP_CLAUDE" <<'PY'
 import os, shlex, sys, tempfile
-path, ip, loc, tz, repo, admin, key = sys.argv[1:8]
+path, ip, loc, tz, repo, admin, key, default_wrap = sys.argv[1:9]
 updates = {
     "CC_EXPECTED_IPV4": ip,
     "CC_EXPECTED_CF_LOC": loc,
@@ -83,10 +150,13 @@ for k, v in updates.items():
         sys.exit(f"Invalid newline in {k}")
 lines = []
 seen = set()
+has_wrap = False
 if os.path.exists(path):
     with open(path, encoding="utf-8") as f:
         for line in f:
             key_name = line.split("=", 1)[0].strip() if "=" in line else ""
+            if key_name == "FRONTIER_WRAP_CLAUDE":
+                has_wrap = True
             if key_name in updates:
                 lines.append(f"{key_name}={shlex.quote(updates[key_name])}\n")
                 seen.add(key_name)
@@ -95,6 +165,8 @@ if os.path.exists(path):
 for k, v in updates.items():
     if k not in seen:
         lines.append(f"{k}={shlex.quote(v)}\n")
+if not has_wrap:
+    lines.append(f"FRONTIER_WRAP_CLAUDE={shlex.quote(default_wrap)}\n")
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".target.env.")
 try:
     os.fchmod(fd, 0o600)
@@ -159,6 +231,7 @@ Host frontier-vps
     StrictHostKeyChecking yes
     ForwardAgent no
     AddressFamily inet
+    SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
     ControlMaster auto
     ControlPath ~/.frontier/cm-%r@%h:%p
     ControlPersist 24h
@@ -176,6 +249,7 @@ Host frontier-vps-admin
     StrictHostKeyChecking yes
     ForwardAgent no
     AddressFamily inet
+    SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
     ServerAliveInterval 15
     ServerAliveCountMax 3
     IPQoS ef
@@ -401,9 +475,5 @@ open(p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False)
 PY
   fi
 done
-
-if [[ "$(command -v cc 2>/dev/null || true)" == "/usr/bin/cc" ]] || [[ ":${PATH}:" != *":${HOME}/.local/bin:"* ]]; then
-  echo "NOTE: Put ~/.local/bin first in your shell PATH (export PATH=\"\$HOME/.local/bin:\$PATH\" in ~/.zshrc) so 'frontier' works and 'cc' runs Frontier instead of /usr/bin/cc (or use 'frontier shell')."
-fi
 
 echo "MAC_SETUP_OK (CLAUDE_UID=${CLAUDE_UID}, TARGET=${VPS_IP}/${EXPECTED_CF_LOC}/${EXPECTED_TZ}, VPS_REACHABLE=${VPS_REACHABLE})"

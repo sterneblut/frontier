@@ -1,0 +1,34 @@
+# managed-by: frontier
+# Interactive Zsh integration for Frontier (sourced from ~/.zshrc).
+# Keeps /usr/bin/cc untouched for compilers/builds while making `claude` and `cc` native in interactive shells.
+
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="$HOME/.local/bin:$PATH" ;;
+esac
+
+if [[ -d "$HOME/.frontier/completions" ]]; then
+  fpath=("$HOME/.frontier/completions" $fpath)
+fi
+
+if [[ -o interactive ]]; then
+  cc() {
+    "$HOME/.frontier/bin/frontier-shell" "$@"
+  }
+
+  claude() {
+    if [[ "${FRONTIER_LOCAL:-0}" == "1" ]]; then
+      command claude "$@"
+      return $?
+    fi
+    local wrap="0"
+    if [[ -r "$HOME/.frontier/target.env" ]]; then
+      wrap=$(awk -F= '/^FRONTIER_WRAP_CLAUDE=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print v; exit}' "$HOME/.frontier/target.env" 2>/dev/null)
+    fi
+    if [[ "$wrap" == "1" || "$wrap" == "on" || "$wrap" == "true" ]]; then
+      "$HOME/.frontier/bin/frontier-shell" --claude "$@"
+      return $?
+    fi
+    command claude "$@"
+  }
+fi

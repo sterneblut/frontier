@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux server-side "Глазами" visual inspector (APPROACH.md P2)
+# Linux server-side visual inspector (`cc-visual-inspect`)
 # Modes:
 #   doc   <file> [out_dir]            — LibreOffice (isolated profile) + PyMuPDF 180 DPI PNGs + defect scan
 #   web   <url> [out_dir]             — Playwright Chromium (2560x1440, 1440x900) + WebKit (390x844 @2x)
@@ -11,23 +11,38 @@ export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-/opt/frontier/playw
 QA_PY="/home/claude/.local/share/cc-qa-venv/bin/python"
 [[ -x "$QA_PY" ]] || QA_PY="python3"
 
+make_out_dir() {
+  local prefix="$1" custom="${2:-}"
+  if [[ -n "$custom" ]]; then
+    mkdir -p "$custom"
+    printf '%s' "$custom"
+  else
+    local d
+    d="$(mktemp -d "${TMPDIR:-/tmp}/${prefix}.XXXXXX")"
+    chmod 700 "$d"
+    printf '%s' "$d"
+  fi
+}
+
 cmd="${1:-help}"
 shift || true
 
 case "$cmd" in
   doc)
     input="${1:?Usage: cc-visual-inspect doc <file> [out_dir]}"
-    out_dir="${2:-/tmp/cc-visual-$(date +%s)}"
-    mkdir -p "$out_dir"
+    [[ -f "$input" ]] || { echo "cc-visual-inspect: input file not found: $input" >&2; exit 2; }
+    out_dir="$(make_out_dir "cc-visual" "${2:-}")"
     ext="${input##*.}"
     ext_lc=$(echo "$ext" | tr '[:upper:]' '[:lower:]')
     pdf_path="$input"
     if [[ "$ext_lc" != "pdf" ]]; then
-      lo_profile=$(mktemp -d /tmp/lo-profile.XXXXXX)
+      lo_profile=$(mktemp -d "${TMPDIR:-/tmp}/lo-profile.XXXXXX")
+      chmod 700 "$lo_profile"
       trap 'rm -rf "$lo_profile"' EXIT
-      soffice "-env:UserInstallation=file://${lo_profile}" --headless --convert-to pdf --outdir "$out_dir" "$input" >/dev/null
-      base=$(basename "${input%.*}")
+      soffice "-env:UserInstallation=file://${lo_profile}" --headless --convert-to pdf --outdir "$out_dir" -- "$input" >/dev/null
+      base=$(basename -- "${input%.*}")
       pdf_path="$out_dir/${base}.pdf"
+      [[ -f "$pdf_path" ]] || { echo "cc-visual-inspect: LibreOffice did not produce $pdf_path" >&2; exit 1; }
     fi
     "$QA_PY" - "$pdf_path" "$out_dir" <<'PY'
 import fitz, json, os, re, sys
@@ -50,8 +65,8 @@ PY
     ;;
   web)
     url="${1:?Usage: cc-visual-inspect web <url> [out_dir]}"
-    out_dir="${2:-/tmp/cc-web-$(date +%s)}"
-    mkdir -p "$out_dir"
+    [[ "$url" =~ ^https?:// ]] || { echo "cc-visual-inspect: URL must start with http:// or https:// (got: $url)" >&2; exit 2; }
+    out_dir="$(make_out_dir "cc-web" "${2:-}")"
     "$QA_PY" - "$url" "$out_dir" <<'PY'
 import json, os, sys
 from playwright.sync_api import sync_playwright
@@ -91,16 +106,16 @@ PY
     ;;
   video)
     input="${1:?Usage: cc-visual-inspect video <mp4|mov> [out_dir]}"
-    out_dir="${2:-/tmp/cc-video-$(date +%s)}"
-    mkdir -p "$out_dir"
+    [[ -f "$input" ]] || { echo "cc-visual-inspect: video file not found: $input" >&2; exit 2; }
+    out_dir="$(make_out_dir "cc-video" "${2:-}")"
     board="$out_dir/storyboard-3x3.png"
-    ffmpeg -y -i "$input" -vf "fps=1/2,scale=640:-1,tile=3x3" -frames:v 1 "$board" >/dev/null 2>&1 || \
-      ffmpeg -y -i "$input" -vf "select='not(mod(n\,10))',scale=640:-1,tile=3x3" -vsync vfr -frames:v 1 "$board" >/dev/null 2>&1
+    ffmpeg -nostdin -y -protocol_whitelist file -i "$input" -vf "fps=1/2,scale=640:-1,tile=3x3" -frames:v 1 "$board" >/dev/null 2>&1 || \
+      ffmpeg -nostdin -y -protocol_whitelist file -i "$input" -vf "select='not(mod(n\,10))',scale=640:-1,tile=3x3" -vsync vfr -frames:v 1 "$board" >/dev/null 2>&1
     ocr_txt=""
     if command -v tesseract >/dev/null 2>&1 && [[ -f "$board" ]]; then
       ocr_txt=$(tesseract "$board" stdout -l rus+eng 2>/dev/null || true)
     fi
-    meta=$(ffprobe -v quiet -print_format json -show_format -show_streams "$input" 2>/dev/null || echo "{}")
+    meta=$(ffprobe -v quiet -protocol_whitelist file -print_format json -show_format -show_streams "$input" 2>/dev/null || echo "{}")
     python3 - "$board" "$ocr_txt" "$meta" <<'PY'
 import json, sys
 print(json.dumps({"storyboard": sys.argv[1], "ocr": sys.argv[2].strip(), "probe": json.loads(sys.argv[3])}, indent=2, ensure_ascii=False))
@@ -109,8 +124,8 @@ PY
   diff)
     base_png="${1:?Usage: cc-visual-inspect diff <base.png> <cand.png> [out_dir]}"
     cand_png="${2:?Usage: cc-visual-inspect diff <base.png> <cand.png> [out_dir]}"
-    out_dir="${3:-/tmp/cc-diff-$(date +%s)}"
-    mkdir -p "$out_dir"
+    [[ -f "$base_png" && -f "$cand_png" ]] || { echo "cc-visual-inspect: both image files must exist" >&2; exit 2; }
+    out_dir="$(make_out_dir "cc-diff" "${3:-}")"
     diff_png="$out_dir/diff.png"
     trip_png="$out_dir/triptych.png"
     odiff_rc=0
@@ -122,9 +137,9 @@ PY
       set -e
     fi
     if [[ -f "$diff_png" ]]; then
-      ffmpeg -y -i "$base_png" -i "$diff_png" -i "$cand_png" -filter_complex "hstack=inputs=3" "$trip_png" >/dev/null 2>&1 || true
+      ffmpeg -nostdin -y -protocol_whitelist file -i "$base_png" -i "$diff_png" -i "$cand_png" -filter_complex "hstack=inputs=3" "$trip_png" >/dev/null 2>&1 || true
     else
-      ffmpeg -y -i "$base_png" -i "$cand_png" -filter_complex "hstack=inputs=2" "$trip_png" >/dev/null 2>&1 || true
+      ffmpeg -nostdin -y -protocol_whitelist file -i "$base_png" -i "$cand_png" -filter_complex "hstack=inputs=2" "$trip_png" >/dev/null 2>&1 || true
     fi
     python3 - "$base_png" "$cand_png" "$diff_png" "$trip_png" "$odiff_rc" "$odiff_out" <<'PY'
 import json, os, sys

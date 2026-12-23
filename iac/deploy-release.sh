@@ -157,7 +157,28 @@ install -m 755 "$REL_DIR/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-ins
 install -m 755 "$REL_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$REL_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 install -m 755 "$REL_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
+[[ -f "$REL_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$REL_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
+if [[ -f "$REL_DIR/iac/configs/cc-ipv6-lock.sh" ]]; then
+  install -m 755 "$REL_DIR/iac/configs/cc-ipv6-lock.sh" /usr/local/libexec/cc-ipv6-lock
+fi
+if [[ -f "$REL_DIR/iac/configs/cc-ipv6-lock.service" ]]; then
+  install -m 644 "$REL_DIR/iac/configs/cc-ipv6-lock.service" /etc/systemd/system/cc-ipv6-lock.service
+  systemctl daemon-reload
+fi
 [[ -f "$REL_DIR/iac/configs/frontier-tmpfiles.conf" ]] && install -m 644 "$REL_DIR/iac/configs/frontier-tmpfiles.conf" /etc/tmpfiles.d/frontier-inbox.conf
+install -d -m 755 /etc/claude-code
+cat > /etc/claude-code/managed-settings.json <<'MJSON'
+{
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  }
+}
+MJSON
+chmod 644 /etc/claude-code/managed-settings.json
+
+[[ ! -L /home/claude && ! -L /home/claude/.claude ]] || { echo "DEPLOY REFUSED: symlink at /home/claude or /home/claude/.claude" >&2; exit 1; }
+[[ -L /home/claude/.claude/CLAUDE.md ]] && rm -f /home/claude/.claude/CLAUDE.md
 install -m 644 -o root -g claude "$REL_DIR/iac/configs/CLAUDE-vps.md" /home/claude/.claude/CLAUDE.md
 if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
   printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); hooks in `/home/claude/.claude/settings.json` enforce review gates automatically.\n' >> /home/claude/.claude/CLAUDE.md
@@ -188,14 +209,64 @@ fi
 if [[ -f "$SETTINGS_TMPL" && -r /etc/cc-hygiene/config.env ]]; then
   CUR_TZ=$(awk -F= '/^EXPECTED_TZ=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
   CUR_TZ="${CUR_TZ:-UTC}"
+  if [[ -f "$REL_DIR/iac/configs/claude-wrapper.sh" ]]; then
+    sed "s|__EXPECTED_TZ__|${CUR_TZ}|g" "$REL_DIR/iac/configs/claude-wrapper.sh" > /usr/local/bin/claude
+    chmod 755 /usr/local/bin/claude
+  fi
+  python3 - <<'VSCODE_PY'
+import json, os, pwd, tempfile
+from pathlib import Path
+
+pw = pwd.getpwnam("claude")
+home = Path("/home/claude")
+if not home.is_symlink():
+    for root_name in (".vscode-server", ".cursor-server"):
+        cur = home
+        safe = True
+        for part in (root_name, "data", "Machine"):
+            cur = cur / part
+            if cur.is_symlink():
+                safe = False
+                break
+            if not cur.exists():
+                cur.mkdir(mode=0o750)
+                os.chown(cur, pw.pw_uid, pw.pw_gid)
+        if not safe:
+            continue
+        cfg = cur / "settings.json"
+        if cfg.is_symlink():
+            continue
+        data = {}
+        if cfg.is_file():
+            try:
+                loaded = json.loads(cfg.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data["claudeCode.claudeProcessWrapper"] = "/usr/local/bin/claude"
+        fd, tmp = tempfile.mkstemp(dir=str(cur), prefix=".settings.")
+        try:
+            os.fchmod(fd, 0o600)
+            os.fchown(fd, pw.pw_uid, pw.pw_gid)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            os.replace(tmp, cfg)
+        except Exception:
+            os.unlink(tmp)
+            raise
+VSCODE_PY
   CUR_LANG=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("language") or "english")' /home/claude/.claude/settings.json 2>/dev/null || echo "english")
   chattr -i /home/claude/.claude/settings.json 2>/dev/null || true
+  [[ -L /home/claude/.claude/settings.json ]] && rm -f /home/claude/.claude/settings.json
+  TMP_SET="$(mktemp /tmp/frontier-settings.XXXXXX)"
   sed \
     -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
     -e "s|__CLAUDE_LANGUAGE__|${CUR_LANG}|g" \
-    "$SETTINGS_TMPL" > /home/claude/.claude/settings.json
-  chown root:claude /home/claude/.claude/settings.json
-  chmod 644 /home/claude/.claude/settings.json
+    "$SETTINGS_TMPL" > "$TMP_SET"
+  install -m 644 -o root -g claude "$TMP_SET" /home/claude/.claude/settings.json
+  rm -f "$TMP_SET"
   NEW_SHA=$(sha256sum /home/claude/.claude/settings.json | awk '{print $1}')
   sed -i "s|^EXPECTED_SETTINGS_SHA256=.*|EXPECTED_SETTINGS_SHA256=\"${NEW_SHA}\"|" /etc/cc-hygiene/config.env
   chattr +i /home/claude/.claude/settings.json 2>/dev/null || true

@@ -5,13 +5,13 @@ Frontier запускает официальный нативный бинарн
 ## 1. Первая настройка
 
 1. Возьмите чистый сервер Ubuntu 24.04/26.04 LTS или Debian (`x86_64` или `arm64`) в регионе, где доступен Claude, со статическим IPv4.
-2. Запустите мастер настройки (командой `/frontier:connect` в Claude Code или из терминала):
+2. Запустите установку одной командой (или `/frontier:connect` в Claude Code):
 
 ```sh
-git clone https://github.com/sterneblut/frontier.git
-cd frontier
-./bin/frontier connect 203.0.113.10
+curl -fsSL https://raw.githubusercontent.com/sterneblut/frontier/main/bin/install.sh | sh -s -- 203.0.113.10
 ```
+
+Или из локального клона: `./bin/frontier connect 203.0.113.10`.
 
 `frontier connect` сам определит архитектуру сервера, страну Cloudflare и часовой пояс (при желании их можно задать флагами `--user`, `--key`, `--country` и `--tz`). Если на сервере ещё вход по паролю, мастер предложит скопировать ваш SSH-ключ за один шаг.
 
@@ -20,28 +20,22 @@ cd frontier
 - устанавливает правила OpenSSH в `/etc/ssh/sshd_config.d/00-frontier.conf` (приоритетнее настроек cloud-init) и разделяет пользователя `claude` (без `sudo`) и системного пользователя `architect` для Telegram-бота;
 - закрывает официальный бинарник Claude Code проверкой `cc-hygiene preflight` и хеширует идентификаторы локального `~/.claude.json` со случайной солью, чтобы исключить случайное клонирование на сервер;
 - устанавливает на сервер инструменты проверки страниц, документов, таблиц и офлайн-голоса (`Playwright`, `LibreOffice`, `Typst`, `DuckDB`, `faster-whisper`, `mosh`, `tmux`);
-- настраивает локальные службы, автодополнение и закрепление `anthropic.claude-code` в VS Code и Cursor за удалённым хостом (предварительно сохраняя копию настроек редактора и не трогая ваши существующие конфиги WezTerm/Ghostty).
-
-Добавьте `~/.local/bin` в начало `PATH`, чтобы команда `cc` запускала Frontier, а не системный `/usr/bin/cc` (или пользуйтесь `frontier shell`):
-
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-source ~/.frontier/completions/_frontier        # zsh (после compinit)
-source ~/.frontier/completions/frontier.bash    # bash
-```
+- настраивает локальные службы, интеграцию с оболочкой (`~/.frontier/shell/init.zsh` / `init.bash` — не трогая системный компилятор `/usr/bin/cc`), автодополнение и закрепление `anthropic.claude-code` в VS Code и Cursor за удалённым хостом (предварительно сохраняя копию настроек редактора и не трогая ваши существующие конфиги WezTerm/Ghostty).
 
 ## 2. Работа с несколькими проектами
 
-Просто перейдите в нужную папку и наберите `cc`:
+Просто перейдите в нужную папку и наберите `claude` (или `cc`):
 
 ```sh
 cd ~/work/my-api
-cc
+claude
 ```
 
-Если папка ещё не подключена, `cc` спросит один раз, настроит двустороннюю синхронизацию Mutagen, сопоставит путь на сервере и сразу откроет Claude Code в этой директории. Папки можно также добавлять через **Проекты → Добавить папку проекта…** в `Frontier.app` или командой `frontier sync add .`. Если нужна обычная консоль bash вместо прямого запуска `claude`, передайте `cc --shell`.
+Все штатные флаги и пайпы Claude Code работают прозрачно (`claude -c`, `claude -r`, `claude -w feat`, `claude agents`, `git diff | claude -p "review"`), а если сервер недоступен — обёртка не падает на локальный IP и сразу предупреждает (локальный запуск при необходимости: `FRONTIER_LOCAL=1 claude`, переключение: `frontier wrap off`).
 
-По умолчанию Mutagen пропускает `.git`, `node_modules`, `__pycache__`, `.venv`, `.DS_Store`, `.inbox` и `.remote-open-cache`, чтобы не повредить индекс Git. Коммиты делайте локально или в отдельном клоне на сервере через ключ `/home/claude/.ssh/id_ed25519_github` (`frontier ssh-key` копирует его в буфер).
+Если папка ещё не подключена, Frontier спросит один раз, настроит двустороннюю синхронизацию Mutagen, сопоставит путь на сервере и сразу откроет Claude Code в этой директории. Папки можно также добавлять через **Проекты → Добавить папку проекта…** в `Frontier.app` или командой `frontier sync add .`. Если нужна обычная консоль bash вместо прямого запуска `claude`, передайте `cc --shell`.
+
+Mutagen синхронизирует `.git` (исключая только временные `.lock`-файлы и локальные сокеты `fsmonitor`), поэтому `git status`, `git diff`, `git commit` и `claude --worktree` работают на сервере как дома, а тяжёлые платформенные каталоги сборки (`node_modules`, `target`, `.next`, `.build`, `.venv`, `__pycache__` и др.) пропускаются автоматически. Дополнить исключения для конкретного проекта можно в файле `.frontierignore`. Публичный GitHub-ключ сервера копируется командой `frontier ssh-key`.
 
 ## 3. Буфер, скриншоты, локальные файлы, редакторы и порты
 
@@ -67,8 +61,10 @@ cc
 В комплект входит Linux-порт [Архитектора](https://github.com/sternblut/architect): токен бота хранится отдельно в `/etc/architect-secrets/private/telegram-bot.token` (`architect:architect 0600`) за локальным прокси (`127.0.0.1:47301`).
 
 ```sh
-ssh -t frontier-vps-admin 'sudo archi token && sudo archi pair'
+frontier telegram setup
 ```
+
+`frontier telegram setup` считывает токен `@BotFather` скрыто, сохраняет его под `architect` (`0600`), запускает прокси и бота и сразу выводит ссылку привязки. Управление: `frontier telegram status|pair|logs|off`.
 
 Ваши папки, сайты и настройки GitHub лежат в `/home/claude/.architect/config.local.json` и переживают обновления.
 

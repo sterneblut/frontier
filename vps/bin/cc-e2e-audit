@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Frontier VPS server-side full-stack UI/DOM/geometry/API/odiff E2E auditor (`cc-e2e-audit`)
-# Linux x86_64 server parity with agy-e2e-audit:
+# Frontier VPS server-side UI/DOM/geometry/API/odiff E2E auditor (`cc-e2e-audit`)
 #   * Accepts HTTP(S) URL or local .html file (auto-serves local dir over ephemeral 127.0.0.1 port)
 #   * Audits 2560x1440 (Chromium), 1440x900 (Chromium), 390x844 @2x (WebKit)
 #   * Captures api-captures.json, console/page/HTTP errors, overflow selectors, clipped text,
@@ -19,26 +18,36 @@ fi
 
 TARGET="$1"
 shift
-OUT_DIR="/tmp/cc-e2e-$(date +%s)"
+OUT_DIR=""
 BASELINE_DIR=""
 VIEWPORTS="2560x1440:chromium:1,1440x900:chromium:1,390x844:webkit:2"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --out) OUT_DIR="$2"; shift 2 ;;
-    --baseline) BASELINE_DIR="$2"; shift 2 ;;
-    --viewports) VIEWPORTS="$2"; shift 2 ;;
+    --out) OUT_DIR="${2:?Missing --out dir}"; shift 2 ;;
+    --baseline) BASELINE_DIR="${2:?Missing --baseline dir}"; shift 2 ;;
+    --viewports) VIEWPORTS="${2:?Missing --viewports spec}"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
-mkdir -p "$OUT_DIR"
+# Reject non-http(s) URI schemes (e.g. file://, javascript:, data:) before starting Playwright
+if [[ "$TARGET" =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]] && [[ ! "$TARGET" =~ ^https?:// ]]; then
+  echo "cc-e2e-audit: unsupported URL scheme (only http://, https://, or local file path allowed): $TARGET" >&2
+  exit 2
+fi
+
+if [[ -z "$OUT_DIR" ]]; then
+  OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cc-e2e.XXXXXX")"
+  chmod 700 "$OUT_DIR"
+else
+  mkdir -p "$OUT_DIR"
+fi
 
 exec "$QA_PY" - "$TARGET" "$OUT_DIR" "$BASELINE_DIR" "$VIEWPORTS" <<'PY'
 import functools
 import http.server
 import json
-import os
 import re
 import shutil
 import socketserver
@@ -46,41 +55,79 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from playwright.sync_api import sync_playwright
 
 target, out_dir, baseline_dir, vp_spec = sys.argv[1:5]
+
+# Validate viewport specs before importing Playwright or spawning any server
+VALID_ENGINES = {"chromium", "webkit", "firefox"}
+specs = []
+for token in vp_spec.split(","):
+    tok = token.strip()
+    if not tok:
+        continue
+    parts = tok.split(":")
+    if len(parts) > 3 or "x" not in parts[0]:
+        print(f"cc-e2e-audit: invalid viewport spec '{tok}' (expected WxH[:engine[:dpr]])", file=sys.stderr)
+        sys.exit(2)
+    wh = parts[0].split("x")
+    if len(wh) != 2 or not wh[0].isdigit() or not wh[1].isdigit():
+        print(f"cc-e2e-audit: invalid dimensions in '{tok}'", file=sys.stderr)
+        sys.exit(2)
+    w, h = int(wh[0]), int(wh[1])
+    if not (100 <= w <= 7680 and 100 <= h <= 4320):
+        print(f"cc-e2e-audit: dimensions out of range in '{tok}'", file=sys.stderr)
+        sys.exit(2)
+    eng = parts[1].lower() if len(parts) > 1 and parts[1] else ("webkit" if w <= 430 else "chromium")
+    if eng not in VALID_ENGINES:
+        print(f"cc-e2e-audit: unsupported engine '{eng}' (allowed: chromium, webkit, firefox)", file=sys.stderr)
+        sys.exit(2)
+    try:
+        dpr = float(parts[2]) if len(parts) > 2 and parts[2] else (2.0 if eng == "webkit" else 1.0)
+    except ValueError:
+        print(f"cc-e2e-audit: invalid device scale factor in '{tok}'", file=sys.stderr)
+        sys.exit(2)
+    if not (0.5 <= dpr <= 4.0):
+        print(f"cc-e2e-audit: device scale factor out of range in '{tok}'", file=sys.stderr)
+        sys.exit(2)
+    specs.append((f"{eng}-{w}x{h}", w, h, eng, dpr))
+
+if not specs:
+    print("cc-e2e-audit: at least one viewport is required", file=sys.stderr)
+    sys.exit(2)
+
 out_path = Path(out_dir)
 out_path.mkdir(parents=True, exist_ok=True)
 
-httpd = None
-url = target
 if not re.match(r"^https?://", target, re.I):
     p = Path(target).resolve()
     if not p.exists():
         print(f"Target not found: {target}", file=sys.stderr)
         sys.exit(2)
+
+from playwright.sync_api import sync_playwright  # noqa: E402
+
+
+class ReusableThreadingTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+httpd = None
+url = target
+if not re.match(r"^https?://", target, re.I):
+    p = Path(target).resolve()
     serve_dir = p.parent if p.is_file() else p
     rel = p.name if p.is_file() else ""
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(serve_dir))
 
     class QuietHandler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
 
     q_handler = functools.partial(QuietHandler, directory=str(serve_dir))
-    httpd = socketserver.TCPServer(("127.0.0.1", 0), q_handler)
+    httpd = ReusableThreadingTCPServer(("127.0.0.1", 0), q_handler)
     port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{port}/{rel}"
-
-specs = []
-for token in vp_spec.split(","):
-    parts = token.strip().split(":")
-    wh = parts[0].split("x")
-    w, h = int(wh[0]), int(wh[1])
-    eng = parts[1] if len(parts) > 1 else ("webkit" if w <= 430 else "chromium")
-    dpr = float(parts[2]) if len(parts) > 2 else (2.0 if eng == "webkit" else 1.0)
-    specs.append((f"{eng}-{w}x{h}", w, h, eng, dpr))
 
 DOM_AUDIT_JS = r"""
 () => {
@@ -118,7 +165,7 @@ DOM_AUDIT_JS = r"""
     }
   }
   const bodyText = document.body ? document.body.innerText : '';
-  const anomalyRx = /(#REF!|#NAME\?|#VALUE!|#DIV\/0!|\bNaN\b|\bundefined\b|Ð|Ñ[-¿])/g;
+  const anomalyRx = /(#REF!|#NAME\?|#VALUE!|#DIV\/0!|\bNaN\b|\bundefined\b|Ð|Ñ[€-¿])/g;
   const anomalies = Array.from(new Set((bodyText.match(anomalyRx) || []).slice(0, 20)));
 
   return {
@@ -138,6 +185,7 @@ DOM_AUDIT_JS = r"""
 api_captures = []
 results = []
 odiff_bin = shutil.which("odiff")
+ffmpeg_bin = shutil.which("ffmpeg")
 
 try:
     with sync_playwright() as p:
@@ -177,8 +225,24 @@ try:
                     base_full = Path(baseline_dir) / f"{name}-full.png"
                     if base_full.exists() and odiff_bin:
                         diff_png = out_path / f"{name}-diff.png"
+                        trip_png = out_path / f"{name}-triptych.png"
                         r = subprocess.run([odiff_bin, str(base_full), str(full_png), str(diff_png), "--parsable-stdout"], capture_output=True, text=True)
-                        diff_info = {"exit_code": r.returncode, "output": (r.stdout + r.stderr).strip(), "diff_png": str(diff_png) if diff_png.exists() else None}
+                        if ffmpeg_bin and diff_png.exists():
+                            subprocess.run(
+                                [
+                                    ffmpeg_bin, "-nostdin", "-y", "-protocol_whitelist", "file",
+                                    "-i", str(base_full), "-i", str(diff_png), "-i", str(full_png),
+                                    "-filter_complex", "hstack=inputs=3", str(trip_png),
+                                ],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                        diff_info = {
+                            "exit_code": r.returncode,
+                            "output": (r.stdout + r.stderr).strip(),
+                            "diff_png": str(diff_png) if diff_png.exists() else None,
+                            "triptych_png": str(trip_png) if trip_png.exists() else None,
+                        }
 
                 results.append({
                     "name": name,
@@ -198,6 +262,7 @@ try:
 finally:
     if httpd is not None:
         httpd.shutdown()
+        httpd.server_close()
 
 (out_path / "api-captures.json").write_text(json.dumps(api_captures, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 (out_path / "report.json").write_text(json.dumps({"url": url, "results": results}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -211,10 +276,16 @@ for r in results:
     anoms = len(dom["textAnomalies"]) + len(dom["brokenImages"])
     if errs > 0 or overflow or anoms > 0:
         critical_count += 1
+    diff_part = ""
+    if r.get("baselineDiff"):
+        bd = r["baselineDiff"]
+        diff_part = f", baselineDiffExit=`{bd['exit_code']}`"
+        if bd.get("triptych_png"):
+            diff_part += f" triptych=`{bd['triptych_png']}`"
     lines.append(
         f"- **{r['name']}**: HTTP `{r['status']}`, overflow=`{overflow}`, "
         f"errors=`{errs}`, brokenImages=`{len(dom['brokenImages'])}`, "
-        f"anomalies=`{len(dom['textAnomalies'])}` -> `{r['fullPng']}`"
+        f"anomalies=`{len(dom['textAnomalies'])}`{diff_part} -> `{r['fullPng']}`"
     )
 (out_path / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 print(json.dumps({"outDir": str(out_path), "criticalViewports": critical_count, "viewports": len(results), "summary": str(out_path / "SUMMARY.md")}, indent=2, ensure_ascii=False))

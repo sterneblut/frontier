@@ -1,4 +1,4 @@
-// Frontier macOS Menu Bar App (`Frontier.app` v2.0.0, LSUIElement = true)
+// Frontier macOS Menu Bar App (`Frontier.app` 0.1.0, LSUIElement = true)
 // Native AppKit companion for remote Claude Code on Linux:
 //   * Apple SF Symbol template status icon (adapts to Light/Dark mode)
 //   * Clean menu with Projects submenu + native NSOpenPanel folder picker
@@ -545,6 +545,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     var clipTimer: Timer?
     var recTimer: Timer?
     var lastChangeCount: Int = NSPasteboard.general.changeCount
+    var isMirroringImage = false
     var prefs: FrontierPrefs = loadPrefs()
     var latest: FrontierStatus?
     var isProbing = false
@@ -598,7 +599,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             self?.refreshUI()
         }
 
-        clipTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+        clipTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.pollPasteboardForScreenshot()
         }
     }
@@ -650,7 +651,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             }
             self.lastHealTime = Date()
             let args = force ? ["--reconnect", "--force"] : ["--reconnect"]
-            _ = runProcess(resolveHelper("cc"), args: args, timeoutSec: 12.0)
+            _ = runProcess(resolveHelper("frontier-shell"), args: args, timeoutSec: 12.0)
             DispatchQueue.main.async { self.refreshUI() }
         }
         pendingHealWork = work
@@ -723,18 +724,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     func pollPasteboardForScreenshot() {
-        guard prefs.autoMirrorScreenshots else { return }
+        guard prefs.autoMirrorScreenshots, !isMirroringImage else { return }
         let pb = NSPasteboard.general
         let current = pb.changeCount
         guard current != lastChangeCount else { return }
         lastChangeCount = current
 
-        // Mirror only pure image payloads (never upload text/passwords or file URLs)
+        // Mirror image copies (screenshots, CleanShot, browser "Copy Image") while NEVER uploading
+        // plain text, passwords, or Finder file URLs: require .png/.tiff ahead of .string (or no .string).
         let types = pb.types ?? []
-        if types.contains(.string) || types.contains(.fileURL) {
+        if types.contains(.fileURL) {
             return
         }
-        guard types.contains(.png) || types.contains(.tiff) else { return }
+        let imgIdx = types.firstIndex(where: { $0 == .png || $0 == .tiff })
+        guard let iIdx = imgIdx else { return }
+        if let strIdx = types.firstIndex(of: .string), strIdx < iIdx {
+            return
+        }
 
         var pngData: Data? = pb.data(forType: .png)
         if pngData == nil, let tiff = pb.data(forType: .tiff),
@@ -743,7 +749,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
         guard let finalPng = pngData, !finalPng.isEmpty else { return }
 
-        DispatchQueue.global(qos: .utility).async {
+        isMirroringImage = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer {
+                DispatchQueue.main.async { self?.isMirroringImage = false }
+            }
             let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cc-auto-\(UUID().uuidString).png")
             defer { try? FileManager.default.removeItem(at: tmp) }
             if (try? finalPng.write(to: tmp, options: .atomic)) != nil {
@@ -1336,22 +1346,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func openPrimaryTerminal() {
         let defaultDir = loadProjects().first?.local
-        DispatchQueue.global().async { openCommandInTerminal(shellQuote(resolveHelper("cc")), cwd: defaultDir) }
+        DispatchQueue.global().async { openCommandInTerminal(shellQuote(resolveHelper("frontier-shell")), cwd: defaultDir) }
     }
 
     @objc func openTmuxSession(_ sender: NSMenuItem) {
         guard let sessionName = sender.representedObject as? String, !sessionName.isEmpty else { return }
-        DispatchQueue.global().async { openCommandInTerminal("\(shellQuote(resolveHelper("cc"))) -- \(shellQuote(sessionName))") }
+        DispatchQueue.global().async { openCommandInTerminal("\(shellQuote(resolveHelper("frontier-shell"))) -- \(shellQuote(sessionName))") }
     }
 
     @objc func openProjectTerminal(_ sender: NSMenuItem) {
         guard let dir = sender.representedObject as? String else { return }
-        DispatchQueue.global().async { openCommandInTerminal(shellQuote(resolveHelper("cc")), cwd: dir) }
+        DispatchQueue.global().async { openCommandInTerminal(shellQuote(resolveHelper("frontier-shell")), cwd: dir) }
     }
 
     @objc func openProjectMosh(_ sender: NSMenuItem) {
         guard let dir = sender.representedObject as? String else { return }
-        DispatchQueue.global().async { openCommandInTerminal("\(shellQuote(resolveHelper("cc"))) --mosh", cwd: dir) }
+        DispatchQueue.global().async { openCommandInTerminal("\(shellQuote(resolveHelper("frontier-shell"))) --mosh", cwd: dir) }
     }
 
     @objc func openProjectVSCode(_ sender: NSMenuItem) {
@@ -1396,7 +1406,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func openMoshTerminal() {
         let defaultDir = loadProjects().first?.local
-        DispatchQueue.global().async { openCommandInTerminal("\(shellQuote(resolveHelper("cc"))) --mosh", cwd: defaultDir) }
+        DispatchQueue.global().async { openCommandInTerminal("\(shellQuote(resolveHelper("frontier-shell"))) --mosh", cwd: defaultDir) }
     }
 
     @objc func openVSCode() {
@@ -1442,7 +1452,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func forceReconnect() {
         DispatchQueue.global(qos: .userInitiated).async {
-            let (rc, _) = runProcess(resolveHelper("cc"), args: ["--reconnect", "--force"], timeoutSec: 15.0)
+            let (rc, _) = runProcess(resolveHelper("frontier-shell"), args: ["--reconnect", "--force"], timeoutSec: 15.0)
             DispatchQueue.main.async { self.refreshUI() }
             self.notify("Frontier", rc == 0 ? tr("Туннель переподключён", "Tunnel reconnected") : tr("Ошибка переподключения", "Reconnect failed"))
         }
@@ -1457,7 +1467,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func runHygieneCheck() {
         DispatchQueue.global().async {
-            let (rc, out) = runProcess(resolveHelper("cc"), args: ["--hygiene"], timeoutSec: 12.0)
+            let (rc, out) = runProcess(resolveHelper("frontier-shell"), args: ["--hygiene"], timeoutSec: 12.0)
             self.notify("cc-hygiene", rc == 0 ? out : "CHECK: \(out.prefix(120))")
             self.manualRefresh()
         }

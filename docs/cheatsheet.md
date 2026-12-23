@@ -1,7 +1,7 @@
 # Frontier — daily guide
 
 ## 1. Open Claude Code, projects and editors
-- **Start working:** `cd` into any folder and run `cc` (or `frontier shell`). If it is not synced yet, Frontier asks once, sets up two-way sync and opens Claude Code on the server. Use `cc --shell` for bash or `cc --mosh` on flaky Wi-Fi.
+- **Start working:** `cd` into any folder and run `claude` (or `cc`). Native flags, pipes and `.git` work on the server; `/usr/bin/cc` stays untouched (`FRONTIER_LOCAL=1 claude` runs locally). Use `cc --shell` for bash or `cc --mosh` on flaky Wi-Fi.
 - **Menu bar (macOS):** `Frontier.app` shows server status and latency. Use **Projects → Add Project Folder…** to pick a folder visually, or drag any file onto the icon to upload it.
 - **VS Code & Cursor:** run `code .` or `cursor src/app.ts:42` on the server to open your local editor over Remote-SSH at that exact file and line (`anthropic.claude-code` stays pinned to the server).
 - **Pause / resume:** `frontier off` stops local services and tunnels while server sessions keep running; `frontier on` brings them back.
@@ -20,7 +20,7 @@
 
 ## 4. Updates, Telegram bot, backups and moving servers
 - `frontier status [--json]` / `frontier hygiene` / `frontier reconnect` / `frontier doctor` / `frontier ssh-key` — status, checks, reconnect and server GitHub key.
-- `ssh -t frontier-vps-admin 'sudo archi token && sudo archi pair'` — optional Telegram bot (`architect` user `0600`).
+- `frontier telegram setup` — optional Telegram bot (hidden token under `architect` `0600` + pairing link).
 - `frontier update` / `frontier rollback` — CI-verified atomic update and instant rollback.
 - `frontier backup` — `age`-encrypted archive of transcripts and bot state.
 - `frontier migrate 198.51.100.20` — check new host, back up, sign out old server, set up the new one and restore history (wait 15 min before `frontier login`).

@@ -50,12 +50,11 @@ if [[ -z "$FRONTIER_LANG" ]]; then
   esac
 fi
 if [[ "$FRONTIER_LANG" == "ru" ]]; then
-  VPS_LOCALE="ru_RU.UTF-8"
   CLAUDE_LANGUAGE="russian"
 else
-  VPS_LOCALE="en_US.UTF-8"
   CLAUDE_LANGUAGE="english"
 fi
+VPS_LOCALE="en_US.UTF-8"
 
 # Capture git identity from local machine (falls back to generic placeholder)
 GIT_USER_NAME="${FRONTIER_GIT_NAME:-$(git config --global user.name 2>/dev/null || echo "Developer")}"
@@ -101,6 +100,11 @@ fi
 
 [[ "$EXPECTED_CF_LOC" =~ ^[A-Z]{2}$ ]] || { echo "Invalid CF country code: $EXPECTED_CF_LOC" >&2; exit 2; }
 [[ "$EXPECTED_TZ" =~ ^[A-Za-z0-9_/+.-]+$ ]] || { echo "Invalid timezone: $EXPECTED_TZ" >&2; exit 2; }
+if [[ "$EXPECTED_CF_LOC" == "RU" && "$FRONTIER_LANG" == "ru" ]]; then
+  VPS_LOCALE="ru_RU.UTF-8"
+else
+  VPS_LOCALE="en_US.UTF-8"
+fi
 
 echo "=== [Frontier] Provisioning ${ADMIN_USER}@${VPS_IP} (LOC=${EXPECTED_CF_LOC}, TZ=${EXPECTED_TZ}, LANG=${FRONTIER_LANG}) ==="
 
@@ -231,6 +235,8 @@ if [[ -f /etc/default/grub.d/99-disable-ipv6.cfg ]]; then
   update-grub >/dev/null 2>&1 || true
 fi
 
+install -d -m 755 /usr/local/libexec
+install -m 755 "$STAGE/iac/configs/cc-ipv6-lock.sh" /usr/local/libexec/cc-ipv6-lock
 install -m 644 "$STAGE/iac/configs/cc-ipv6-lock.service" /etc/systemd/system/cc-ipv6-lock.service
 systemctl daemon-reload
 systemctl enable --now cc-ipv6-lock.service
@@ -262,7 +268,8 @@ done
 apt-get install -y -qq "${APT_PKGS[@]}"
 
 systemctl enable --now chrony || true
-locale-gen en_US.UTF-8 ru_RU.UTF-8 >/dev/null 2>&1 || true
+locale-gen en_US.UTF-8 >/dev/null 2>&1 || true
+update-locale LANG=en_US.UTF-8 >/dev/null 2>&1 || true
 ln -sf /usr/bin/fdfind /usr/local/bin/fd || true
 [[ -x /usr/bin/batcat && ! -x /usr/local/bin/bat ]] && ln -sf /usr/bin/batcat /usr/local/bin/bat || true
 
@@ -531,13 +538,76 @@ chmod 755 /usr/local/bin/claude
 install -m 755 "$STAGE/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 install -m 750 -o root -g architect "$STAGE/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
 
+# Enforce claudeCode.claudeProcessWrapper for VS Code & Cursor Remote-SSH graphical Claude panels
+python3 - <<'VSCODE_PY'
+import json, os, pwd, tempfile
+from pathlib import Path
+
+pw = pwd.getpwnam("claude")
+home = Path("/home/claude")
+if home.is_symlink():
+    raise SystemExit("symlink at /home/claude")
+
+for root_name in (".vscode-server", ".cursor-server"):
+    cur = home
+    parts = (root_name, "data", "Machine")
+    safe = True
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            safe = False
+            break
+        if not cur.exists():
+            cur.mkdir(mode=0o750)
+            os.chown(cur, pw.pw_uid, pw.pw_gid)
+    if not safe:
+        continue
+    cfg = cur / "settings.json"
+    if cfg.is_symlink():
+        continue
+    data = {}
+    if cfg.is_file():
+        try:
+            loaded = json.loads(cfg.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    data["claudeCode.claudeProcessWrapper"] = "/usr/local/bin/claude"
+    fd, tmp = tempfile.mkstemp(dir=str(cur), prefix=".settings.")
+    try:
+        os.fchmod(fd, 0o600)
+        os.fchown(fd, pw.pw_uid, pw.pw_gid)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, cfg)
+    except Exception:
+        os.unlink(tmp)
+        raise
+VSCODE_PY
+
+install -d -m 755 /etc/claude-code
+cat > /etc/claude-code/managed-settings.json <<'MJSON'
+{
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  }
+}
+MJSON
+chmod 644 /etc/claude-code/managed-settings.json
+
+[[ ! -L /home/claude && ! -L /home/claude/.claude ]] || { echo "ERROR: symlink detected at /home/claude or /home/claude/.claude" >&2; exit 1; }
 install -d -m 750 -o claude -g claude /home/claude/.claude /home/claude/.claude/owner-words /home/claude/.claude/projects
 install -d -m 700 -o claude -g claude /home/claude/.architect/state /home/claude/.frontier
+[[ -L /home/claude/.claude/CLAUDE.md ]] && rm -f /home/claude/.claude/CLAUDE.md
 install -m 644 -o root -g claude "$STAGE/iac/configs/CLAUDE-vps.md" /home/claude/.claude/CLAUDE.md
 if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
   printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); hooks in `/home/claude/.claude/settings.json` enforce review gates automatically.\n' >> /home/claude/.claude/CLAUDE.md
 fi
 chattr -i /home/claude/.claude/settings.json 2>/dev/null || true
+[[ -L /home/claude/.claude/settings.json ]] && rm -f /home/claude/.claude/settings.json
 SETTINGS_TMPL="$STAGE/iac/configs/claude-settings-vps.json"
 if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
   SETTINGS_TMPL="$STAGE/iac/configs/claude-settings-owner.json"
@@ -545,9 +615,8 @@ fi
 sed \
   -e "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" \
   -e "s|__CLAUDE_LANGUAGE__|${CLAUDE_LANGUAGE}|g" \
-  "$SETTINGS_TMPL" > /home/claude/.claude/settings.json
-chown root:claude /home/claude/.claude/settings.json
-chmod 644 /home/claude/.claude/settings.json
+  "$SETTINGS_TMPL" > "$TOOL_TMP/settings.json"
+install -m 644 -o root -g claude "$TOOL_TMP/settings.json" /home/claude/.claude/settings.json
 SETTINGS_SHA=$(sha256sum /home/claude/.claude/settings.json | awk '{print $1}')
 chattr +i /home/claude/.claude/settings.json 2>/dev/null || true
 
@@ -565,21 +634,24 @@ sed \
 chown root:claude /etc/cc-hygiene/config.env
 chmod 640 /etc/cc-hygiene/config.env
 
+[[ -L /home/claude/.tmux.conf ]] && rm -f /home/claude/.tmux.conf
 sed \
   -e "s|__CLAUDE_UID__|${CLAUDE_UID}|g" \
   -e "s|__EXPECTED_CF_LOC__|${EXPECTED_CF_LOC}|g" \
   -e "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" \
-  "$STAGE/iac/configs/tmux.conf" > /home/claude/.tmux.conf
-chown claude:claude /home/claude/.tmux.conf
-chmod 644 /home/claude/.tmux.conf
+  "$STAGE/iac/configs/tmux.conf" > "$TOOL_TMP/tmux.conf"
+install -m 644 -o claude -g claude "$TOOL_TMP/tmux.conf" /home/claude/.tmux.conf
 
 GIT_USER_NAME=$(printf '%s' "$GIT_NAME_B64" | base64 -d)
 GIT_USER_EMAIL=$(printf '%s' "$GIT_EMAIL_B64" | base64 -d)
+[[ -L /home/claude/.gitconfig ]] && rm -f /home/claude/.gitconfig
 install -m 644 -o claude -g claude "$STAGE/iac/configs/gitconfig-claude" /home/claude/.gitconfig
 git config --file /home/claude/.gitconfig user.name "$GIT_USER_NAME"
 git config --file /home/claude/.gitconfig user.email "$GIT_USER_EMAIL"
 chown claude:claude /home/claude/.gitconfig
 chmod 644 /home/claude/.gitconfig
+
+[[ -L /home/claude/.bashrc ]] && rm -f /home/claude/.bashrc
 
 grep -q 'FRONTIER_VPS_ENV' /home/claude/.bashrc 2>/dev/null || cat >> /home/claude/.bashrc <<BEOF
 # FRONTIER_VPS_ENV

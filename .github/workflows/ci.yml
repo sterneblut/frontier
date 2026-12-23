@@ -44,17 +44,32 @@ jobs:
         run: |
           actionlint .github/workflows/*.yml
           shellcheck -S warning \
-            bin/frontier \
+            bin/frontier bin/install.sh \
             iac/*.sh iac/configs/*.sh \
             linux/setup-linux-client.sh \
-            mac/setup-mac.sh mac/app/build-apps.sh \
-            mac/bin/cc mac/bin/cc-auth-browser mac/bin/cc-dictate mac/bin/cc-smart-paste mac/bin/cc-mac-quarantine.sh \
+            mac/setup-mac.sh mac/app/build-apps.sh mac/shell/init.bash \
+            mac/bin/frontier-shell mac/bin/cc-auth-browser mac/bin/cc-dictate mac/bin/cc-smart-paste mac/bin/cc-mac-quarantine.sh \
             mac/bin/cc-push-clip-image mac/bin/cc-push-drop-file \
             vps/bin/pbpaste vps/bin/cc-visual-inspect vps/bin/cc-e2e-audit vps/bin/cc-whisper \
             tests/verify_live_vps.sh
 
-      - name: Validate nftables IPv4 firewall ruleset syntax
-        run: sudo nft -c -f iac/configs/nftables.conf
+      - name: Validate nftables ruleset & systemd unit syntax
+        run: |
+          sudo nft -c -f iac/configs/nftables.conf
+          UNIT_TMP=$(mktemp -d)
+          for u in iac/configs/*.service iac/configs/*.timer; do
+            sed \
+              -e 's|__EXPECTED_TZ__|UTC|g' \
+              -e 's|__VPS_LOCALE__|en_US.UTF-8|g' \
+              -e '/^User=/d' \
+              -e '/^Group=/d' \
+              -e '/^WorkingDirectory=/d' \
+              -e '/^ReadOnlyPaths=/d' \
+              -e 's|^ExecStart=.*|ExecStart=/bin/true|' \
+              "$u" > "$UNIT_TMP/$(basename "$u")"
+          done
+          systemd-analyze verify --man=no "$UNIT_TMP"/*.service "$UNIT_TMP"/*.timer
+          rm -rf "$UNIT_TMP"
 
       - name: Python syntax & unit/security/race/hooks tests
         run: |
@@ -74,11 +89,17 @@ jobs:
       - name: Deterministic Hurl HTTP/API contract suite
         run: python3 tests/contracts/run_hurl_contracts.py
 
-      - name: Validate Linux workstation client setup (dry-run)
+      - name: Validate Linux workstation setup & one-command installer (dry-run)
         run: |
           TMP_HOME=$(mktemp -d)
-          HOME="$TMP_HOME" ./linux/setup-linux-client.sh --dry-run 203.0.113.10 DE Europe/Berlin
+          FRONTIER_INSTALL_SOURCE_DIR="$PWD" HOME="$TMP_HOME" sh ./bin/install.sh --client-only --dry-run 203.0.113.10 DE Europe/Berlin
+          test -f "$TMP_HOME/.frontier/app/bin/frontier"
           test -f "$TMP_HOME/.frontier/target.env"
+          test -f "$TMP_HOME/.frontier/shell/init.bash"
+          test -f "$TMP_HOME/.frontier/shell/init.zsh"
+          test ! -e "$TMP_HOME/.local/bin/cc"
+          test ! -e "$TMP_HOME/.frontier/bin/cc"
+          grep -q "# >>> frontier >>>" "$TMP_HOME/.bashrc"
           test -f "$TMP_HOME/.config/systemd/user/frontier-mac-bridge.service"
           test -f "$TMP_HOME/.config/systemd/user/frontier-vps-link.service"
           test -f "$TMP_HOME/.config/systemd/user/frontier-port-watcher.service"

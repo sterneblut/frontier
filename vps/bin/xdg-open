@@ -2,7 +2,8 @@
 """VPS-side transparent `open` / `xdg-open` shim for Frontier.
 Pushes URLs or file bytes (push-only: VPS never reads arbitrary client files)
 over reverse SSH Unix socket ($CC_MAC_BRIDGE_SOCK -> client ~/.frontier/mac-bridge.sock).
-Supports multi-project synced paths registered in /home/claude/.frontier/projects.json.
+Supports multi-project synced paths registered in /home/claude/.frontier/projects.json
+and local `file:///...` URIs emitted by Linux tools.
 """
 from __future__ import annotations
 
@@ -12,11 +13,20 @@ import os
 import socket
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
 PROJECTS_FILE = Path(os.environ.get("FRONTIER_VPS_PROJECTS_FILE") or (Path.home() / ".frontier" / "projects.json"))
 DEFAULT_REMOTE_ROOT = Path("/home/claude/frontier").resolve()
 MAX_PUSH_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
+
+POLICY_REFUSAL_MARKERS = (
+    "not in safe allowlist",
+    "symlinks are refused",
+    "bundles are refused",
+    "directories and bundles are refused",
+    "escapes project root",
+)
 
 
 def load_synced_projects() -> list[tuple[str, Path]]:
@@ -57,6 +67,20 @@ def send_request(payload: dict) -> dict:
     return json.loads(resp_text) if resp_text else {"ok": False, "error": "empty response"}
 
 
+def unwrap_file_uri(arg: str) -> tuple[str | None, str | None]:
+    """Convert local file:///path URIs into POSIX paths; refuse remote file://host/... URIs."""
+    parsed = urlparse(arg)
+    if parsed.scheme.lower() != "file":
+        return arg, None
+    netloc = (parsed.netloc or "").lower()
+    if netloc not in ("", "localhost"):
+        return None, f"non-local file URI host '{parsed.netloc}' is refused"
+    path = unquote(parsed.path or "")
+    if not path:
+        return None, "empty file URI path"
+    return path, None
+
+
 def handle_target(arg: str) -> int:
     if arg.startswith(("http://", "https://")):
         res = send_request({"action": "open_url", "url": arg})
@@ -64,6 +88,13 @@ def handle_target(arg: str) -> int:
             print(f"cc-open error: {res.get('error', 'unknown')}", file=sys.stderr)
             return 1
         return 0
+
+    if arg.lower().startswith("file://"):
+        unwrapped, uri_err = unwrap_file_uri(arg)
+        if uri_err or unwrapped is None:
+            print(f"cc-open error: {uri_err}", file=sys.stderr)
+            return 1
+        arg = unwrapped
 
     p = Path(arg).expanduser()
     p = (Path.cwd() / p).resolve() if not p.is_absolute() else p.resolve()
@@ -82,6 +113,10 @@ def handle_target(arg: str) -> int:
             res = send_request({"action": "open_synced", "project": proj_name, "rel_path": str(rel)})
             if res.get("ok"):
                 return 0
+            err_msg = str(res.get("error") or "")
+            if any(m in err_msg for m in POLICY_REFUSAL_MARKERS):
+                print(f"cc-open error: {err_msg}", file=sys.stderr)
+                return 1
         except ValueError:
             continue
 
@@ -103,10 +138,23 @@ def handle_target(arg: str) -> int:
     return 0
 
 
+def parse_args(argv: list[str]) -> list[str]:
+    targets: list[str] = []
+    after_dd = False
+    for a in argv:
+        if not after_dd and a == "--":
+            after_dd = True
+            continue
+        if not after_dd and a.startswith("-"):
+            continue
+        targets.append(a)
+    return targets
+
+
 def main() -> int:
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    args = parse_args(sys.argv[1:])
     if not args:
-        print("Usage: open <file_or_url>", file=sys.stderr)
+        print("Usage: open [--] <file_or_url...>", file=sys.stderr)
         return 2
     rc = 0
     for arg in args:

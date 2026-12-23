@@ -12,6 +12,7 @@ while [[ -L "$SELF" ]]; do
   [[ "$SELF" != /* ]] && SELF="${SELF_DIR}/${SELF}"
 done
 REPO_ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+FRONTIER_VERSION="0.1.0"
 
 helper_bin() {
   local name="$1"
@@ -190,8 +191,8 @@ set -euo pipefail
 mkdir -p "$1" /home/claude/.frontier
 REM_DIR
 
-      # Mirror client /Users/... path symlink safely without clobbering existing non-symlinks
-      if [[ "$local_dir" == /Users/* ]]; then
+      # Mirror client /Users/... or non-claude /home/... path symlink safely so server $PWD & clickable terminal links match client paths
+      if [[ "$local_dir" == /Users/* ]] || { [[ "$local_dir" == /home/* && "$local_dir" != /home/claude && "$local_dir" != /home/claude/* ]]; }; then
         local parent_dir rem_link_args_q
         parent_dir="$(dirname -- "$local_dir")"
         rem_link_args_q="$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' "$parent_dir" "$remote_dir" "$local_dir")"
@@ -199,7 +200,12 @@ REM_DIR
 set -euo pipefail
 SUDO=""; [[ $(id -u) -eq 0 ]] || SUDO="sudo"
 PARENT="$1"; TARGET="$2"; LINK_PATH="$3"
-[[ "$LINK_PATH" == /Users/* ]] || exit 0
+case "$LINK_PATH" in
+  /Users/*) ;;
+  /home/claude|/home/claude/*) exit 0 ;;
+  /home/*) ;;
+  *) exit 0 ;;
+esac
 if [[ -e "$LINK_PATH" && ! -L "$LINK_PATH" ]]; then
   exit 0
 fi
@@ -246,6 +252,15 @@ PY
       mutagen sync terminate "$mut_name" >/dev/null 2>&1 || true
 
       local extra_ignores=()
+      if [[ -r "$local_dir/.frontierignore" ]]; then
+        local ig_line ig_trimmed
+        while IFS= read -r ig_line || [[ -n "$ig_line" ]]; do
+          ig_trimmed="${ig_line#"${ig_line%%[![:space:]]*}"}"
+          ig_trimmed="${ig_trimmed%"${ig_trimmed##*[![:space:]]}"}"
+          [[ -z "$ig_trimmed" || "$ig_trimmed" == \#* ]] && continue
+          extra_ignores+=(--ignore="$ig_trimmed")
+        done < "$local_dir/.frontierignore"
+      fi
       if [[ -n "${FRONTIER_SYNC_IGNORES:-}" ]]; then
         local pats=() pat trimmed
         IFS=',' read -r -a pats <<< "$FRONTIER_SYNC_IGNORES"
@@ -261,13 +276,34 @@ PY
       mutagen sync create \
         --name="$mut_name" \
         --sync-mode=two-way-safe \
+        --symlink-mode=portable \
         --ignore=".remote-open-cache" \
         --ignore=".inbox" \
-        --ignore=".git" \
+        --ignore=".git/index.lock" \
+        --ignore=".git/HEAD.lock" \
+        --ignore=".git/*.lock" \
+        --ignore=".git/refs/**/*.lock" \
+        --ignore=".git/modules/**/*.lock" \
+        --ignore=".git/gc.pid" \
+        --ignore=".git/fsmonitor--daemon*" \
         --ignore="node_modules" \
         --ignore="__pycache__" \
         --ignore=".venv" \
         --ignore=".DS_Store" \
+        --ignore="target" \
+        --ignore=".next" \
+        --ignore=".nuxt" \
+        --ignore=".svelte-kit" \
+        --ignore=".turbo" \
+        --ignore=".parcel-cache" \
+        --ignore=".build" \
+        --ignore="DerivedData" \
+        --ignore=".pytest_cache" \
+        --ignore=".mypy_cache" \
+        --ignore=".ruff_cache" \
+        --ignore=".tox" \
+        --ignore=".terraform" \
+        --ignore="coverage" \
         "${extra_ignores[@]+"${extra_ignores[@]}"}" \
         "$local_dir" \
         "frontier-vps:${remote_dir}"
@@ -354,6 +390,8 @@ _frontier() {
     'ssh-key:Copy the server GitHub SSH key'
     'reconnect:Reconnect tunnel, bridge and folder sync'
     'quarantine:Audit or pause local Anthropic channels'
+    'wrap:Toggle transparent remote claude shell wrapper'
+    'telegram:Connect or manage the optional Telegram Architect bot'
     'settings:Update locked server Claude Code preferences'
     'update:Deploy a CI-verified update to the server'
     'deploy:Alias for update'
@@ -371,6 +409,8 @@ _frontier() {
     case "${words[2]}" in
       sync) _values 'sync' list add rm flush ;;
       quarantine) _values 'quarantine' status on off ;;
+      wrap) _values 'wrap' status on off ;;
+      telegram) _values 'telegram' setup status pair logs off ;;
       completion) _values 'shell' zsh bash ;;
       push) _files ;;
     esac
@@ -386,13 +426,15 @@ _frontier_completions() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   if [[ "$COMP_CWORD" -eq 1 ]]; then
-    words="connect up on off shell status hygiene login browser sync preview push paste dictate ssh-key reconnect quarantine settings update deploy rollback backup migrate doctor completion uninstall help"
+    words="connect up on off shell status hygiene login browser sync preview push paste dictate ssh-key reconnect quarantine wrap telegram settings update deploy rollback backup migrate doctor completion uninstall help"
     # shellcheck disable=SC2207
     COMPREPLY=($(compgen -W "$words" -- "$cur"))
   else
     case "$prev" in
       sync) COMPREPLY=($(compgen -W "list add rm flush" -- "$cur")) ;;
       quarantine) COMPREPLY=($(compgen -W "status on off" -- "$cur")) ;;
+      wrap) COMPREPLY=($(compgen -W "status on off" -- "$cur")) ;;
+      telegram) COMPREPLY=($(compgen -W "setup status pair logs off" -- "$cur")) ;;
       completion) COMPREPLY=($(compgen -W "zsh bash" -- "$cur")) ;;
     esac
   fi
@@ -402,6 +444,55 @@ BASH
       ;;
     *)
       echo "Usage: frontier completion [zsh|bash]" >&2
+      exit 2
+      ;;
+  esac
+}
+
+telegram_cmd() {
+  local sub="${1:-status}"
+  shift || true
+  case "$sub" in
+    setup)
+      local use_dialog=0
+      [[ "${1:-}" == "--dialog" ]] && use_dialog=1
+      local token=""
+      if (( use_dialog == 1 )) || { [[ ! -t 0 && "$(uname -s)" == "Darwin" ]]; }; then
+        token=$(/usr/bin/osascript -e 'on run argv' \
+          -e 'text returned of (display dialog (item 1 of argv) default answer "" with hidden answer buttons {"Cancel", "Save"} default button "Save" with title "Frontier Telegram")' \
+          -e 'end run' -- "$(t "Вставьте токен бота от @BotFather (сохранится на сервере с правами 0600):" "Paste your @BotFather bot token (stored on the server with 0600 permissions):")" 2>/dev/null || true)
+      else
+        printf '%s' "$(t "Вставьте токен бота от @BotFather (ввод скрыт): " "Paste your @BotFather bot token (input hidden): ")" >&2
+        IFS= read -r -s token || token=""
+        printf '\n' >&2
+      fi
+      token="${token#"${token%%[![:space:]]*}"}"
+      token="${token%"${token##*[![:space:]]}"}"
+      if [[ ! "$token" =~ ^[0-9]{6,12}:[A-Za-z0-9_-]{30,}$ ]]; then
+        echo "$(t "Неверный формат токена Telegram-бота." "Invalid Telegram bot token format.")" >&2
+        exit 2
+      fi
+      printf '%s\n' "$token" | ssh -o BatchMode=yes frontier-vps-admin \
+        'SUDO=""; [ $(id -u) -eq 0 ] || SUDO=sudo; exec $SUDO bash -c '\''set -euo pipefail; umask 077; TOKEN=$(tr -d "\r\n"); [[ "$TOKEN" =~ ^[0-9]{6,12}:[A-Za-z0-9_-]{30,}$ ]] || { echo "Invalid token" >&2; exit 2; }; install -d -m 700 -o architect -g architect /etc/architect-secrets/private; TMP=$(mktemp /etc/architect-secrets/private/.token.XXXXXX); printf "%s\n" "$TOKEN" > "$TMP"; chown architect:architect "$TMP"; chmod 600 "$TMP"; mv -f "$TMP" /etc/architect-secrets/private/telegram-bot.token; touch /etc/architect-secrets/tg-enabled; chown root:claude /etc/architect-secrets/tg-enabled; chmod 644 /etc/architect-secrets/tg-enabled; systemctl enable --now sapfir-tg-proxy.service; systemctl restart sapfir-tg-proxy.service; systemctl enable --now sapfir-architect.service; systemctl restart sapfir-architect.service'\'''
+      unset token
+      ssh -o BatchMode=yes frontier-vps-admin 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO=sudo; $SUDO /usr/local/bin/archi pair'
+      ;;
+    status|pair)
+      ssh -o BatchMode=yes frontier-vps-admin "SUDO=''; [ \$(id -u) -eq 0 ] || SUDO=sudo; \$SUDO /usr/local/bin/archi ${sub}"
+      ;;
+    logs)
+      if [[ "${1:-}" == "-f" ]]; then
+        ssh -t frontier-vps-admin 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO=sudo; $SUDO /usr/local/bin/archi logs -f'
+      else
+        ssh -o BatchMode=yes frontier-vps-admin 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO=sudo; $SUDO /usr/local/bin/archi logs'
+      fi
+      ;;
+    off|stop)
+      ssh -o BatchMode=yes frontier-vps-admin 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO=sudo; $SUDO systemctl disable --now sapfir-architect.service sapfir-tg-proxy.service'
+      echo "$(t "Telegram-бот на сервере остановлен." "Telegram bot stopped on the server.")"
+      ;;
+    *)
+      echo "Usage: frontier telegram [setup [--dialog] | status | pair | logs [-f] | off]" >&2
       exit 2
       ;;
   esac
@@ -417,12 +508,14 @@ case "$cmd" in
     SSH_KEY="${FRONTIER_SSH_KEY:-}"
     CF_LOC=""
     VPS_TZ=""
+    REFRESH_HOST_KEY="${FRONTIER_REFRESH_HOST_KEY:-0}"
     while (( $# > 0 )); do
       case "$1" in
         --user) ADMIN_USER="${2:?Missing --user}"; shift 2 ;;
         --key) SSH_KEY="${2:?Missing --key}"; shift 2 ;;
         --country) CF_LOC="${2:?Missing --country}"; shift 2 ;;
         --tz) VPS_TZ="${2:?Missing --tz}"; shift 2 ;;
+        --refresh-host-key) REFRESH_HOST_KEY=1; shift ;;
         -*) echo "Unknown option: $1" >&2; exit 2 ;;
         *)
           if [[ -z "$VPS_IP" ]]; then VPS_IP="$1"
@@ -473,8 +566,35 @@ case "$cmd" in
       fi
     fi
 
-    # Verify key auth; if password-only server and interactive, offer one-step ssh-copy-id
-    if ! ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -- "${ADMIN_USER}@${VPS_IP}" true 2>/dev/null; then
+    if (( REFRESH_HOST_KEY == 1 )); then
+      ssh-keygen -R "$VPS_IP" -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1 || true
+      ssh-keygen -R "$VPS_IP" -f "$HOME/.frontier/known_hosts" >/dev/null 2>&1 || true
+    fi
+
+    # Verify key auth; handle OS-reinstall host-key rotation and password-only servers cleanly
+    SSH_PROBE_ERR=$(ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -- "${ADMIN_USER}@${VPS_IP}" true 2>&1) || SSH_PROBE_RC=$?
+    SSH_PROBE_RC="${SSH_PROBE_RC:-0}"
+    if (( SSH_PROBE_RC != 0 )) && printf '%s' "$SSH_PROBE_ERR" | grep -q "REMOTE HOST IDENTIFICATION HAS CHANGED"; then
+      if [[ -t 0 ]]; then
+        NEW_FP=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print $2; exit}' || echo "unknown")
+        echo "$(t "Хост-ключ сервера ${VPS_IP} изменился (обычно после переустановки ОС). Новый отпечаток Ed25519: ${NEW_FP}" "Host key for ${VPS_IP} changed (expected after an OS reinstall). New Ed25519 fingerprint: ${NEW_FP}")" >&2
+        read -r -p "$(t "Обновить сохранённый хост-ключ для ${VPS_IP}? [Y/n] " "Replace the saved host key for ${VPS_IP}? [Y/n] ")" hk_ans
+        if [[ -z "$hk_ans" || "$hk_ans" =~ ^[YyДд] ]]; then
+          REFRESH_HOST_KEY=1
+          ssh-keygen -R "$VPS_IP" -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1 || true
+          ssh-keygen -R "$VPS_IP" -f "$HOME/.frontier/known_hosts" >/dev/null 2>&1 || true
+          SSH_PROBE_RC=0
+          ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -- "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1 || SSH_PROBE_RC=$?
+        else
+          exit 3
+        fi
+      else
+        echo "Host key for ${VPS_IP} changed (re-run with --refresh-host-key after an OS reinstall)." >&2
+        exit 3
+      fi
+    fi
+
+    if (( SSH_PROBE_RC != 0 )); then
       if [[ -t 0 && -f "${SSH_KEY}.pub" ]] && command -v ssh-copy-id >/dev/null 2>&1; then
         echo "$(t "Ключ ещё не добавлен на сервер ${ADMIN_USER}@${VPS_IP}." "This SSH key is not on ${ADMIN_USER}@${VPS_IP} yet.")"
         read -r -p "$(t "Скопировать ключ на сервер сейчас (понадобится пароль сервера)? [Y/n] " "Copy the key to the server now (asks for server password once)? [Y/n] ")" copy_ans
@@ -509,10 +629,12 @@ case "$cmd" in
     update_target_env "FRONTIER_ADMIN_USER" "$ADMIN_USER"
     update_target_env "FRONTIER_SSH_KEY" "$SSH_KEY"
 
+    SETUP_EXTRA=()
+    [[ "${FRONTIER_NO_SHELL_RC:-0}" == "1" ]] && SETUP_EXTRA+=(--no-shell-rc)
     if [[ "$(uname -s)" == "Darwin" ]]; then
-      FRONTIER_ADMIN_USER="$ADMIN_USER" FRONTIER_SSH_KEY="$SSH_KEY" "$REPO_ROOT/mac/setup-mac.sh" "$VPS_IP" "$CF_LOC" "$VPS_TZ"
+      FRONTIER_REFRESH_HOST_KEY="$REFRESH_HOST_KEY" FRONTIER_ADMIN_USER="$ADMIN_USER" FRONTIER_SSH_KEY="$SSH_KEY" "$REPO_ROOT/mac/setup-mac.sh" "${SETUP_EXTRA[@]+"${SETUP_EXTRA[@]}"}" "$VPS_IP" "$CF_LOC" "$VPS_TZ"
     else
-      FRONTIER_ADMIN_USER="$ADMIN_USER" FRONTIER_SSH_KEY="$SSH_KEY" "$REPO_ROOT/linux/setup-linux-client.sh" "$VPS_IP" "$CF_LOC" "$VPS_TZ"
+      FRONTIER_REFRESH_HOST_KEY="$REFRESH_HOST_KEY" FRONTIER_ADMIN_USER="$ADMIN_USER" FRONTIER_SSH_KEY="$SSH_KEY" "$REPO_ROOT/linux/setup-linux-client.sh" "${SETUP_EXTRA[@]+"${SETUP_EXTRA[@]}"}" "$VPS_IP" "$CF_LOC" "$VPS_TZ"
     fi
 
     # Offer quarantine if local browser extensions or URL handlers are active
@@ -524,8 +646,38 @@ case "$cmd" in
       fi
     fi
 
+    # Finish sign-in and optional Telegram pairing right inside the same interactive flow
+    if [[ -t 0 ]] && ssh -o BatchMode=yes -o ConnectTimeout=5 frontier-vps true 2>/dev/null; then
+      if ! ssh -o BatchMode=yes -o ConnectTimeout=8 frontier-vps 'test -f /home/claude/.claude/.credentials.json || /usr/local/bin/claude auth status >/dev/null 2>&1' 2>/dev/null; then
+        echo ""
+        read -r -p "$(t "Войти в Claude Code на сервере сейчас (откроется изолированный браузер)? [Y/n] " "Sign in to Claude Code on the server now (opens the isolated browser)? [Y/n] ")" login_ans
+        if [[ -z "$login_ans" || "$login_ans" =~ ^[YyДд] ]]; then
+          "$(helper_bin frontier-shell)" --login || true
+        fi
+      fi
+      # Offer 1-Enter GitHub SSH key registration for the VPS's dedicated key (zero ForwardAgent exposure)
+      if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+        VPS_GH_PUB=$(ssh -o BatchMode=yes -o ConnectTimeout=6 frontier-vps 'cat /home/claude/.ssh/id_ed25519_github.pub' 2>/dev/null || true)
+        VPS_GH_KEY_BODY=$(printf '%s' "$VPS_GH_PUB" | awk '{print $2}')
+        if [[ -n "$VPS_GH_KEY_BODY" ]] && ! gh ssh-key list 2>/dev/null | grep -Fq "$VPS_GH_KEY_BODY"; then
+          echo ""
+          read -r -p "$(t "Добавить выделенный GitHub SSH-ключ сервера в ваш аккаунт GitHub (чтобы git push работал сразу)? [Y/n] " "Register the server's dedicated SSH key on GitHub (so git push works right away)? [Y/n] ")" gh_ans
+          if [[ -z "$gh_ans" || "$gh_ans" =~ ^[YyДд] ]]; then
+            printf '%s\n' "$VPS_GH_PUB" | gh ssh-key add - --title "frontier-vps (${CF_LOC})" 2>/dev/null || true
+          fi
+        fi
+      fi
+      if ! ssh -o BatchMode=yes -o ConnectTimeout=8 frontier-vps-admin 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO=sudo; $SUDO test -s /etc/architect-secrets/private/telegram-bot.token' 2>/dev/null; then
+        echo ""
+        read -r -p "$(t "Подключить Telegram-бота Архитектор сейчас? [y/N] " "Connect the optional Telegram Architect bot now? [y/N] ")" tg_ans
+        if [[ "$tg_ans" =~ ^[YyДд] ]]; then
+          telegram_cmd setup || true
+        fi
+      fi
+    fi
+
     echo ""
-    echo "$(t "Дальше: frontier login — войти в Claude Code на сервере. Затем: cc — открыть работу." "Next: run 'frontier login' to sign in on the server, then 'cc' to start working.")"
+    echo "$(t "Откройте новую вкладку терминала (или source ~/.zshrc) и работайте: claude / cc." "Open a new terminal tab (or source ~/.zshrc) and run 'claude' or 'cc' in any project folder.")"
     ;;
   on)
     if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -556,16 +708,16 @@ case "$cmd" in
     echo "$(t "Локальные службы Frontier остановлены. Сессии на сервере продолжают работать." "Local Frontier services stopped. Sessions on the server keep running.")"
     ;;
   shell|ssh)
-    exec "$(helper_bin cc)" "$@"
+    exec "$(helper_bin frontier-shell)" "$@"
     ;;
   status)
-    exec "$(helper_bin cc)" --status "$@"
+    exec "$(helper_bin frontier-shell)" --status "$@"
     ;;
   hygiene)
-    exec "$(helper_bin cc)" --hygiene
+    exec "$(helper_bin frontier-shell)" --hygiene
     ;;
   login)
-    exec "$(helper_bin cc)" --login
+    exec "$(helper_bin frontier-shell)" --login
     ;;
   browser)
     exec "$(helper_bin cc-auth-browser)" "${1:-https://claude.ai}"
@@ -574,10 +726,10 @@ case "$cmd" in
     sync_projects_cmd "$@"
     ;;
   preview)
-    exec "$(helper_bin cc)" --iphone-preview "${1:?Usage: frontier preview <port>}"
+    exec "$(helper_bin frontier-shell)" --iphone-preview "${1:?Usage: frontier preview <port>}"
     ;;
   reconnect)
-    exec "$(helper_bin cc)" --reconnect "$@"
+    exec "$(helper_bin frontier-shell)" --reconnect "$@"
     ;;
   push)
     PASTE_FLAG="--paste"
@@ -620,6 +772,33 @@ case "$cmd" in
   quarantine)
     exec "$(helper_bin cc-mac-quarantine.sh)" "${1:-status}"
     ;;
+  wrap)
+    sub_wrap="${1:-status}"
+    case "$sub_wrap" in
+      status)
+        if [[ "${FRONTIER_WRAP_CLAUDE:-0}" == "1" || "${FRONTIER_WRAP_CLAUDE:-0}" == "on" ]]; then
+          echo "FRONTIER_WRAP_CLAUDE=1 (interactive 'claude' routes to the Linux server; use FRONTIER_LOCAL=1 claude for local)"
+        else
+          echo "FRONTIER_WRAP_CLAUDE=0 (interactive 'claude' runs locally; run 'frontier wrap on' to route to the server)"
+        fi
+        ;;
+      on|1|true)
+        update_target_env "FRONTIER_WRAP_CLAUDE" "1"
+        echo "$(t "Перехват команды claude включён (для локального запуска: FRONTIER_LOCAL=1 claude)." "Transparent remote 'claude' wrapper enabled (use FRONTIER_LOCAL=1 claude for local).")"
+        ;;
+      off|0|false)
+        update_target_env "FRONTIER_WRAP_CLAUDE" "0"
+        echo "$(t "Перехват команды claude выключен." "Transparent remote 'claude' wrapper disabled.")"
+        ;;
+      *)
+        echo "Usage: frontier wrap [status|on|off]" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  telegram|bot)
+    telegram_cmd "$@"
+    ;;
   settings)
     SET_THEME=""
     SET_EFFORT=""
@@ -655,10 +834,13 @@ case "$cmd" in
 set -euo pipefail
 THEME="$1"; EFFORT="$2"; MODE="$3"; TUI="$4"
 SP="/home/claude/.claude/settings.json"
+[[ ! -L /home/claude && ! -L /home/claude/.claude && ! -L "$SP" ]] || { echo "Refused: symlink at $SP" >&2; exit 1; }
 chattr -i "$SP" 2>/dev/null || true
-python3 - "$SP" "$THEME" "$EFFORT" "$MODE" "$TUI" <<'PY'
+TMP_SP="$(mktemp /tmp/frontier-settings.XXXXXX)"
+trap 'rm -f "$TMP_SP"' EXIT
+python3 - "$SP" "$TMP_SP" "$THEME" "$EFFORT" "$MODE" "$TUI" <<'PY'
 import json, sys
-sp, theme, effort, mode, tui = sys.argv[1:6]
+sp, out_sp, theme, effort, mode, tui = sys.argv[1:7]
 d = json.load(open(sp, encoding="utf-8"))
 if theme:
     d["theme"] = theme
@@ -678,10 +860,9 @@ if mode:
     else:
         perms = d.setdefault("permissions", {})
         perms["defaultMode"] = mode
-open(sp, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+open(out_sp, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY
-chown root:claude "$SP"
-chmod 644 "$SP"
+install -m 644 -o root -g claude "$TMP_SP" "$SP"
 NEW_SHA=$(sha256sum "$SP" | awk '{print $1}')
 sed -i "s|^EXPECTED_SETTINGS_SHA256=.*|EXPECTED_SETTINGS_SHA256=\"${NEW_SHA}\"|" /etc/cc-hygiene/config.env
 chattr +i "$SP" 2>/dev/null || true
@@ -727,7 +908,19 @@ REMOTE_SETTINGS
       fi
       rm -f "$HOME/.local/share/applications/frontier.desktop"
     fi
-    rm -rf "$HOME/.frontier/bin" "$HOME/.frontier/docs" "$HOME/.frontier/completions" "$HOME/.frontier/cm-"* "$HOME/.frontier/mirrored-ports.json"
+    rm -rf "$HOME/.frontier/bin" "$HOME/.frontier/docs" "$HOME/.frontier/completions" "$HOME/.frontier/shell" "$HOME/.frontier/cm-"* "$HOME/.frontier/mirrored-ports.json"
+    for rc_file in "$HOME/.zshrc" "$HOME/.bashrc"; do
+      if [[ -f "$rc_file" ]] && grep -Fq "# >>> frontier >>>" "$rc_file" 2>/dev/null; then
+        python3 - "$rc_file" <<'PY'
+import re, sys
+p = sys.argv[1]
+text = open(p, encoding="utf-8").read()
+new = re.sub(r"\n?# >>> frontier >>>.*?# <<< frontier <<<\n?", "\n", text, flags=re.S)
+if new != text:
+    open(p, "w", encoding="utf-8").write(new.lstrip("\n"))
+PY
+      fi
+    done
     for cfg in "$HOME/.config/wezterm/wezterm.lua" "$HOME/.config/ghostty/config"; do
       if [[ -f "$cfg" ]] && grep -q 'managed-by: frontier' "$cfg" 2>/dev/null; then
         rm -f "$cfg"
@@ -823,13 +1016,19 @@ PY
         mutagen sync terminate "$s" 2>/dev/null || true
       done
     fi
-    for f in frontier cc cc-auth-browser cc-dictate cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-mac-quarantine.sh cc-mac-quarantine cc-port-watcher.py; do
+    if [[ -L "$HOME/.local/bin/cc" ]]; then
+      cc_target="$(readlink "$HOME/.local/bin/cc" 2>/dev/null || true)"
+      case "$cc_target" in
+        *frontier*|*mac/bin/cc) rm -f "$HOME/.local/bin/cc" ;;
+      esac
+    fi
+    for f in frontier frontier-shell cc-auth-browser cc-dictate cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-mac-quarantine.sh cc-mac-quarantine cc-port-watcher.py; do
       rm -f "$HOME/.local/bin/$f"
     done
     echo "$(t "Клиент Frontier удалён. Проекты и бэкапы не тронуты." "Frontier client removed. Projects and backups were left untouched.")"
     ;;
   version|--version|-v)
-    echo "frontier $(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo 'local')"
+    echo "frontier ${FRONTIER_VERSION} ($(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo 'local'))"
     ;;
   help|--help|-h)
     cat <<EOF
@@ -854,6 +1053,9 @@ $(t "Команды:" "Commands:")
   frontier ssh-key                    $(t "Показать и скопировать GitHub SSH-ключ сервера" "Print and copy the server GitHub SSH key")
   frontier reconnect [--force]        $(t "Переподнять туннель, мост и синхронизацию" "Reconnect tunnel, bridge and folder sync")
   frontier quarantine [status|on|off] $(t "Поставить на паузу или вернуть локальные плагины Claude" "Pause or restore local browser Claude channels")
+  frontier wrap [status|on|off]       $(t "Включить/выключить прозрачный запуск claude на сервере" "Toggle transparent remote 'claude' shell wrapper")
+  frontier telegram [setup|status|pair|logs|off]
+      $(t "Подключить или проверить Telegram-бота Архитектор" "Set up or manage the optional Telegram Architect bot")
   frontier settings [--theme|--effort|--mode|--tui|--rehash]
       $(t "Изменить защищённые настройки Claude Code на сервере" "Update locked Claude Code preferences on the server")
   frontier update                     $(t "Обновить сервер до проверенной CI версии (алиас: deploy)" "Deploy a CI-verified update to the server (alias: deploy)")
