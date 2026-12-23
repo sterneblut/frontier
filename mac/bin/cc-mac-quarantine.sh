@@ -220,7 +220,10 @@ try:
             by_orig[url_handler] = {"original": url_handler, "backup": dst_app, "kind": "dir"}
             print(f"Quarantined: {url_handler}")
         except OSError as exc:
-            print(f"WARN: skipped {url_handler}: {exc}", file=sys.stderr)
+            if getattr(exc, "errno", None) in (1, 13):
+                print("APP_MANAGEMENT_TCC: macOS App Management blocked moving Claude Code URL Handler.app (run 'frontier quarantine on' in Terminal)", file=sys.stderr)
+            else:
+                print(f"WARN: skipped {url_handler}: {exc}", file=sys.stderr)
 finally:
     save_map()
 PY

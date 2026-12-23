@@ -44,7 +44,7 @@ TARGET_ENV="$HOME/.frontier/target.env"
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
 
 VPS_IP="${1:-${CC_EXPECTED_IPV4:-}}"
-EXPECTED_CF_LOC="${2:-${CC_EXPECTED_CF_LOC:-VPS}}"
+EXPECTED_CF_LOC="${2:-${CC_EXPECTED_CF_LOC:-}}"
 EXPECTED_TZ="${3:-${CC_EXPECTED_TZ:-UTC}}"
 ADMIN_USER="${CLI_ADMIN_USER:-${FRONTIER_ADMIN_USER:-ubuntu}}"
 SSH_KEY="${CLI_SSH_KEY:-${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}}"
@@ -170,7 +170,7 @@ PY
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
 touch "$KNOWN_HOSTS" && chmod 600 "$KNOWN_HOSTS"
 if (( DRY_RUN == 0 )) && ([[ "${FRONTIER_REFRESH_HOST_KEY:-0}" == "1" ]] || ! ssh-keygen -F "$VPS_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1); then
-  SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null || true)
+  SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null | grep -E '^[^#[:space:]]+[[:space:]]+ssh-ed25519[[:space:]]+' || true)
   if [[ -n "$SCANNED_KEY" ]]; then
     ssh-keygen -R "$VPS_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1 || true
     printf '%s\n' "$SCANNED_KEY" >> "$KNOWN_HOSTS"
@@ -260,7 +260,7 @@ Wants=frontier-mac-bridge.service
 [Service]
 Type=simple
 Environment=PATH=${LAUNCH_PATH}
-ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -R /run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock -D 127.0.0.1:10880 frontier-vps
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o LogLevel=ERROR -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -R /run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock -D 127.0.0.1:10880 frontier-vps
 Restart=always
 RestartSec=3
 

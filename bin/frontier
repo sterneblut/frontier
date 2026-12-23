@@ -569,6 +569,12 @@ case "$cmd" in
     if (( REFRESH_HOST_KEY == 1 )); then
       ssh-keygen -R "$VPS_IP" -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1 || true
       ssh-keygen -R "$VPS_IP" -f "$HOME/.frontier/known_hosts" >/dev/null 2>&1 || true
+      mkdir -p "$HOME/.frontier" && chmod 700 "$HOME/.frontier"
+      touch "$HOME/.frontier/known_hosts" && chmod 600 "$HOME/.frontier/known_hosts"
+      SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null | grep -E '^[^#[:space:]]+[[:space:]]+ssh-ed25519[[:space:]]+' || true)
+      if [[ -n "$SCANNED_KEY" ]]; then
+        printf '%s\n' "$SCANNED_KEY" >> "$HOME/.frontier/known_hosts"
+      fi
     fi
 
     # Verify key auth; handle OS-reinstall host-key rotation and password-only servers cleanly

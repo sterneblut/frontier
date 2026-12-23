@@ -5,7 +5,8 @@
 set -euo pipefail
 
 export HF_HOME="${HF_HOME:-/opt/frontier/whisper-cache}"
-QA_PY="/home/claude/.local/share/cc-qa-venv/bin/python"
+QA_PY="/opt/frontier/qa-venv/bin/python"
+[[ -x "$QA_PY" ]] || QA_PY="/home/claude/.local/share/cc-qa-venv/bin/python"
 [[ -x "$QA_PY" ]] || QA_PY="python3"
 
 AUDIO=""

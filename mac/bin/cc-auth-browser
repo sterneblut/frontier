@@ -29,15 +29,16 @@ if [[ "${1:-}" != "--seed-profile-only" && -z "$EXPECTED_IP" ]]; then
 fi
 
 seed_profile_prefs() {
-  local dir="$1" accept_lang="$2"
+  local dir="$1" accept_lang="$2" socks_port="$3"
   mkdir -p "$dir/Default"
   chmod 700 "$dir" "$dir/Default"
-  python3 - "$dir" "$accept_lang" <<'PY'
+  python3 - "$dir" "$accept_lang" "$socks_port" <<'PY'
 import json, os, sys, tempfile
 from pathlib import Path
 
 prof = Path(sys.argv[1])
 accept_lang = sys.argv[2]
+socks_port = sys.argv[3]
 
 def merge_json(path: Path, updates) -> None:
     data = {}
@@ -66,8 +67,8 @@ def patch_prefs(d: dict) -> None:
         webrtc = {}
         d["webrtc"] = webrtc
     webrtc["ip_handling_policy"] = "disable_non_proxied_udp"
-    webrtc["multiple_routes_enabled"] = False
-    webrtc["nonproxied_udp_enabled"] = False
+    webrtc.pop("multiple_routes_enabled", None)
+    webrtc.pop("nonproxied_udp_enabled", None)
 
     intl = d.setdefault("intl", {})
     if not isinstance(intl, dict):
@@ -76,11 +77,30 @@ def patch_prefs(d: dict) -> None:
     intl["accept_languages"] = accept_lang
     intl["selected_languages"] = accept_lang
 
-    dns_pre = d.setdefault("dns_prefetching", {})
-    if not isinstance(dns_pre, dict):
-        dns_pre = {}
-        d["dns_prefetching"] = dns_pre
-    dns_pre["enabled"] = False
+    net = d.setdefault("net", {})
+    if not isinstance(net, dict):
+        net = {}
+        d["net"] = net
+    net["network_prediction_options"] = 2
+    d.pop("dns_prefetching", None)
+
+    d["proxy"] = {
+        "mode": "fixed_servers",
+        "server": f"socks5://127.0.0.1:{socks_port}",
+        "bypass_list": "<-loopback>",
+    }
+
+    profile_cfg = d.setdefault("profile", {})
+    if not isinstance(profile_cfg, dict):
+        profile_cfg = {}
+        d["profile"] = profile_cfg
+    content_vals = profile_cfg.setdefault("default_content_setting_values", {})
+    if not isinstance(content_vals, dict):
+        content_vals = {}
+        profile_cfg["default_content_setting_values"] = content_vals
+    content_vals["geolocation"] = 2
+    content_vals["media_stream_mic"] = 2
+    content_vals["media_stream_camera"] = 2
 
 def patch_local_state(d: dict) -> None:
     doh = d.setdefault("dns_over_https", {})
@@ -132,7 +152,7 @@ TARGET_URL="${1:-https://claude.ai}"
 SELF_TEST=0
 HEADLESS_AUDIT=0
 if [[ "$TARGET_URL" == "--seed-profile-only" ]]; then
-  seed_profile_prefs "$PROFILE_DIR" "$AUTH_ACCEPT_LANG"
+  seed_profile_prefs "$PROFILE_DIR" "$AUTH_ACCEPT_LANG" "$SOCKS_PORT"
   echo "AUTH_PROFILE_SEEDED_OK lang=${AUTH_LANG} accept=${AUTH_ACCEPT_LANG}"
   exit 0
 elif [[ "$TARGET_URL" == "--self-test" ]]; then
@@ -147,8 +167,8 @@ fi
 verify_socks() {
   local port="$1"
   local trace
-  trace=$(curl -fsS --max-time 6 --socks5-hostname "127.0.0.1:${port}" https://api.anthropic.com/cdn-cgi/trace 2>/dev/null \
-    || curl -fsS --max-time 6 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null \
+  trace=$(curl -fsS --max-time 3 --socks5-hostname "127.0.0.1:${port}" https://api.anthropic.com/cdn-cgi/trace 2>/dev/null \
+    || curl -fsS --max-time 3 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null \
     || true)
   if [[ -z "$trace" ]]; then
     echo "FAIL-CLOSED: SOCKS5 127.0.0.1:${port} is unreachable (tunnel down). Refusing to launch browser." >&2
@@ -173,7 +193,7 @@ if ! verify_socks "$SOCKS_PORT"; then
     elif [[ -x "$SCRIPT_DIR/frontier-shell" ]]; then
       "$SCRIPT_DIR/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
     elif [[ -x "$HOME/.local/bin/frontier-shell" ]]; then
-      "$SCRIPT_DIR/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
+      "$HOME/.local/bin/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
     fi
     sleep 2
     verify_socks "$SOCKS_PORT"
@@ -212,7 +232,8 @@ CHROME_FLAGS=(
   --webrtc-ip-handling-policy=disable_non_proxied_udp
   --lang="$AUTH_LANG"
   --accept-lang="$AUTH_ACCEPT_LANG"
-  "--disable-features=DnsOverHttps,AsyncDns,WebRtcHideLocalIpsWithMdns"
+  "--disable-features=DnsOverHttpsUpgrade,AsyncDns,MediaRouter"
+  "--enable-features=WebRtcHideLocalIpsWithMdns"
   --disable-quic
   --disable-extensions
   --disable-sync
@@ -221,9 +242,6 @@ CHROME_FLAGS=(
   --no-first-run
   --no-default-browser-check
 )
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  CHROME_FLAGS+=(-AppleLanguages "(${AUTH_LANG})")
-fi
 
 if (( HEADLESS_AUDIT == 1 )); then
   if curl -fsS --max-time 4 --socks5-hostname "127.0.0.1:${SOCKS_PORT}" "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1; then
@@ -231,21 +249,33 @@ if (( HEADLESS_AUDIT == 1 )); then
     exit 1
   fi
   AUDIT_PROF="$(mktemp -d "${TMPDIR:-/tmp}/frontier-auth-audit.XXXXXX")"
-  trap 'rm -rf "$AUDIT_PROF"' EXIT
-  seed_profile_prefs "$AUDIT_PROF" "$AUTH_ACCEPT_LANG"
+  PROBE_PID=""
+  cleanup_audit() {
+    [[ -n "$PROBE_PID" ]] && kill "$PROBE_PID" 2>/dev/null || true
+    [[ -n "$PROBE_PID" ]] && wait "$PROBE_PID" 2>/dev/null || true
+    rm -rf "$AUDIT_PROF"
+  }
+  trap cleanup_audit EXIT
+  seed_profile_prefs "$AUDIT_PROF" "$AUTH_ACCEPT_LANG" "$SOCKS_PORT"
   SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
   PROBE_PORT=$(( 19400 + (RANDOM % 500) ))
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" \
-    "timeout 18 python3 - ${PROBE_PORT}" <<'REMOTE_PROBE' >/dev/null 2>&1 &
+    "timeout 22 python3 - ${PROBE_PORT}" <<'REMOTE_PROBE' >/dev/null 2>&1 &
 import http.server, json, socketserver, sys
 port = int(sys.argv[1])
-HTML = """<!doctype html><meta charset="utf-8"><pre id="out">PENDING</pre><script>
+HTML = """<!doctype html><meta charset="utf-8"><title>PENDING</title><script>
 (async () => {
   const res = {
     language: navigator.language,
     languages: Array.from(navigator.languages || []),
     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    intlLocale: Intl.DateTimeFormat().resolvedOptions().locale,
+    dtLocale: Intl.DateTimeFormat().resolvedOptions().locale,
+    numLocale: Intl.NumberFormat().resolvedOptions().locale,
+    collLocale: Intl.Collator().resolvedOptions().locale,
+    relLocale: new Intl.RelativeTimeFormat().resolvedOptions().locale,
+    listLocale: new Intl.ListFormat().resolvedOptions().locale,
+    pluralLocale: new Intl.PluralRules().resolvedOptions().locale,
+    dateString: new Date().toString(),
     acceptLanguage: "",
     webrtcCandidates: [],
     ipv6Blocked: false,
@@ -255,7 +285,12 @@ HTML = """<!doctype html><meta charset="utf-8"><pre id="out">PENDING</pre><scrip
     res.acceptLanguage = h.acceptLanguage || "";
   } catch (e) { res.acceptLanguage = "ERR:" + e; }
   try {
-    const pc = new RTCPeerConnection({iceServers: [{urls: "stun:stun.cloudflare.com:3478"}]});
+    const pc = new RTCPeerConnection({
+      iceServers: [
+        {urls: "stun:stun.cloudflare.com:3478"},
+        {urls: "stun:stun.l.google.com:19302"},
+      ],
+    });
     pc.createDataChannel("p");
     pc.onicecandidate = (ev) => {
       if (ev.candidate && ev.candidate.candidate) res.webrtcCandidates.push(ev.candidate.candidate);
@@ -270,7 +305,7 @@ HTML = """<!doctype html><meta charset="utf-8"><pre id="out">PENDING</pre><scrip
     setTimeout(() => c.abort(), 2000);
     await fetch("https://[2606:4700:4700::1111]/cdn-cgi/trace", {mode: "no-cors", signal: c.signal});
   } catch (_) { res.ipv6Blocked = true; }
-  document.getElementById("out").textContent = JSON.stringify(res);
+  document.title = "FRONTIER_PROBE:" + JSON.stringify(res);
 })();
 </script>"""
 class H(http.server.BaseHTTPRequestHandler):
@@ -288,113 +323,257 @@ with S(("127.0.0.1", port), H) as srv:
     srv.serve_forever()
 REMOTE_PROBE
   PROBE_PID=$!
-  sleep 1.2
-  DOM_OUT=$(python3 - "$CHROME_BIN" "$AUDIT_PROF" "$EXPECTED_TZ" "$PROBE_PORT" "${CHROME_FLAGS[@]}" <<'PY'
-import os, subprocess, sys
-chrome, prof, tz, port = sys.argv[1:5]
-flags = sys.argv[5:]
-env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k not in ("LANGUAGE",)}
+
+  PROBE_READY=0
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 --socks5-hostname "127.0.0.1:${SOCKS_PORT}" "http://localhost:${PROBE_PORT}/headers" >/dev/null 2>&1; then
+      PROBE_READY=1
+      break
+    fi
+    sleep 0.15
+  done
+  if (( PROBE_READY == 0 )); then
+    echo "FAIL: remote probe HTTP server unreachable via SOCKS5 http://localhost:${PROBE_PORT}/headers" >&2
+    exit 1
+  fi
+
+  PROBE_JSON=$(python3 - "$CHROME_BIN" "$AUDIT_PROF" "$EXPECTED_TZ" "$PROBE_PORT" "$AUTH_LANG" "${CHROME_FLAGS[@]}" <<'PY'
+import json, os, platform, subprocess, sys, time, urllib.parse, urllib.request
+from pathlib import Path
+
+chrome, prof, tz, port, auth_lang = sys.argv[1:6]
+flags = sys.argv[6:]
+env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k != "LANGUAGE"}
 env["TZ"] = tz
 env["LANG"] = "en_US.UTF-8"
 env["LC_ALL"] = "en_US.UTF-8"
+
 cmd = [
     chrome,
     "--headless=new",
     "--disable-gpu",
     f"--user-data-dir={prof}",
-    "--virtual-time-budget=4500",
-    "--dump-dom",
+    "--remote-debugging-port=0",
+    "--no-startup-window",
     *flags,
-    "--",
-    f"http://127.0.0.1:{port}/",
 ]
-p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=22)
-sys.stdout.write(p.stdout)
-if p.returncode != 0:
-    sys.stderr.write(p.stderr)
-    sys.exit(p.returncode)
+if platform.system() == "Darwin":
+    # Pass ONLY -AppleLanguages (1 arg -> accepted by --headless=new) with --no-startup-window (0 bogus URL tabs)
+    cmd.extend(["-AppleLanguages", f"({auth_lang})"])
+
+proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+try:
+    port_file = Path(prof) / "DevToolsActivePort"
+    cdp_port = None
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            err = (proc.stderr.read() if proc.stderr else "").strip()
+            sys.exit(f"FAIL: headless Chrome exited early (rc={proc.returncode}): {err[-300:]}")
+        if port_file.is_file():
+            lines = port_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if lines and lines[0].strip().isdigit():
+                cdp_port = int(lines[0].strip())
+                break
+        time.sleep(0.1)
+    if cdp_port is None:
+        sys.exit("FAIL: headless Chrome did not write DevToolsActivePort")
+
+    # Opening http://localhost:<port>/ ALSO proves OAuth localhost callbacks route through VPS SOCKS5 (ATYP=0x03)
+    target_url = urllib.parse.quote(f"http://localhost:{port}/", safe="")
+    req = urllib.request.Request(f"http://127.0.0.1:{cdp_port}/json/new?{target_url}", method="PUT")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        resp.read()
+
+    probe_deadline = time.monotonic() + 12.0
+    while time.monotonic() < probe_deadline:
+        with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=3) as resp:
+            targets = json.loads(resp.read().decode("utf-8"))
+        for t in targets:
+            title = str(t.get("title") or "")
+            if title.startswith("FRONTIER_PROBE:"):
+                print(title[len("FRONTIER_PROBE:"):])
+                sys.exit(0)
+        time.sleep(0.2)
+    sys.exit("FAIL: headless browser audit timed out before JS probe finished")
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=2)
 PY
   )
-  kill "$PROBE_PID" 2>/dev/null || true
-  wait "$PROBE_PID" 2>/dev/null || true
-  python3 - "$DOM_OUT" "$EXPECTED_TZ" "$EXPECTED_LOC" "$AUTH_LANG" <<'PY'
+  python3 - "$PROBE_JSON" "$EXPECTED_TZ" "$EXPECTED_LOC" <<'PY'
 import html, json, re, sys
-dom, expected_tz, expected_loc, auth_lang = sys.argv[1:5]
-m = re.search(r'<pre id="out">(.*?)</pre>', dom, re.S)
-if not m:
-    sys.exit("FAIL: headless browser audit did not produce probe output")
-raw = html.unescape(m.group(1)).strip()
-if raw == "PENDING":
-    sys.exit("FAIL: headless browser audit timed out before JS probe finished")
-res = json.loads(raw)
+
+res = json.loads(html.unescape(sys.argv[1]))
+expected_tz, expected_loc = sys.argv[2:4]
 cands = res.get("webrtcCandidates") or []
 leaked_ips = []
 for c in cands:
     if " typ srflx " in c or " typ host " in c or " typ prflx " in c:
         if ".local" not in c:
             leaked_ips.append(c)
+
 errors = []
 if res.get("timeZone") != expected_tz:
     errors.append(f"timeZone={res.get('timeZone')} != {expected_tz}")
+
+ru_rx = re.compile(r"(^|[,;\s_-])ru($|[,;\s_-])", re.I)
 if expected_loc != "RU":
-    if str(res.get("language") or "").lower().startswith("ru"):
-        errors.append(f"navigator.language leaked {res.get('language')}")
-    if any(str(x).lower().startswith("ru") for x in (res.get("languages") or [])):
-        errors.append(f"navigator.languages leaked {res.get('languages')}")
-    if re.search(r"(^|[,;\s])ru([_-]|$)", str(res.get("acceptLanguage") or ""), re.I):
-        errors.append(f"Accept-Language leaked {res.get('acceptLanguage')}")
-    if str(res.get("intlLocale") or "").lower().startswith("ru"):
-        errors.append(f"Intl locale leaked {res.get('intlLocale')}")
+    for field in ("language", "acceptLanguage", "dtLocale", "numLocale", "collLocale", "relLocale", "listLocale", "pluralLocale"):
+        val = str(res.get(field) or "")
+        if ru_rx.search(val):
+            errors.append(f"{field} leaked {val!r}")
+    for entry in (res.get("languages") or []):
+        if ru_rx.search(str(entry or "")):
+            errors.append(f"navigator.languages leaked {entry!r}")
+    date_str = str(res.get("dateString") or "")
+    if re.search(r"[\u0400-\u04FF]", date_str):
+        errors.append(f"Date.toString() leaked Cyrillic locale: {date_str!r}")
+
 if leaked_ips:
     errors.append(f"WebRTC leaked candidates: {leaked_ips}")
 if not res.get("ipv6Blocked"):
     errors.append("IPv6 fetch inside browser was not blocked")
+
 if errors:
     sys.exit("FAIL: headless browser leak audit failed: " + "; ".join(errors))
+
 print(
     f"AUTH_BROWSER_LEAK_AUDIT_OK lang={res.get('language')} "
     f"accept={res.get('acceptLanguage')} tz={res.get('timeZone')} "
-    f"intl={res.get('intlLocale')} webrtc_leaks=0 ipv6=blocked"
+    f"dt={res.get('dtLocale')} num={res.get('numLocale')} "
+    f"webrtc_leaks=0 ipv6=blocked oauth_localhost_socks5=ok"
 )
 PY
   exit 0
 fi
 
-seed_profile_prefs "$PROFILE_DIR" "$AUTH_ACCEPT_LANG"
-
-EGRESS_SIG="${EXPECTED_IP}|${EXPECTED_TZ}|${SOCKS_PORT}|${AUTH_LANG}"
+EGRESS_SIG="${EXPECTED_IP}|${EXPECTED_LOC}|${EXPECTED_TZ}|${SOCKS_PORT}|${AUTH_LANG}|${AUTH_ACCEPT_LANG}"
 EGRESS_FILE="${PROFILE_DIR}/.frontier-egress"
-if python3 - "$PROFILE_DIR" <<'PY'
-import shlex, subprocess, sys
-needle = f"--user-data-dir={sys.argv[1]}"
-out = subprocess.check_output(["ps", "-axo", "args="], text=True, errors="ignore")
-for line in out.splitlines():
-    if needle not in line:
+
+# Check SingletonLock AND live process table BEFORE touching Preferences/Local State on disk
+set +e
+python3 - "$PROFILE_DIR" "$SOCKS_PORT" "$EGRESS_FILE" "$EGRESS_SIG" <<'PY'
+import os, re, shlex, subprocess, sys
+from pathlib import Path
+
+prof = Path(sys.argv[1])
+socks_port = sys.argv[2]
+egress_file = Path(sys.argv[3])
+expected_sig = sys.argv[4]
+
+ps_out = subprocess.check_output(["ps", "-axo", "pid=,args="], text=True, errors="ignore")
+procs: dict[int, str] = {}
+for line in ps_out.splitlines():
+    m = re.match(r"\s*(\d+)\s+(.*)", line)
+    if m:
+        procs[int(m.group(1))] = m.group(2)
+
+matched_cmds: list[str] = []
+lock = prof / "SingletonLock"
+if lock.is_symlink():
+    try:
+        target = os.readlink(lock)
+        m_pid = re.search(r"-(\d+)$", target)
+        if m_pid:
+            pid = int(m_pid.group(1))
+            if pid in procs:
+                matched_cmds.append(procs[pid])
+    except OSError:
+        pass
+
+needle = f"--user-data-dir={prof}"
+for cmdline in procs.values():
+    if needle not in cmdline:
         continue
     try:
-        toks = shlex.split(line)
+        toks = shlex.split(cmdline)
     except ValueError:
-        toks = line.split()
-    if needle in toks:
-        sys.exit(0)
-sys.exit(1)
-PY
-then
-  PREV_SIG="$(cat "$EGRESS_FILE" 2>/dev/null || true)"
-  if [[ "$PREV_SIG" != "$EGRESS_SIG" ]]; then
-    echo "FAIL-CLOSED: isolated auth browser is already running with missing or stale egress (${PREV_SIG:-UNKNOWN} != ${EGRESS_SIG}). Close that browser window first." >&2
-    exit 77
-  fi
-fi
-TMP_EG="$(mktemp "${PROFILE_DIR}/.frontier-egress.XXXXXX")"
-printf '%s\n' "$EGRESS_SIG" > "$TMP_EG"
-chmod 600 "$TMP_EG"
-mv -f "$TMP_EG" "$EGRESS_FILE"
+        toks = cmdline.split()
+    if needle in toks and cmdline not in matched_cmds:
+        matched_cmds.append(cmdline)
 
-nohup env \
-  -u LC_ALL -u LC_CTYPE -u LC_MESSAGES -u LC_TIME -u LC_NUMERIC -u LC_MONETARY -u LC_COLLATE -u LANGUAGE \
-  TZ="$EXPECTED_TZ" LANG="en_US.UTF-8" LC_ALL="en_US.UTF-8" \
-  "$CHROME_BIN" \
-  --user-data-dir="$PROFILE_DIR" \
-  "${CHROME_FLAGS[@]}" \
-  -- "$TARGET_URL" >/dev/null 2>&1 &
+if not matched_cmds:
+    sys.exit(0)  # Not running
+
+req_proxy = f"--proxy-server=socks5://127.0.0.1:{socks_port}"
+has_safe_flags = any(req_proxy in c and "--host-resolver-rules=" in c for c in matched_cmds)
+prev_sig = egress_file.read_text(encoding="utf-8", errors="ignore").strip() if egress_file.is_file() else ""
+if not has_safe_flags or prev_sig != expected_sig:
+    sys.stderr.write(
+        "FAIL-CLOSED: isolated auth browser is already running with missing or stale egress/proxy flags "
+        f"(sig={prev_sig or 'UNKNOWN'} != {expected_sig}, proxy_flags_ok={has_safe_flags}). "
+        "Close that browser window first.\n"
+    )
+    sys.exit(77)
+
+sys.exit(10)  # Running and verified safe
+PY
+RUNNING_RC=$?
+set -e
+
+if (( RUNNING_RC == 77 )); then
+  exit 77
+fi
+
+PROFILE_ALREADY_RUNNING=0
+if (( RUNNING_RC == 10 )); then
+  PROFILE_ALREADY_RUNNING=1
+else
+  seed_profile_prefs "$PROFILE_DIR" "$AUTH_ACCEPT_LANG" "$SOCKS_PORT"
+  TMP_EG="$(mktemp "${PROFILE_DIR}/.frontier-egress.XXXXXX")"
+  printf '%s\n' "$EGRESS_SIG" > "$TMP_EG"
+  chmod 600 "$TMP_EG"
+  mv -f "$TMP_EG" "$EGRESS_FILE"
+fi
+
+# Launch with clean environment (all LC_* and LANGUAGE scrubbed)
+# On macOS, Phase 1 starts --no-startup-window with -AppleLanguages/-AppleLocale so Cocoa sets the
+# ICU/Intl locale cleanly without Chromium opening a bogus http://(en-us)/ tab, then Phase 2 opens TARGET_URL.
+python3 - "$CHROME_BIN" "$PROFILE_DIR" "$EXPECTED_TZ" "$AUTH_LANG" "$TARGET_URL" "$PROFILE_ALREADY_RUNNING" "${CHROME_FLAGS[@]}" <<'PY'
+import os, platform, subprocess, sys, time
+from pathlib import Path
+
+chrome, prof_s, tz, auth_lang, target_url, already_s = sys.argv[1:7]
+flags = sys.argv[7:]
+prof = Path(prof_s)
+already_running = (already_s == "1")
+
+env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k != "LANGUAGE"}
+env["TZ"] = tz
+env["LANG"] = "en_US.UTF-8"
+env["LC_ALL"] = "en_US.UTF-8"
+
+if platform.system() == "Darwin" and not already_running:
+    phase1_cmd = [
+        chrome,
+        f"--user-data-dir={prof_s}",
+        *flags,
+        "--no-startup-window",
+        "-AppleLanguages", f"({auth_lang})",
+    ]
+    p1 = subprocess.Popen(phase1_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    lock_file = prof / "SingletonLock"
+    sock_file = prof / "SingletonSocket"
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        if p1.poll() is not None:
+            break
+        if lock_file.is_symlink() or sock_file.exists():
+            time.sleep(0.2)
+            break
+        time.sleep(0.05)
+
+phase2_cmd = [
+    chrome,
+    f"--user-data-dir={prof_s}",
+    *flags,
+    "--",
+    target_url,
+]
+subprocess.Popen(phase2_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+PY

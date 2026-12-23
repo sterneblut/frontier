@@ -27,6 +27,7 @@ struct FrontierStatus: Codable {
     var quarantineActive: Bool
     var mirroredPorts: [Int]
     var vpsAgentsCount: Int
+    var claudeProcesses: Int?
     var tmuxSessions: [String]?
     var architectState: String?
     var tgProxyState: String?
@@ -150,6 +151,30 @@ func isRu() -> Bool {
 
 func tr(_ ru: String, _ en: String) -> String {
     return isRu() ? ru : en
+}
+
+func localizeSyncStatus(_ raw: String) -> String {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let low = s.lowercased()
+    if low.contains("[conflict]") || low.contains("conflict") {
+        return tr("Конфликт файлов", "Sync conflict")
+    }
+    if low.contains("watching") {
+        return tr("Синк активен", "Sync active")
+    }
+    if low.contains("scanning") || low.contains("staging") || low.contains("reconcil") || low.contains("saving") {
+        return tr("Синхронизация…", "Syncing…")
+    }
+    if low.contains("stopped") || low.contains("paused") {
+        return tr("Синк остановлен", "Sync stopped")
+    }
+    if low.contains("disconnected") || low.contains("connecting") || low.contains("halted") {
+        return tr("Синк переподключается", "Sync reconnecting")
+    }
+    if low.contains("no synced") || low.contains("not configured") || s.isEmpty || s == "—" {
+        return tr("Папки не подключены", "No synced folders")
+    }
+    return s
 }
 
 func shellQuote(_ s: String) -> String {
@@ -429,6 +454,7 @@ if CommandLine.arguments.contains("--cli-status") {
 
 class StatusDropOverlayView: NSView {
     var onFilesDropped: (([URL]) -> Void)?
+    weak var highlightButton: NSStatusBarButton?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -449,10 +475,20 @@ class StatusDropOverlayView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        highlightButton?.highlight(true)
         return .copy
     }
 
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        highlightButton?.highlight(false)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        highlightButton?.highlight(false)
+    }
+
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        highlightButton?.highlight(false)
         let pb = sender.draggingPasteboard
         let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         guard let urls = pb.readObjects(forClasses: [NSURL.self], options: opts) as? [URL], !urls.isEmpty else {
@@ -581,6 +617,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         if let btn = statusItem.button {
             let dropView = StatusDropOverlayView(frame: btn.bounds)
             dropView.autoresizingMask = [.width, .height]
+            dropView.highlightButton = btn
             dropView.onFilesDropped = { [weak self] urls in
                 self?.handleDroppedFiles(urls)
             }
@@ -681,27 +718,45 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             let secs = max(0, Int(Date().timeIntervalSince(start)))
             btn.image = symbolImage("waveform.circle.fill", tinted: .systemRed)
             btn.title = String(format: " %d:%02d", secs / 60, secs % 60)
+            let label = tr("Frontier: идёт запись голоса", "Frontier: recording voice")
+            btn.toolTip = label
+            btn.setAccessibilityLabel(label)
             return
         }
         if isTranscribing {
             btn.image = symbolImage("ellipsis.circle")
-            btn.title = " Whisper…"
+            btn.title = " …"
+            let label = tr("Frontier: распознавание речи", "Frontier: transcribing speech")
+            btn.toolTip = label
+            btn.setAccessibilityLabel(label)
             return
         }
         if let st = latest {
             if st.online && st.hygieneOk {
                 btn.image = symbolImage("terminal.fill")
                 btn.title = " \(st.targetLoc)"
+                let rtt = st.rttMs.map { " · \($0) \(tr("мс", "ms"))" } ?? ""
+                let label = "Frontier (\(st.targetLoc)\(rtt))"
+                btn.toolTip = label
+                btn.setAccessibilityLabel(label)
             } else if st.online {
                 btn.image = symbolImage("exclamationmark.triangle.fill")
                 btn.title = " \(st.targetLoc)"
+                let label = tr("Frontier: проверьте IP сервера", "Frontier: check server IP")
+                btn.toolTip = label
+                btn.setAccessibilityLabel(label)
             } else {
                 btn.image = symbolImage("bolt.slash")
                 btn.title = " \(st.targetLoc)"
+                let label = tr("Frontier: нет связи с сервером", "Frontier: server unreachable")
+                btn.toolTip = label
+                btn.setAccessibilityLabel(label)
             }
         } else {
             btn.image = symbolImage("terminal")
             btn.title = ""
+            btn.toolTip = "Frontier"
+            btn.setAccessibilityLabel("Frontier")
         }
     }
 
@@ -731,9 +786,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         lastChangeCount = current
 
         // Mirror image copies (screenshots, CleanShot, browser "Copy Image") while NEVER uploading
-        // plain text, passwords, or Finder file URLs: require .png/.tiff ahead of .string (or no .string).
+        // concealed/transient password-manager items, plain text, or Finder file URLs.
         let types = pb.types ?? []
-        if types.contains(.fileURL) {
+        let sensitiveTypes: Set<NSPasteboard.PasteboardType> = [
+            NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
+            NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
+            NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"),
+        ]
+        if types.contains(.fileURL) || types.contains(where: { sensitiveTypes.contains($0) }) {
             return
         }
         let imgIdx = types.firstIndex(where: { $0 == .png || $0 == .tiff })
@@ -809,27 +869,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         let menu = NSMenu()
         menu.delegate = self
 
-        // Status header (compact, 2 lines max)
+        // Status header (compact, pure single-language, zero internal jargon)
         if let st = status {
             let rttText = st.rttMs.map { "\($0) \(tr("мс", "ms"))" } ?? "—"
-            let diskText = st.diskFreeGb.map { String(format: " · %.0f %@", $0, tr("ГБ", "GB")) } ?? ""
+            let diskText = st.diskFreeGb.map { String(format: " · %.0f %@", $0, tr("ГБ своб.", "GB free")) } ?? ""
             let stateText = st.online
                 ? "\(st.targetLoc) · \(rttText)\(diskText)"
-                : "\(st.targetLoc) · \(tr("Нет связи", "Offline"))"
+                : tr("Сервер не отвечает", "Server unreachable")
             addDisabled(menu, stateText)
 
-            let hygPart = st.hygieneOk ? tr("Гигиена OK", "Hygiene OK") : tr("Проверить гигиену", "Check hygiene")
-            let qPart = st.quarantineActive ? tr("Карантин вкл", "Quarantine on") : tr("Карантин выкл", "Quarantine off")
-            addDisabled(menu, "\(hygPart) · \(qPart) · \(st.mutagenStatus)")
+            let ipPart = !st.online
+                ? st.targetIp
+                : (st.hygieneOk ? tr("Один IP", "Single IP") : tr("Проверьте IP", "Check server IP"))
+            let syncPart = localizeSyncStatus(st.mutagenStatus)
+            addDisabled(menu, "\(ipPart) · \(syncPart)")
         } else {
-            addDisabled(menu, tr("Подключение к серверу…", "Connecting to server…"))
+            addDisabled(menu, tr("Подключение к серверу…", "Connecting…"))
         }
 
         menu.addItem(NSMenuItem.separator())
 
         // Active recording banner if dictating
         if recordingStart != nil {
-            menu.addItem(makeItem(tr("Остановить запись и вставить", "Stop Dictation & Paste"), action: #selector(toggleVoiceDictation)))
+            menu.addItem(makeItem(tr("Остановить запись и вставить", "Stop Recording & Paste"), action: #selector(toggleVoiceDictation)))
             menu.addItem(NSMenuItem.separator())
         }
 
@@ -842,7 +904,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         let hasCursor = resolveCursorCLI() != nil
         for proj in projects {
             let sub = NSMenu()
-            let tItem = makeItem(tr("Открыть Claude Code", "Open Claude Code"), action: #selector(openProjectTerminal(_:)))
+            let tItem = makeItem(tr("Открыть в терминале", "Open in Terminal"), action: #selector(openProjectTerminal(_:)))
             tItem.representedObject = proj.local
             sub.addItem(tItem)
 
@@ -865,7 +927,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             sub.addItem(fItem)
 
             sub.addItem(NSMenuItem.separator())
-            let rmItem = makeItem(tr("Остановить синхронизацию", "Stop Syncing"), action: #selector(removeProjectSync(_:)))
+            let rmItem = makeItem(tr("Отключить синхронизацию", "Stop Syncing"), action: #selector(removeProjectSync(_:)))
             rmItem.representedObject = proj.name
             sub.addItem(rmItem)
 
@@ -876,7 +938,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         if !projects.isEmpty {
             projMenu.addItem(NSMenuItem.separator())
         }
-        projMenu.addItem(makeItem(tr("Добавить папку проекта…", "Add Project Folder…"), action: #selector(addProjectFolder)))
+        projMenu.addItem(makeItem(tr("Добавить папку…", "Add Folder…"), action: #selector(addProjectFolder)))
         let projTitle = projects.isEmpty
             ? tr("Проекты", "Projects")
             : "\(tr("Проекты", "Projects")) (\(projects.count))"
@@ -892,7 +954,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 openItem.tag = port
                 portsMenu.addItem(openItem)
 
-                let qrItem = makeItem(tr("Показать :\(port) на телефоне (QR)…", "Phone Preview :\(port) (QR)…"), action: #selector(showPortQRPopover(_:)))
+                let qrItem = makeItem(tr("Открыть :\(port) на телефоне (QR)…", "Phone Preview :\(port) (QR)…"), action: #selector(showPortQRPopover(_:)))
                 qrItem.tag = port
                 portsMenu.addItem(qrItem)
             }
@@ -920,53 +982,63 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
         menu.addItem(NSMenuItem.separator())
 
-        // 5. Dictate to Claude
+        // 5. Voice input (native AppKit right-aligned shortcut)
         let voiceTitle = recordingStart != nil
-            ? tr("Остановить диктовку (⌃⌥D)", "Stop Dictation (⌃⌥D)")
-            : tr("Надиктовать в Claude (⌃⌥D)", "Dictate to Claude (⌃⌥D)")
-        menu.addItem(makeItem(voiceTitle, action: #selector(toggleVoiceDictation)))
+            ? tr("Остановить запись", "Stop Recording")
+            : tr("Голосовой ввод", "Voice Input")
+        let voiceItem = makeItem(voiceTitle, action: #selector(toggleVoiceDictation))
+        voiceItem.keyEquivalent = "d"
+        voiceItem.keyEquivalentModifierMask = [.control, .option]
+        menu.addItem(voiceItem)
 
-        // 6. Isolated Anthropic browser
-        menu.addItem(makeItem(tr("Браузер Anthropic", "Anthropic Browser"), action: #selector(openAuthBrowser)))
+        // 6. Isolated Anthropic sign-in browser
+        menu.addItem(makeItem(tr("Открыть claude.ai", "Open claude.ai"), action: #selector(openAuthBrowser)))
 
-        // 7. Safety & Settings submenu (keeps top-level menu uncluttered)
+        // 7. Settings submenu
         let settingsMenu = NSMenu()
 
-        let qItem = makeItem(tr("Карантин Mac (пауза плагинов Claude)", "Mac Quarantine (Pause Local Claude)"), action: #selector(toggleMacQuarantine))
+        let qItem = makeItem(tr("Пауза локальных расширений Claude", "Pause Local Claude Plugins"), action: #selector(toggleMacQuarantine))
         qItem.state = (status?.quarantineActive ?? false) ? .on : .off
         settingsMenu.addItem(qItem)
 
-        let autoImg = makeItem(tr("Авто-передача скриншотов на сервер", "Auto-Mirror Screenshots"), action: #selector(toggleAutoScreenshots))
+        let autoImg = makeItem(tr("Скриншоты из буфера на сервер", "Mirror Clipboard Screenshots"), action: #selector(toggleAutoScreenshots))
         autoImg.state = prefs.autoMirrorScreenshots ? .on : .off
         settingsMenu.addItem(autoImg)
 
-        let hkItem = makeItem(tr("Глобальные хоткеи (⌃⌥V · ⌃⌥D)", "Global Hotkeys (⌃⌥V · ⌃⌥D)"), action: #selector(toggleGlobalHotKeys))
+        let hkItem = makeItem(tr("Горячие клавиши", "Keyboard Shortcuts"), action: #selector(toggleGlobalHotKeys))
         hkItem.state = prefs.globalHotkeysEnabled ? .on : .off
         settingsMenu.addItem(hkItem)
 
         settingsMenu.addItem(NSMenuItem.separator())
-        settingsMenu.addItem(makeItem(tr("Умная вставка в сессию (⌃⌥V)", "Smart-Paste to Session (⌃⌥V)"), action: #selector(smartPasteToVPS)))
-        settingsMenu.addItem(makeItem(tr("Вход через Mosh (UDP)", "Connect via Mosh (UDP)"), action: #selector(openMoshTerminal)))
+        let pasteItem = makeItem(tr("Вставить файл или скриншот", "Paste File or Screenshot"), action: #selector(smartPasteToVPS))
+        pasteItem.keyEquivalent = "v"
+        pasteItem.keyEquivalentModifierMask = [.control, .option]
+        settingsMenu.addItem(pasteItem)
+
+        settingsMenu.addItem(makeItem(tr("Подключиться через Mosh", "Connect via Mosh"), action: #selector(openMoshTerminal)))
         settingsMenu.addItem(makeItem(tr("Открыть в VS Code", "Open in VS Code"), action: #selector(openVSCode)))
         if hasCursor {
             settingsMenu.addItem(makeItem(tr("Открыть в Cursor", "Open in Cursor"), action: #selector(openCursor)))
         }
 
         settingsMenu.addItem(NSMenuItem.separator())
-        settingsMenu.addItem(makeItem(tr("Проверить гигиену", "Check Hygiene"), action: #selector(runHygieneCheck)))
-        settingsMenu.addItem(makeItem(tr("Переподключить туннель", "Reconnect Tunnel"), action: #selector(forceReconnect)))
-        settingsMenu.addItem(makeItem(tr("Сделать бэкап транскриптов", "Back Up Transcripts"), action: #selector(runBackup)))
-        settingsMenu.addItem(makeItem(tr("Скопировать GitHub-ключ сервера", "Copy Server GitHub Key"), action: #selector(copyVpsGitHubKey)))
-        settingsMenu.addItem(makeItem(tr("Открыть памятку (PDF)", "Open 1-Page Guide (PDF)"), action: #selector(openCheatSheet)))
+        settingsMenu.addItem(makeItem(tr("Проверить соединение и IP", "Verify Connection & IP"), action: #selector(runHygieneCheck)))
+        settingsMenu.addItem(makeItem(tr("Переподключить", "Reconnect"), action: #selector(forceReconnect)))
+        settingsMenu.addItem(makeItem(tr("Сохранить копию переписок", "Back Up Chats"), action: #selector(runBackup)))
+        settingsMenu.addItem(makeItem(tr("Скопировать SSH-ключ для GitHub", "Copy GitHub SSH Key"), action: #selector(copyVpsGitHubKey)))
+        settingsMenu.addItem(makeItem(tr("Памятка (PDF)", "Quick Guide (PDF)"), action: #selector(openCheatSheet)))
 
-        let settingsParent = NSMenuItem(title: tr("Безопасность и настройки", "Safety & Settings"), action: nil, keyEquivalent: "")
+        let settingsParent = NSMenuItem(title: tr("Настройки", "Settings"), action: nil, keyEquivalent: "")
         settingsParent.submenu = settingsMenu
         menu.addItem(settingsParent)
 
         menu.addItem(NSMenuItem.separator())
 
         // 8. Quit
-        menu.addItem(makeItem(tr("Выйти из Frontier", "Quit Frontier"), action: #selector(quitApp)))
+        let quitItem = makeItem(tr("Выйти", "Quit Frontier"), action: #selector(quitApp))
+        quitItem.keyEquivalent = "q"
+        quitItem.keyEquivalentModifierMask = [.command]
+        menu.addItem(quitItem)
 
         statusItem.menu = menu
     }
@@ -1004,14 +1076,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
 
         let center = UNUserNotificationCenter.current()
+        let postNative = {
+            let content = UNMutableNotificationContent()
+            content.title = cleanTitle
+            content.body = cleanBody
+            let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+            center.add(req) { err in
+                if err != nil {
+                    fallbackAppleScript()
+                }
+            }
+        }
         center.getNotificationSettings { settings in
             if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
-                let content = UNMutableNotificationContent()
-                content.title = cleanTitle
-                content.body = cleanBody
-                let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-                center.add(req) { err in
-                    if err != nil {
+                postNative()
+            } else if settings.authorizationStatus == .notDetermined {
+                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted {
+                        postNative()
+                    } else {
                         fallbackAppleScript()
                     }
                 }
@@ -1156,15 +1239,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         let currentlyActive = latest?.quarantineActive ?? false
         let action = currentlyActive ? "off" : "on"
         DispatchQueue.global(qos: .userInitiated).async {
-            let (rc, _) = runProcess(resolveHelper("cc-mac-quarantine.sh"), args: [action], timeoutSec: 15.0)
+            let (rc, out) = runProcess(resolveHelper("cc-mac-quarantine.sh"), args: [action], timeoutSec: 15.0)
             self.manualRefresh()
-            if rc == 0 {
+            if out.contains("APP_MANAGEMENT_TCC") {
+                self.notify("Frontier", tr("macOS не дала перенести URL Handler — выполните в терминале: frontier quarantine on", "macOS blocked moving URL Handler — run in Terminal: frontier quarantine on"))
+            } else if rc == 0 {
                 let msg = currentlyActive
-                    ? tr("Карантин выключен — локальные плагины восстановлены", "Quarantine off — local browser plugins restored")
-                    : tr("Карантин включён — локальные каналы Claude на паузе", "Quarantine on — local Claude channels paused")
+                    ? tr("Локальные расширения Claude возвращены", "Local Claude plugins restored")
+                    : tr("Локальные расширения Claude поставлены на паузу", "Local Claude plugins paused")
                 self.notify("Frontier", msg)
             } else {
-                self.notify("Frontier", tr("Не удалось переключить карантин", "Could not toggle Mac quarantine"))
+                self.notify("Frontier", tr("Не удалось переключить локальные расширения", "Could not toggle local Claude plugins"))
             }
         }
     }
@@ -1428,7 +1513,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
-    @objc func openAuthBrowser() { DispatchQueue.global().async { _ = runProcess(resolveHelper("cc-auth-browser"), args: ["https://claude.ai"], timeoutSec: 10.0) } }
+    @objc func openAuthBrowser() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (rc, out) = runProcess(resolveHelper("cc-auth-browser"), args: ["https://claude.ai"], timeoutSec: 25.0)
+            if rc != 0 {
+                let reason = out.split(separator: "\n").last.map(String.init) ?? tr("Туннель недоступен", "Tunnel unavailable")
+                self.notify("Frontier", reason)
+            }
+        }
+    }
 
     @objc func openCheatSheet() {
         DispatchQueue.global().async {
@@ -1468,7 +1561,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     @objc func runHygieneCheck() {
         DispatchQueue.global().async {
             let (rc, out) = runProcess(resolveHelper("frontier-shell"), args: ["--hygiene"], timeoutSec: 12.0)
-            self.notify("cc-hygiene", rc == 0 ? out : "CHECK: \(out.prefix(120))")
+            let msg = rc == 0
+                ? tr("Соединение и IP в порядке", "Connection and IP verified")
+                : "\(tr("Проверка не прошла", "Check failed")): \(out.prefix(120))"
+            self.notify("Frontier", msg)
             self.manualRefresh()
         }
     }
@@ -1476,8 +1572,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     @objc func runBackup() {
         DispatchQueue.global().async {
             let (rc, _) = runProcess(resolveHelper("cc-backup-logs"), args: ["frontier-vps"], timeoutSec: 60.0)
-            self.notify("Frontier Backup", rc == 0 ? tr("Зашифрованный бэкап сохранён", "Encrypted backup saved") : tr("Ошибка бэкапа", "Backup failed"))
+            self.notify("Frontier", rc == 0 ? tr("Копия переписок сохранена", "Chat backup saved") : tr("Не удалось сохранить копию", "Backup failed"))
         }
+    }
+}
+
+if let bid = Bundle.main.bundleIdentifier {
+    let myPid = ProcessInfo.processInfo.processIdentifier
+    if NSRunningApplication.runningApplications(withBundleIdentifier: bid).contains(where: { $0.processIdentifier != myPid }) {
+        exit(0)
     }
 }
 

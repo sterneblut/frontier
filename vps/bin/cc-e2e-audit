@@ -8,7 +8,8 @@
 set -euo pipefail
 
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-/opt/frontier/playwright-browsers}"
-QA_PY="/home/claude/.local/share/cc-qa-venv/bin/python"
+QA_PY="/opt/frontier/qa-venv/bin/python"
+[[ -x "$QA_PY" ]] || QA_PY="/home/claude/.local/share/cc-qa-venv/bin/python"
 [[ -x "$QA_PY" ]] || QA_PY="python3"
 
 if [[ $# -lt 1 ]]; then

@@ -20,6 +20,7 @@ RestartSec=5
 RestartPreventExitStatus=78
 NoNewPrivileges=true
 ProtectSystem=strict
+ReadWritePaths=/etc/architect-secrets
 ReadOnlyPaths=/etc/architect-secrets/private
 ProtectHome=true
 PrivateTmp=true

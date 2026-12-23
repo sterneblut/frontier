@@ -78,8 +78,23 @@ const verdict = classifyTool(input.tool_name, input.tool_input ?? {}, {
   stops: stopsNow,
 });
 const out = (o: Record<string, unknown>) => ({ hookSpecificOutput: { hookEventName: "PreToolUse", ...o } });
+const isRuLocale = (process.env.ARCH_LANG ?? process.env.LANG ?? "").toLowerCase().startsWith("ru");
+const tgConfigured =
+  existsSync("/etc/architect-secrets/tg-enabled") ||
+  Boolean(process.env.ARCH_HOOK_URL) ||
+  existsSync(join(STATE, "host.pid"));
 
-if (verdict.decision === "deny") print(out({ permissionDecision: "deny", permissionDecisionReason: `Шлагбаум архитектора: ${verdict.reason}. Не обходи и не проси других сделать это.` }));
+if (verdict.decision === "deny") {
+  const denyMsg = isRuLocale
+    ? `Шлагбаум архитектора: ${verdict.reason}. Не обходи и не проси других сделать это.`
+    : `Frontier policy barrier: ${verdict.reason}. Do not bypass this restriction.`;
+  print(out({ permissionDecision: "deny", permissionDecisionReason: denyMsg }));
+}
+
+// When Telegram Architect is not configured/running, let `ask` verdicts fall through to Claude Code's native terminal prompt
+if (!tgConfigured) {
+  print(null);
+}
 
 // For interactive (non-worker) AskUserQuestion, route via /hook/any/question so active terminal sessions never hang!
 if (isQuestion && !isWorkerSession(input.session_id)) {

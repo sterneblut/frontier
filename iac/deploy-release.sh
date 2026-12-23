@@ -164,6 +164,12 @@ fi
 if [[ -f "$REL_DIR/iac/configs/cc-ipv6-lock.service" ]]; then
   install -m 644 "$REL_DIR/iac/configs/cc-ipv6-lock.service" /etc/systemd/system/cc-ipv6-lock.service
   systemctl daemon-reload
+  systemctl reenable cc-ipv6-lock.service
+  systemctl restart cc-ipv6-lock.service
+fi
+if [[ -f "$REL_DIR/iac/configs/sapfir-tg-proxy.service" ]]; then
+  install -m 644 "$REL_DIR/iac/configs/sapfir-tg-proxy.service" /etc/systemd/system/sapfir-tg-proxy.service
+  systemctl daemon-reload
 fi
 [[ -f "$REL_DIR/iac/configs/frontier-tmpfiles.conf" ]] && install -m 644 "$REL_DIR/iac/configs/frontier-tmpfiles.conf" /etc/tmpfiles.d/frontier-inbox.conf
 install -d -m 755 /etc/claude-code
@@ -190,6 +196,9 @@ if [[ -f "$REL_DIR/iac/configs/nftables.conf" ]] && nft -c -f "$REL_DIR/iac/conf
 fi
 
 if [[ -f "$REL_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
+  if [[ -f /etc/ssh/sshd_config ]]; then
+    sed -i -E 's/^([[:space:]]*AcceptEnv[[:space:]])/# \1/' /etc/ssh/sshd_config
+  fi
   PERMIT_ROOT="no"
   [[ "$ADMIN_USER" == "root" ]] && PERMIT_ROOT="prohibit-password"
   sed \
@@ -213,12 +222,11 @@ if [[ -f "$SETTINGS_TMPL" && -r /etc/cc-hygiene/config.env ]]; then
     sed "s|__EXPECTED_TZ__|${CUR_TZ}|g" "$REL_DIR/iac/configs/claude-wrapper.sh" > /usr/local/bin/claude
     chmod 755 /usr/local/bin/claude
   fi
-  python3 - <<'VSCODE_PY'
-import json, os, pwd, tempfile
+  sudo -u claude -H python3 - <<'VSCODE_PY'
+import json, os, tempfile
 from pathlib import Path
 
-pw = pwd.getpwnam("claude")
-home = Path("/home/claude")
+home = Path.home()
 if not home.is_symlink():
     for root_name in (".vscode-server", ".cursor-server"):
         cur = home
@@ -230,7 +238,6 @@ if not home.is_symlink():
                 break
             if not cur.exists():
                 cur.mkdir(mode=0o750)
-                os.chown(cur, pw.pw_uid, pw.pw_gid)
         if not safe:
             continue
         cfg = cur / "settings.json"
@@ -248,7 +255,6 @@ if not home.is_symlink():
         fd, tmp = tempfile.mkstemp(dir=str(cur), prefix=".settings.")
         try:
             os.fchmod(fd, 0o600)
-            os.fchown(fd, pw.pw_uid, pw.pw_gid)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
                 f.write("\n")

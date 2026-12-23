@@ -40,7 +40,7 @@ TARGET_ENV="$HOME/.frontier/target.env"
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
 
 VPS_IP="${1:-${CC_EXPECTED_IPV4:-}}"
-EXPECTED_CF_LOC="${2:-${CC_EXPECTED_CF_LOC:-VPS}}"
+EXPECTED_CF_LOC="${2:-${CC_EXPECTED_CF_LOC:-}}"
 EXPECTED_TZ="${3:-${CC_EXPECTED_TZ:-UTC}}"
 ADMIN_USER="${CLI_ADMIN_USER:-${FRONTIER_ADMIN_USER:-ubuntu}}"
 SSH_KEY="${CLI_SSH_KEY:-${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}}"
@@ -180,7 +180,7 @@ PY
 
 # 3. Render WezTerm and Ghostty configs safely (never overwrite an existing non-Frontier user config)
 mkdir -p "$HOME/.frontier/configs"
-python3 - "$SCRIPT_DIR/configs/wezterm.lua" "$HOME/.frontier/configs/wezterm.lua" "$VPS_IP" "$EXPECTED_CF_LOC" "$SSH_KEY" <<'PY'
+python3 - "$SCRIPT_DIR/configs/wezterm.lua" "$HOME/.frontier/configs/wezterm.lua" "$VPS_IP" "${EXPECTED_CF_LOC:-VPS}" "$SSH_KEY" <<'PY'
 import sys
 src, dst, ip, loc, key = sys.argv[1:6]
 txt = open(src, encoding="utf-8").read()
@@ -192,7 +192,7 @@ if [[ ! -f "$WEZ_DST" ]] || grep -q 'managed-by: frontier' "$WEZ_DST" 2>/dev/nul
   cp "$HOME/.frontier/configs/wezterm.lua" "$WEZ_DST"
 fi
 
-python3 - "$SCRIPT_DIR/configs/ghostty.config" "$HOME/.frontier/configs/ghostty.config" "$HOME" "$EXPECTED_CF_LOC" <<'PY'
+python3 - "$SCRIPT_DIR/configs/ghostty.config" "$HOME/.frontier/configs/ghostty.config" "$HOME" "${EXPECTED_CF_LOC:-VPS}" <<'PY'
 import sys
 src, dst, home_dir, loc = sys.argv[1:5]
 txt = open(src, encoding="utf-8").read()
@@ -208,7 +208,7 @@ fi
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
 touch "$KNOWN_HOSTS" && chmod 600 "$KNOWN_HOSTS"
 if [[ "${FRONTIER_REFRESH_HOST_KEY:-0}" == "1" ]] || ! ssh-keygen -F "$VPS_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1; then
-  SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null || true)
+  SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null | grep -E '^[^#[:space:]]+[[:space:]]+ssh-ed25519[[:space:]]+' || true)
   if [[ -n "$SCANNED_KEY" ]]; then
     ssh-keygen -R "$VPS_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1 || true
     printf '%s\n' "$SCANNED_KEY" >> "$KNOWN_HOSTS"
@@ -303,6 +303,8 @@ cat > "$LINK_PLIST" <<PLIST
     <string>-o</string><string>BatchMode=yes</string>
     <string>-o</string><string>ControlMaster=no</string>
     <string>-o</string><string>ControlPath=none</string>
+    <string>-o</string><string>ConnectTimeout=8</string>
+    <string>-o</string><string>LogLevel=ERROR</string>
     <string>-o</string><string>ServerAliveInterval=10</string>
     <string>-o</string><string>ServerAliveCountMax=3</string>
     <string>-o</string><string>ExitOnForwardFailure=yes</string>
@@ -360,7 +362,7 @@ cat > "$MENU_PLIST" <<PLIST
     <key>HOME</key><string>${HOME}</string>
   </dict>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>5</integer>
   <key>StandardOutPath</key><string>${HOME}/.frontier/menubar.out.log</string>
   <key>StandardErrorPath</key><string>${HOME}/.frontier/menubar.err.log</string>

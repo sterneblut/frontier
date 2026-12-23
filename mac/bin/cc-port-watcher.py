@@ -208,6 +208,7 @@ def is_local_port_bound(port: int) -> bool:
         s = None
         try:
             s = socket.socket(family, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind((host, port))
         except OSError as exc:
             if family == socket.AF_INET6 and exc.errno in (
@@ -279,7 +280,7 @@ def parse_mutagen_status(output: str) -> str:
     in_frontier = False
     for line in output.splitlines():
         s = line.strip()
-        if s.startswith("Identifier:") or s.startswith("---"):
+        if s.startswith("---"):
             in_frontier = False
         elif s.startswith("Name:"):
             in_frontier = s.split(":", 1)[1].strip().startswith("frontier-")
@@ -424,7 +425,7 @@ def main() -> None:
                     if shell_bin is not None:
                         try:
                             subprocess.run(
-                                [str(shell_bin), "--reconnect", "--force"],
+                                [str(shell_bin), "--reconnect", "--force", "--no-restart-watcher"],
                                 stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL,
                                 timeout=12,
@@ -471,6 +472,18 @@ def main() -> None:
         if once or local_tick % 5 == 0:
             mut_status = local_mutagen_status()
             q_active = local_quarantine_active()
+            # Keep background tunnel error log bounded in-place so launchd's open O_APPEND fd keeps writing
+            err_log = FRONTIER_DIR / "vps-link.err.log"
+            try:
+                if err_log.is_file() and err_log.stat().st_size > 262_144:
+                    with open(err_log, "r+b") as f:
+                        f.seek(-16_384, os.SEEK_END)
+                        tail = f.read()
+                        f.seek(0)
+                        f.write(tail)
+                        f.truncate(len(tail))
+            except OSError:
+                pass
         local_tick += 1
 
         hyg_ok = bool(data.get("hygieneOk", False)) if online else False

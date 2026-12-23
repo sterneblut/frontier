@@ -52,10 +52,55 @@ install -m 755 "$PREV_DIR/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-in
 install -m 755 "$PREV_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$PREV_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 install -m 755 "$PREV_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
+[[ -f "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
+[[ -f "$PREV_DIR/iac/configs/cc-ipv6-lock.sh" ]] && install -m 755 "$PREV_DIR/iac/configs/cc-ipv6-lock.sh" /usr/local/libexec/cc-ipv6-lock
+if [[ -f "$PREV_DIR/iac/configs/cc-ipv6-lock.service" ]]; then
+  install -m 644 "$PREV_DIR/iac/configs/cc-ipv6-lock.service" /etc/systemd/system/cc-ipv6-lock.service
+  systemctl daemon-reload
+  systemctl reenable cc-ipv6-lock.service
+  systemctl restart cc-ipv6-lock.service
+fi
+if [[ -f "$PREV_DIR/iac/configs/sapfir-tg-proxy.service" ]]; then
+  install -m 644 "$PREV_DIR/iac/configs/sapfir-tg-proxy.service" /etc/systemd/system/sapfir-tg-proxy.service
+  systemctl daemon-reload
+fi
+if [[ -f "$PREV_DIR/iac/configs/nftables.conf" ]] && nft -c -f "$PREV_DIR/iac/configs/nftables.conf" >/dev/null 2>&1; then
+  install -m 644 "$PREV_DIR/iac/configs/nftables.conf" /etc/nftables.conf
+  nft -f /etc/nftables.conf
+fi
+[[ ! -L /home/claude && ! -L /home/claude/.claude ]] || { echo "ROLLBACK REFUSED: symlink at /home/claude or /home/claude/.claude" >&2; exit 1; }
 if [[ -f "$PREV_DIR/iac/configs/CLAUDE-vps.md" ]]; then
+  [[ -L /home/claude/.claude/CLAUDE.md ]] && rm -f /home/claude/.claude/CLAUDE.md
   install -m 644 -o root -g claude "$PREV_DIR/iac/configs/CLAUDE-vps.md" /home/claude/.claude/CLAUDE.md
   if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
     printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); hooks in `/home/claude/.claude/settings.json` enforce review gates automatically.\n' >> /home/claude/.claude/CLAUDE.md
+  fi
+fi
+if [[ -r /etc/cc-hygiene/config.env ]]; then
+  CUR_TZ=$(awk -F= '/^EXPECTED_TZ=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
+  CUR_TZ="${CUR_TZ:-UTC}"
+  if [[ -f "$PREV_DIR/iac/configs/claude-wrapper.sh" ]]; then
+    sed "s|__EXPECTED_TZ__|${CUR_TZ}|g" "$PREV_DIR/iac/configs/claude-wrapper.sh" > /usr/local/bin/claude
+    chmod 755 /usr/local/bin/claude
+  fi
+  SETTINGS_TMPL="$PREV_DIR/iac/configs/claude-settings-vps.json"
+  if [[ -f /home/claude/owner-voice/APPROACH.md && -f "$PREV_DIR/iac/configs/claude-settings-owner.json" ]]; then
+    SETTINGS_TMPL="$PREV_DIR/iac/configs/claude-settings-owner.json"
+  fi
+  if [[ -f "$SETTINGS_TMPL" ]]; then
+    CUR_LANG=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("language") or "english")' /home/claude/.claude/settings.json 2>/dev/null || echo "english")
+    chattr -i /home/claude/.claude/settings.json 2>/dev/null || true
+    [[ -L /home/claude/.claude/settings.json ]] && rm -f /home/claude/.claude/settings.json
+    TMP_SET="$(mktemp /tmp/frontier-rb-settings.XXXXXX)"
+    sed \
+      -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
+      -e "s|__CLAUDE_LANGUAGE__|${CUR_LANG}|g" \
+      "$SETTINGS_TMPL" > "$TMP_SET"
+    install -m 644 -o root -g claude "$TMP_SET" /home/claude/.claude/settings.json
+    rm -f "$TMP_SET"
+    NEW_SHA=$(sha256sum /home/claude/.claude/settings.json | awk '{print $1}')
+    sed -i "s|^EXPECTED_SETTINGS_SHA256=.*|EXPECTED_SETTINGS_SHA256=\"${NEW_SHA}\"|" /etc/cc-hygiene/config.env
+    chattr +i /home/claude/.claude/settings.json 2>/dev/null || true
   fi
 fi
 

@@ -65,6 +65,7 @@ cat > "$STAGE_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>Frontier opens your remote Claude Code session in Terminal, iTerm, or WezTerm when you click Open Claude Code.</string>
   <key>NSMicrophoneUsageDescription</key><string>Frontier uses the microphone only when you start voice dictation to your remote Claude Code session.</string>
 </dict>
 </plist>

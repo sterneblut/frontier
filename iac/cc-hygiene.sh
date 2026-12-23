@@ -113,6 +113,9 @@ check_env_vars() {
     CURL_CA_BUNDLE
     REQUESTS_CA_BUNDLE
     DENO_CERT
+    LD_PRELOAD
+    NODE_OPTIONS
+    BUN_OPTIONS
     CLAUDE_CODE_SUBAGENT_MODEL_FORCE
   )
   for v in "${bad_vars[@]}"; do
@@ -138,11 +141,17 @@ check_tz_and_ntp() {
   fi
   if [[ -n "${EXPECTED_CF_LOC:-}" && "$EXPECTED_CF_LOC" != "RU" ]]; then
     local lv
-    for lv in LANG LC_ALL LC_MESSAGES LANGUAGE; do
-      if [[ "${!lv:-}" =~ ^[Rr][Uu]($|[_.-]) ]]; then
+    for lv in LANG LANGUAGE; do
+      if [[ "${!lv:-}" =~ (^|[_.-])[Rr][Uu]($|[_.-@]) ]]; then
         add_fail "regional locale leak in env on ${EXPECTED_CF_LOC} server: ${lv}=${!lv}"
       fi
     done
+    while IFS= read -r lv; do
+      [[ -n "$lv" ]] || continue
+      if [[ "${!lv:-}" =~ (^|[_.-])[Rr][Uu]($|[_.-@]) ]]; then
+        add_fail "regional locale leak in env on ${EXPECTED_CF_LOC} server: ${lv}=${!lv}"
+      fi
+    done < <(compgen -v LC_ || true)
   fi
   local synced
   synced=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo "no")
@@ -263,12 +272,15 @@ check_settings_and_binary() {
       fi
     fi
     local bad_settings
-    bad_settings=$(python3 - "$sp" "$PWD" <<'PY'
-import json, os, sys
+    bad_settings=$(python3 - "$sp" "$PWD" "${EXPECTED_TZ:-}" "${EXPECTED_CF_LOC:-}" <<'PY'
+import json, os, re, sys
 from pathlib import Path
 
 sp = Path(sys.argv[1])
 cwd = Path(sys.argv[2])
+expected_tz = sys.argv[3]
+expected_loc = sys.argv[4]
+RU_LOCALE_RE = re.compile(r"(^|[_.-])ru($|[_.-@])", re.I)
 FORBIDDEN_ENV = {
     "ANTHROPIC_BASE_URL", "ANTHROPIC_API_HOST", "ANTHROPIC_ASSETS_HOST",
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS",
@@ -291,6 +303,7 @@ FORBIDDEN_ENV = {
     "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
     "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
     "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "DENO_CERT",
+    "LD_PRELOAD", "NODE_OPTIONS", "BUN_OPTIONS",
 }
 
 def scan_file(path: Path, label: str) -> list[str]:
@@ -306,10 +319,16 @@ def scan_file(path: Path, label: str) -> list[str]:
     env_map = d.get("env") or {}
     if isinstance(env_map, dict):
         for k, v in env_map.items():
-            if k in FORBIDDEN_ENV and str(v or "").strip():
+            sv = str(v or "").strip()
+            if k in FORBIDDEN_ENV and sv:
                 found.append(f"{label}:env.{k}")
             if isinstance(v, str) and v.startswith("ocx-"):
                 found.append(f"{label}:env.{k}={v}")
+            if k == "TZ" and expected_tz and sv and sv != expected_tz:
+                found.append(f"{label}:env.TZ={sv}!={expected_tz}")
+            if expected_loc and expected_loc != "RU" and (k in ("LANG", "LANGUAGE") or k.startswith("LC_")) and sv:
+                if RU_LOCALE_RE.search(sv):
+                    found.append(f"{label}:env.{k}={sv}")
     for helper_key in ("apiKeyHelper", "otelHeadersHelper", "awsAuthRefresh"):
         if d.get(helper_key):
             found.append(f"{label}:{helper_key}")

@@ -1,7 +1,9 @@
 [Unit]
 Description=Frontier Post-Boot IPv6 Interface Lock (runs after IPv4 network bring-up)
-After=network-online.target
+After=network-online.target systemd-networkd.service
 Wants=network-online.target
+PartOf=systemd-networkd.service
+Before=sapfir-architect.service cc-hygiene-monitor.service cc-hygiene-monitor.timer
 
 [Service]
 Type=oneshot
@@ -9,4 +11,4 @@ RemainAfterExit=yes
 ExecStart=/usr/local/libexec/cc-ipv6-lock
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target network-online.target

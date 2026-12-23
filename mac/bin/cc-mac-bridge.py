@@ -229,7 +229,8 @@ def open_cmd() -> str:
 
 def is_anthropic_host(host: str) -> bool:
     h = host.lower().rstrip(".")
-    return h in {"claude.ai", "claude.com", "anthropic.com"} or h.endswith((".claude.ai", ".claude.com", ".anthropic.com"))
+    domains = ("claude.ai", "claude.com", "anthropic.com", "clau.de", "anthropic.io", "claude.gg")
+    return h in domains or any(h.endswith("." + d) for d in domains)
 
 
 def is_local_or_loopback_host(host: str) -> bool:
@@ -373,7 +374,7 @@ def handle_payload(req: dict) -> dict:
             if not auth_bin.is_file():
                 return {"ok": False, "error": f"isolated browser helper missing: {auth_bin}"}
             try:
-                r = subprocess.run([str(auth_bin), url], capture_output=True, text=True, timeout=14)
+                r = subprocess.run([str(auth_bin), url], capture_output=True, text=True, timeout=35)
             except subprocess.TimeoutExpired:
                 return {"ok": False, "error": "isolated browser preflight timed out"}
             if r.returncode != 0:
@@ -427,8 +428,10 @@ def handle_payload(req: dict) -> dict:
         return {"ok": True, "route": "open-synced", "path": str(target)}
 
     if action == "open_push_file":
-        raw_name = Path(str(req.get("filename") or "file.bin")).name
-        safe_name = re.sub(r"[^A-Za-z0-9._\-\u0400-\u04FF]+", "_", raw_name)[:120] or "file.bin"
+        raw_obj = Path(Path(str(req.get("filename") or "file.bin")).name)
+        raw_ext = re.sub(r"[^A-Za-z0-9.]+", "", raw_obj.suffix.lower())[:10]
+        raw_stem = re.sub(r"[^A-Za-z0-9._\-\u0400-\u04FF]+", "_", raw_obj.stem)[:110].strip("._") or "file"
+        safe_name = f"{raw_stem}{raw_ext}" if raw_ext else raw_stem
         ext = Path(safe_name).suffix.lower()
         if ext not in SAFE_OPEN_EXTS:
             return {"ok": False, "error": f"extension '{ext or '(none)'}' is not in safe allowlist"}
@@ -552,7 +555,18 @@ def handle_payload(req: dict) -> dict:
         try:
             size_kb = max(1, (snap[2] + 1023) // 1024)
             rel_display = "~/" + str(resolved.relative_to(HOME.resolve()))
-            is_ru = (os.environ.get("FRONTIER_LANG") or os.environ.get("LANG") or "").lower().startswith("ru")
+            lang_val = os.environ.get("FRONTIER_LANG")
+            if not lang_val:
+                target_env = HOME / ".frontier" / "target.env"
+                if target_env.is_file():
+                    try:
+                        for raw_line in target_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            if raw_line.strip().startswith("FRONTIER_LANG="):
+                                lang_val = raw_line.split("=", 1)[1].strip().strip("'\"")
+                                break
+                    except OSError:
+                        pass
+            is_ru = (lang_val or os.environ.get("LANG") or "").lower().startswith("ru")
             prompt_msg = (
                 f"Отправить файл {rel_display} ({size_kb} КБ) на сервер Claude Code?"
                 if is_ru

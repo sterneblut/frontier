@@ -53,7 +53,7 @@ def send_request(payload: dict) -> dict:
         raise RuntimeError(f"Client bridge socket unavailable at {SOCK_PATH} (check com.frontier.vps-link)")
     raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(20.0)
+        s.settimeout(40.0)
         s.connect(SOCK_PATH)
         s.sendall(raw)
         s.shutdown(socket.SHUT_WR)

@@ -9,6 +9,9 @@ esac
 
 if [[ -d "$HOME/.frontier/completions" ]]; then
   fpath=("$HOME/.frontier/completions" $fpath)
+  if (( $+functions[compdef] )); then
+    autoload -Uz _frontier && compdef _frontier frontier
+  fi
 fi
 
 if [[ -o interactive ]]; then

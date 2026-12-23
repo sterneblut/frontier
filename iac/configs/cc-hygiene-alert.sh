@@ -7,7 +7,11 @@ umask 077
 SELF_PATH="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 if [[ "$SELF_PATH" == "/usr/local/libexec/cc-hygiene-alert" ]]; then
   TOKEN_FILE="/etc/architect-secrets/private/telegram-bot.token"
-  OWNER_FILE="/home/claude/.architect/state/owner.json"
+  if [[ ! -L "/etc/architect-secrets/owner.json" && -f "/etc/architect-secrets/owner.json" && -r "/etc/architect-secrets/owner.json" ]]; then
+    OWNER_FILE="/etc/architect-secrets/owner.json"
+  else
+    OWNER_FILE="/home/claude/.architect/state/owner.json"
+  fi
   DEDUP_FILE="/run/cc-hygiene/last-alert.state"
 else
   TOKEN_FILE="${CC_ALERT_TOKEN_FILE:-/etc/architect-secrets/private/telegram-bot.token}"

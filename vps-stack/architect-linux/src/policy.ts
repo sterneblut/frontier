@@ -407,7 +407,7 @@ function split(t0: string[]) {
 // impersonate the owner). Everything else is ordinary work: sessions may do anything except delete, push to main,
 // deploy, spend money or email people.
 const SENSITIVE_TARGET =
-  /(^|\/)\.(ssh|gnupg|aws|config|docker|kube)(\/|$)|(^|\/)\.claude\/(settings[\w.-]*\.json$|CLAUDE\.md$|keybindings\.json$|hooks|plugins|agents|commands|skills|\.credentials)|(^|\/)\.claude\.json$|authorized_keys|id_(rsa|ed25519|ecdsa)|(^|\/)\.(zshrc|zprofile|zshenv|zlogin|zlogout|bashrc|bash_profile|profile|login|netrc|npmrc|pypirc|gitconfig)$|(^|\/)Library\/(LaunchAgents|LaunchDaemons|Keychains)(\/|$)|(^|\/)(etc|lib)\/(systemd|nftables|sysctl|cc-hygiene|architect-secrets|ssh|sudoers)(\/|\.| |$)|(^|\/)\.config\/systemd(\/|$)|^\/(private\/)?(etc|Library|System|usr|bin|sbin|opt\/frontier)\/|cc-hygiene/;
+  /(^|\/)\.(ssh|gnupg|aws|config|docker|kube)(\/|$)|(^|\/)\.claude\/(settings[\w.-]*\.json$|CLAUDE\.md$|keybindings\.json$|hooks|plugins|agents|commands|skills|\.credentials)|(^|\/)\.claude\.json$|(^|\/)\.(vscode-server|cursor-server)\/data\/Machine\/settings\.json$|(^|\/)\.architect\/config\.local\.json$|authorized_keys|id_(rsa|ed25519|ecdsa)|(^|\/)\.(zshrc|zprofile|zshenv|zlogin|zlogout|bashrc|bash_profile|profile|login|netrc|npmrc|pypirc|gitconfig)$|(^|\/)Library\/(LaunchAgents|LaunchDaemons|Keychains)(\/|$)|(^|\/)(etc|lib)\/(systemd|nftables|sysctl|cc-hygiene|architect-secrets|ssh|sudoers)(\/|\.| |$)|(^|\/)\.config\/systemd(\/|$)|^\/(private\/)?(etc|Library|System|usr|bin|sbin|opt\/frontier)\/|cc-hygiene/;
 // Keys, certificates and .env: in the session's folder or a temp folder they are its own (a test key, a downloaded
 // certificate); elsewhere they may be someone's live secrets
 const SECRET_FILE = /(^|\/)\.env(\.\w+)?$|\.(pem|key|p12)$/;
@@ -507,10 +507,10 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
   }
   if (cmd === "curl" || cmd === "wget" || cmd === "http" || cmd === "xh") v = worst(v, curlRules(t, raw, hosting));
 
-  // wrappers: bash -c "…", eval, xargs, find -exec
+  // wrappers: bash -c / bash -ec / sh -euc "…", eval, xargs, find -exec
   if (INTERPRETERS.has(cmd)) {
     const shell = /^(bash|sh|zsh|dash|fish)$/.test(cmd);
-    const ci = t.findIndex((x, k) => k > 0 && (x === "-c" || x === "-lc" || x === "-ic"));
+    const ci = t.findIndex((x, k) => k > 0 && /^-[A-Za-z]*c[A-Za-z]*$/.test(x));
     if (shell && ci > 0 && t[ci + 1] && depth < 4) v = worst(v, classifyBashDepth(t[ci + 1], ctx, depth + 1));
     // inline code in another language (-c/-e, or stdin as in python3 - <<EOF) can't be parsed: ask about deletes and
     // the owner's business in it
@@ -686,12 +686,32 @@ export function classifyTool(tool: string, input: Record<string, unknown>, ctx: 
 const PROTECTED_TOOL_PATHS =
   /\/etc\/architect-secrets|\/etc\/cc-hygiene|\/etc\/nftables|\/usr\/local\/bin\/cc-hygiene|\/var\/lib\/architect|\/\.architect\/state|\/\.claude\/settings[\w.-]*\.json$/;
 
+const PROTECTED_WRITE_PATHS =
+  /\/\.(vscode-server|cursor-server)\/data\/Machine\/settings\.json$|\/\.architect\/config\.local\.json$|\/\.claude\/CLAUDE\.md$/;
+
+function canonicalPaths(candidate: string, cwd: string): string[] {
+  const expanded = candidate.startsWith("~/")
+    ? join(homedir(), candidate.slice(2))
+    : candidate === "~"
+      ? homedir()
+      : candidate;
+  const abs = resolve(cwd, expanded);
+  const realAbs = real(abs);
+  return Array.from(new Set([candidate, abs, realAbs]));
+}
+
 function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: PolicyContext): Verdict {
   if (tool === "Bash") return classifyBash(String(input?.command ?? ""), ctx);
   if (["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Grep", "Glob"].includes(tool)) {
     const candidate = String(input?.file_path ?? input?.notebook_path ?? input?.path ?? "");
-    if (candidate && PROTECTED_TOOL_PATHS.test(candidate)) {
-      return deny("прямой доступ инструментов к секретам, состоянию архитектора и периметру VPS запрещён");
+    if (candidate) {
+      const forms = canonicalPaths(candidate, ctx.cwd);
+      if (forms.some((p) => PROTECTED_TOOL_PATHS.test(p))) {
+        return deny("прямой доступ инструментов к секретам, состоянию архитектора и периметру VPS запрещён");
+      }
+      if (["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(tool) && forms.some((p) => PROTECTED_WRITE_PATHS.test(p))) {
+        return deny("изменение защищённых конфигов VPS и редактора запрещено");
+      }
     }
     return OK;
   }

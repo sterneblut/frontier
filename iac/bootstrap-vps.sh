@@ -32,7 +32,14 @@ fi
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid admin user: $ADMIN_USER" >&2; exit 2; }
 [[ -f "$SSH_KEY" ]] || { echo "Missing SSH private key ${SSH_KEY} (generate with: ssh-keygen -t ed25519 -f ${SSH_KEY})" >&2; exit 1; }
 TMP_PUB_KEY=""
-trap '[[ -n "$TMP_PUB_KEY" ]] && rm -f "$TMP_PUB_KEY"' EXIT
+CTRL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frontier-boot-cm.XXXXXX")"
+chmod 700 "$CTRL_DIR"
+cleanup_bootstrap() {
+  ssh -o ControlPath="$CTRL_DIR/cm" -O exit "${ADMIN_USER}@${VPS_IP}" >/dev/null 2>&1 || true
+  rm -rf "$CTRL_DIR"
+  [[ -n "$TMP_PUB_KEY" ]] && rm -f "$TMP_PUB_KEY"
+}
+trap cleanup_bootstrap EXIT
 if [[ -f "${SSH_KEY}.pub" ]]; then
   PUB_KEY_FILE="${SSH_KEY}.pub"
 else
@@ -61,7 +68,7 @@ GIT_USER_NAME="${FRONTIER_GIT_NAME:-$(git config --global user.name 2>/dev/null 
 GIT_USER_EMAIL="${FRONTIER_GIT_EMAIL:-$(git config --global user.email 2>/dev/null || echo "developer@users.noreply.github.com")}"
 
 T0=$(date +%s)
-SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ControlMaster=auto -o ControlPath="$CTRL_DIR/cm" -o ControlPersist=120)
 
 # Ensure baseline tools (curl, rsync, python3) exist even on minimal Debian/Ubuntu cloud images
 ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" 'bash -s' <<'PRE_EOF'
@@ -235,14 +242,24 @@ if [[ -f /etc/default/grub.d/99-disable-ipv6.cfg ]]; then
   update-grub >/dev/null 2>&1 || true
 fi
 
-install -d -m 755 /usr/local/libexec
+install -d -m 755 /usr/local/libexec /etc/profile.d
 install -m 755 "$STAGE/iac/configs/cc-ipv6-lock.sh" /usr/local/libexec/cc-ipv6-lock
 install -m 644 "$STAGE/iac/configs/cc-ipv6-lock.service" /etc/systemd/system/cc-ipv6-lock.service
 systemctl daemon-reload
-systemctl enable --now cc-ipv6-lock.service
+systemctl reenable cc-ipv6-lock.service
+systemctl restart cc-ipv6-lock.service
 
-install -m 644 "$STAGE/iac/configs/resolved-99-frontier.conf" /etc/systemd/resolved.conf.d/99-frontier.conf
-systemctl restart systemd-resolved 2>/dev/null || true
+cat > /etc/profile.d/00-frontier-locale.sh <<PEOF
+# Managed by Frontier: enforce server timezone/locale and strip client SSH IP metadata
+export TZ="${EXPECTED_TZ}"
+export LANG="${VPS_LOCALE}"
+unset SSH_CONNECTION SSH_CLIENT SSH_TTY LANGUAGE
+for _frontier_lc in \$(compgen -v LC_ 2>/dev/null || true); do
+  unset "\$_frontier_lc"
+done
+unset _frontier_lc
+PEOF
+chmod 644 /etc/profile.d/00-frontier-locale.sh
 
 echo "--- [2/8] APT packages (profile=${RESOLVED_PROFILE}, core + mosh + chrony + QA tools) ---"
 apt-get update -qq
@@ -268,17 +285,27 @@ done
 apt-get install -y -qq "${APT_PKGS[@]}"
 
 systemctl enable --now chrony || true
+install -m 644 "$STAGE/iac/configs/resolved-99-frontier.conf" /etc/systemd/resolved.conf.d/99-frontier.conf
+systemctl enable --now systemd-resolved 2>/dev/null || true
+systemctl restart systemd-resolved 2>/dev/null || true
 locale-gen en_US.UTF-8 >/dev/null 2>&1 || true
 update-locale LANG=en_US.UTF-8 >/dev/null 2>&1 || true
 ln -sf /usr/bin/fdfind /usr/local/bin/fd || true
 [[ -x /usr/bin/batcat && ! -x /usr/local/bin/bat ]] && ln -sf /usr/bin/batcat /usr/local/bin/bat || true
 
 echo "--- [3/8] Hardened nftables firewall & IPv4-only OpenSSH socket ---"
+if command -v ufw >/dev/null 2>&1; then
+  ufw --force disable >/dev/null 2>&1 || true
+fi
+systemctl disable --now ufw 2>/dev/null || true
 install -m 644 "$STAGE/iac/configs/nftables.conf" /etc/nftables.conf
 nft -c -f /etc/nftables.conf
-systemctl enable nftables
+systemctl enable --now nftables
 nft -f /etc/nftables.conf
 
+if [[ -f /etc/ssh/sshd_config ]]; then
+  sed -i -E 's/^([[:space:]]*AcceptEnv[[:space:]])/# \1/' /etc/ssh/sshd_config
+fi
 PERMIT_ROOT="no"
 [[ "$ADMIN_USER" == "root" ]] && PERMIT_ROOT="prohibit-password"
 sed \
@@ -308,23 +335,33 @@ fi
 
 CLAUDE_UID=$(id -u claude)
 loginctl enable-linger claude || true
-install -d -m 700 -o claude -g claude /home/claude/.ssh /home/claude/.frontier /home/claude/.frontier/inbox /home/claude/projects /home/claude/frontier /home/claude/.architect /home/claude/.architect/state /home/claude/.architect/logs
-cat "$STAGE/client.pub" >> /home/claude/.ssh/authorized_keys
-sort -u /home/claude/.ssh/authorized_keys -o /home/claude/.ssh/authorized_keys
-chown claude:claude /home/claude/.ssh/authorized_keys
-chmod 600 /home/claude/.ssh/authorized_keys
+sudo -u claude -H bash -lc '
+set -euo pipefail
+mkdir -p "$HOME/.ssh" "$HOME/.frontier/inbox" "$HOME/projects" "$HOME/frontier" "$HOME/.architect/state" "$HOME/.architect/logs"
+chmod 700 "$HOME/.ssh" "$HOME/.frontier" "$HOME/.frontier/inbox" "$HOME/.architect" "$HOME/.architect/state" "$HOME/.architect/logs"
+'
+sudo -u claude -H bash -lc '
+set -euo pipefail
+umask 077
+touch "$HOME/.ssh/authorized_keys"
+cat >> "$HOME/.ssh/authorized_keys"
+sort -u "$HOME/.ssh/authorized_keys" -o "$HOME/.ssh/authorized_keys"
+chmod 600 "$HOME/.ssh/authorized_keys"
+' < "$STAGE/client.pub"
 
 # Dedicated VPS GitHub Ed25519 key (preserves any existing extra keys untouched)
-if [[ ! -f /home/claude/.ssh/id_ed25519_github ]]; then
-  sudo -u claude ssh-keygen -t ed25519 -a 64 -f /home/claude/.ssh/id_ed25519_github -N "" -C "frontier-vps-github" >/dev/null
+if ! sudo -u claude -H test -f /home/claude/.ssh/id_ed25519_github; then
+  sudo -u claude -H ssh-keygen -t ed25519 -a 64 -f /home/claude/.ssh/id_ed25519_github -N "" -C "frontier-vps-github" >/dev/null
 fi
-if ! grep -q '^github.com ' /home/claude/.ssh/known_hosts 2>/dev/null; then
+if ! sudo -u claude -H grep -q '^github.com ' /home/claude/.ssh/known_hosts 2>/dev/null; then
   if ssh-keyscan -t ed25519 github.com 2>/dev/null > "$TOOL_TMP/github.pub" && [[ -s "$TOOL_TMP/github.pub" ]]; then
     GH_FP=$(ssh-keygen -lf "$TOOL_TMP/github.pub" | awk '{print $2; exit}')
     if [[ "$GH_FP" == "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" ]]; then
-      cat "$TOOL_TMP/github.pub" >> /home/claude/.ssh/known_hosts
-      chown claude:claude /home/claude/.ssh/known_hosts
-      chmod 644 /home/claude/.ssh/known_hosts
+      sudo -u claude -H bash -lc '
+set -euo pipefail
+cat >> "$HOME/.ssh/known_hosts"
+chmod 644 "$HOME/.ssh/known_hosts"
+' < "$TOOL_TMP/github.pub"
     else
       echo "WARNING: unexpected github.com Ed25519 fingerprint ($GH_FP); skipping known_hosts append" >&2
     fi
@@ -428,23 +465,20 @@ if [[ ! -x /usr/local/bin/lightpanda ]]; then
   rm -f "$TOOL_TMP/lightpanda"
 fi
 
-echo "--- [6/8] Python 3.12 QA venv + Root-staged Official Claude Code binary ---"
-install -d -m 755 /opt/frontier/playwright-browsers /opt/frontier/whisper-cache /usr/local/lib/frontier
-chown claude:claude /opt/frontier/playwright-browsers /opt/frontier/whisper-cache
+echo "--- [6/8] Root-owned Python 3.12 QA venv + Root-staged Official Claude Code binary ---"
+install -d -m 755 /opt/frontier/qa-venv /opt/frontier/uv-python /opt/frontier/playwright-browsers /opt/frontier/whisper-cache /usr/local/lib/frontier
+chown claude:claude /opt/frontier/whisper-cache
 
-sudo -u claude -H bash -lc '
-set -euo pipefail
-cd "$HOME"
-export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
-if [[ ! -x "$HOME/.local/share/cc-qa-venv/bin/python" ]]; then
-  uv python install 3.12
-  uv venv --python 3.12 "$HOME/.local/share/cc-qa-venv"
+export UV_PYTHON_INSTALL_DIR="/opt/frontier/uv-python"
+if [[ ! -x /opt/frontier/qa-venv/bin/python ]]; then
+  /usr/local/bin/uv python install 3.12
+  /usr/local/bin/uv venv --python 3.12 /opt/frontier/qa-venv
 fi
-if ! "$HOME/.local/share/cc-qa-venv/bin/python" -c "import fitz, playwright, faster_whisper, markitdown, openpyxl, docx" 2>/dev/null; then
-  uv pip install --python "$HOME/.local/share/cc-qa-venv/bin/python" pymupdf playwright faster-whisper markitdown openpyxl python-docx
+if ! /opt/frontier/qa-venv/bin/python -c "import fitz, playwright, faster_whisper, markitdown, openpyxl, docx" 2>/dev/null; then
+  /usr/local/bin/uv pip install --python /opt/frontier/qa-venv/bin/python pymupdf playwright faster-whisper markitdown openpyxl python-docx
 fi
-'
-ln -sf /home/claude/.local/share/cc-qa-venv/bin/markitdown /usr/local/bin/markitdown 2>/dev/null || true
+chmod -R a+rX /opt/frontier/uv-python /opt/frontier/qa-venv
+ln -sf /opt/frontier/qa-venv/bin/markitdown /usr/local/bin/markitdown
 
 # Install the official native Claude Code binary inside an isolated root-owned 0700 stage
 # (root never copies or follows symlinks inside the unprivileged claude home directory)
@@ -462,7 +496,7 @@ if [[ ! -x /usr/local/lib/frontier/claude-real ]]; then
     fi
   fi
 fi
-rm -f /home/claude/.local/bin/claude /home/claude/.local/bin/claude-real
+sudo -u claude -H rm -f /home/claude/.local/bin/claude /home/claude/.local/bin/claude-real
 
 if [[ ! -x /usr/local/lib/frontier/claude-real ]] || ! /usr/local/lib/frontier/claude-real --version >/dev/null 2>&1; then
   echo "ERROR: Official native Claude Code binary failed verification at /usr/local/lib/frontier/claude-real" >&2
@@ -471,12 +505,14 @@ fi
 
 if [[ "$RESOLVED_PROFILE" == "full" ]]; then
   PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers \
-    /home/claude/.local/share/cc-qa-venv/bin/playwright install-deps chromium webkit >/dev/null 2>&1 || true
-  sudo -u claude -H env PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers \
-    /home/claude/.local/share/cc-qa-venv/bin/playwright install chromium webkit >/dev/null 2>&1 || true
+    /opt/frontier/qa-venv/bin/playwright install-deps chromium webkit >/dev/null 2>&1 || true
+  PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers \
+    /opt/frontier/qa-venv/bin/playwright install chromium webkit >/dev/null 2>&1 || true
+  chown -R root:root /opt/frontier/playwright-browsers
+  chmod -R a+rX /opt/frontier/playwright-browsers
 
   sudo -u claude -H env HF_HOME=/opt/frontier/whisper-cache \
-    /home/claude/.local/share/cc-qa-venv/bin/python -c '
+    /opt/frontier/qa-venv/bin/python -c '
 from faster_whisper import WhisperModel
 WhisperModel("small", device="cpu", compute_type="int8")
 print("WHISPER_MODEL_CACHED_OK")
@@ -506,12 +542,19 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers \
 chmod -R a+rX /opt/frontier/playwright-browsers /opt/frontier/whisper-cache || true
 ln -sf /opt/frontier/architect-linux/bin/arch /usr/local/bin/archi
 
-# Preserve existing /home/claude/.architect/config.local.json unless an explicit local config was uploaded
+# Lock /home/claude/.architect/config.local.json as root:claude 0644 + immutable so the agent cannot weaken ask/hosting rules
+[[ ! -L /home/claude && ! -L /home/claude/.architect ]] || { echo "ERROR: symlink detected at /home/claude or /home/claude/.architect" >&2; exit 1; }
+chattr -i /home/claude/.architect/config.local.json 2>/dev/null || true
+[[ -L /home/claude/.architect/config.local.json ]] && rm -f /home/claude/.architect/config.local.json
 if [[ -f "$STAGE/local-instance/config.local.json" ]]; then
   install -m 644 -o root -g claude "$STAGE/local-instance/config.local.json" /home/claude/.architect/config.local.json
 elif [[ ! -f /home/claude/.architect/config.local.json ]]; then
-  install -m 644 -o claude -g claude "$STAGE/iac/configs/architect-vps.config.json" /home/claude/.architect/config.local.json
+  install -m 644 -o root -g claude "$STAGE/iac/configs/architect-vps.config.json" /home/claude/.architect/config.local.json
+else
+  chown root:claude /home/claude/.architect/config.local.json
+  chmod 644 /home/claude/.architect/config.local.json
 fi
+chattr +i /home/claude/.architect/config.local.json 2>/dev/null || true
 
 install -d -m 755 -o claude -g claude /home/claude/owner-voice
 if [[ -f "$STAGE/owner-voice/APPROACH.md" ]]; then
@@ -538,28 +581,25 @@ chmod 755 /usr/local/bin/claude
 install -m 755 "$STAGE/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 install -m 750 -o root -g architect "$STAGE/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
 
-# Enforce claudeCode.claudeProcessWrapper for VS Code & Cursor Remote-SSH graphical Claude panels
-python3 - <<'VSCODE_PY'
-import json, os, pwd, tempfile
+# Enforce claudeCode.claudeProcessWrapper for VS Code & Cursor Remote-SSH graphical Claude panels (runs unprivileged as claude)
+sudo -u claude -H python3 - <<'VSCODE_PY'
+import json, os, tempfile
 from pathlib import Path
 
-pw = pwd.getpwnam("claude")
-home = Path("/home/claude")
+home = Path.home()
 if home.is_symlink():
-    raise SystemExit("symlink at /home/claude")
+    raise SystemExit("symlink at home")
 
 for root_name in (".vscode-server", ".cursor-server"):
     cur = home
-    parts = (root_name, "data", "Machine")
     safe = True
-    for part in parts:
+    for part in (root_name, "data", "Machine"):
         cur = cur / part
         if cur.is_symlink():
             safe = False
             break
         if not cur.exists():
             cur.mkdir(mode=0o750)
-            os.chown(cur, pw.pw_uid, pw.pw_gid)
     if not safe:
         continue
     cfg = cur / "settings.json"
@@ -577,7 +617,6 @@ for root_name in (".vscode-server", ".cursor-server"):
     fd, tmp = tempfile.mkstemp(dir=str(cur), prefix=".settings.")
     try:
         os.fchmod(fd, 0o600)
-        os.fchown(fd, pw.pw_uid, pw.pw_gid)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.write("\n")
@@ -634,26 +673,35 @@ sed \
 chown root:claude /etc/cc-hygiene/config.env
 chmod 640 /etc/cc-hygiene/config.env
 
-[[ -L /home/claude/.tmux.conf ]] && rm -f /home/claude/.tmux.conf
 sed \
   -e "s|__CLAUDE_UID__|${CLAUDE_UID}|g" \
   -e "s|__EXPECTED_CF_LOC__|${EXPECTED_CF_LOC}|g" \
   -e "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" \
-  "$STAGE/iac/configs/tmux.conf" > "$TOOL_TMP/tmux.conf"
-install -m 644 -o claude -g claude "$TOOL_TMP/tmux.conf" /home/claude/.tmux.conf
+  "$STAGE/iac/configs/tmux.conf" | sudo -u claude -H bash -lc '
+set -euo pipefail
+rm -f "$HOME/.tmux.conf"
+cat > "$HOME/.tmux.conf"
+chmod 644 "$HOME/.tmux.conf"
+'
 
 GIT_USER_NAME=$(printf '%s' "$GIT_NAME_B64" | base64 -d)
 GIT_USER_EMAIL=$(printf '%s' "$GIT_EMAIL_B64" | base64 -d)
-[[ -L /home/claude/.gitconfig ]] && rm -f /home/claude/.gitconfig
-install -m 644 -o claude -g claude "$STAGE/iac/configs/gitconfig-claude" /home/claude/.gitconfig
-git config --file /home/claude/.gitconfig user.name "$GIT_USER_NAME"
-git config --file /home/claude/.gitconfig user.email "$GIT_USER_EMAIL"
-chown claude:claude /home/claude/.gitconfig
-chmod 644 /home/claude/.gitconfig
+sudo -u claude -H bash -lc '
+set -euo pipefail
+rm -f "$HOME/.gitconfig"
+cat > "$HOME/.gitconfig"
+chmod 644 "$HOME/.gitconfig"
+' < "$STAGE/iac/configs/gitconfig-claude"
+sudo -u claude -H git config --file /home/claude/.gitconfig user.name "$GIT_USER_NAME"
+sudo -u claude -H git config --file /home/claude/.gitconfig user.email "$GIT_USER_EMAIL"
 
-[[ -L /home/claude/.bashrc ]] && rm -f /home/claude/.bashrc
-
-grep -q 'FRONTIER_VPS_ENV' /home/claude/.bashrc 2>/dev/null || cat >> /home/claude/.bashrc <<BEOF
+sudo -u claude -H bash -s -- "$EXPECTED_TZ" "$VPS_LOCALE" <<'BASHRC_CLAUDE'
+set -euo pipefail
+EXPECTED_TZ="$1"
+VPS_LOCALE="$2"
+[[ -L "$HOME/.bashrc" ]] && rm -f "$HOME/.bashrc"
+touch "$HOME/.bashrc"
+grep -q 'FRONTIER_VPS_ENV' "$HOME/.bashrc" 2>/dev/null || cat >> "$HOME/.bashrc" <<BEOF
 # FRONTIER_VPS_ENV
 export PATH="/usr/local/bin:\$HOME/.local/bin:\$PATH"
 export DISPLAY=":99"
@@ -667,14 +715,18 @@ BEOF
 sed -i \
   -e "s|^export TZ=.*|export TZ=\"${EXPECTED_TZ}\"|" \
   -e "s|^export LANG=.*|export LANG=\"${VPS_LOCALE}\"|" \
-  /home/claude/.bashrc
-chown claude:claude /home/claude/.bashrc
+  "$HOME/.bashrc"
+BASHRC_CLAUDE
 
 echo "--- [8/8] Systemd services (Xvfb :99, cc-hygiene timers, sapfir-tg-proxy, sapfir-architect) ---"
-install -d -m 755 -o claude -g claude /home/claude/.config/systemd/user
-install -m 644 -o claude -g claude "$STAGE/iac/configs/cc-xvfb.service" /home/claude/.config/systemd/user/cc-xvfb.service
-install -d -m 755 -o claude -g claude /home/claude/.config/systemd/user/default.target.wants
-ln -sf /home/claude/.config/systemd/user/cc-xvfb.service /home/claude/.config/systemd/user/default.target.wants/cc-xvfb.service
+sudo -u claude -H bash -lc '
+set -euo pipefail
+mkdir -p "$HOME/.config/systemd/user/default.target.wants"
+rm -f "$HOME/.config/systemd/user/cc-xvfb.service"
+cat > "$HOME/.config/systemd/user/cc-xvfb.service"
+chmod 644 "$HOME/.config/systemd/user/cc-xvfb.service"
+ln -sf "$HOME/.config/systemd/user/cc-xvfb.service" "$HOME/.config/systemd/user/default.target.wants/cc-xvfb.service"
+' < "$STAGE/iac/configs/cc-xvfb.service"
 systemctl start "user@${CLAUDE_UID}.service" || true
 sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload || true
 sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now cc-xvfb.service || true
@@ -692,6 +744,9 @@ chmod 644 /etc/systemd/system/sapfir-architect.service
 
 systemctl daemon-reload
 systemctl enable --now cc-hygiene-monitor.timer cc-hygiene-asn.timer
+# Re-apply IPv6 interface lock after apt/systemd-networkd upgrades in stage 2
+systemctl reenable cc-ipv6-lock.service
+systemctl restart cc-ipv6-lock.service
 /usr/local/bin/cc-hygiene verify >/dev/null || true
 
 if [[ -s /etc/architect-secrets/private/telegram-bot.token ]]; then

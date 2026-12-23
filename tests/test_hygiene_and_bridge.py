@@ -39,6 +39,9 @@ class TestHygieneAndBridge(unittest.TestCase):
             "https://code.claude.com/docs",
             "https://anthropic.com/legal",
             "https://console.anthropic.com/settings",
+            "https://clau.de/chat",
+            "https://api.anthropic.io/v1",
+            "https://claude.gg/join",
         ):
             r = bridge.handle_payload({"action": "open_url", "url": url})
             self.assertTrue(r["ok"], url)
@@ -144,6 +147,20 @@ class TestHygieneAndBridge(unittest.TestCase):
             self.assertEqual(out_path.stat().st_mode & 0o111, 0)
         finally:
             out_path.unlink(missing_ok=True)
+
+        # Long filenames (>130 chars) must truncate the stem while preserving the safe extension
+        long_r = bridge.handle_payload({
+            "action": "open_push_file",
+            "filename": ("very-long-report-name-" * 8) + ".pdf",
+            "data_b64": base64.b64encode(b"%PDF-1.4\n").decode("ascii"),
+        })
+        self.assertTrue(long_r["ok"], long_r)
+        long_out = Path(long_r["path"])
+        try:
+            self.assertEqual(long_out.suffix, ".pdf")
+            self.assertLessEqual(len(long_out.name), 150)
+        finally:
+            long_out.unlink(missing_ok=True)
 
     def test_port_watcher_filters_protected_and_privileged_ports(self):
         raw = [22, 80, 443, 3000, 5173, 8070, 8076, 9222, 9229, 9233, 10880, 18420, 47300, 47301, 55484, 70000]
@@ -651,14 +668,15 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIn(r"grep -q '\[ACTIVE\]'", frontier_src)
 
     def test_port_watcher_multi_project_degraded_mutagen_and_url_handler(self):
-        # Reset in_frontier across Identifier / --- boundaries so non-frontier errors never bleed in
+        # Real Mutagen output places Name: BEFORE Identifier:, separated by ---
         mut_mixed = (
             "--------------------------------------------------------------------------------\n"
             "Name: frontier-app1\n"
+            "Identifier: sync_frontier_1\n"
             "Status: Watching for changes\n"
             "--------------------------------------------------------------------------------\n"
-            "Identifier: sync_other\n"
             "Name: unrelated-sync\n"
+            "Identifier: sync_other\n"
             "Status: Halted on root error\n"
             "Conflicts:\n"
             "  (alpha) foo.txt\n"
@@ -737,6 +755,7 @@ EXPECTED_SETTINGS_SHA256=""
         vps_cfg = json.loads((REPO / "iac" / "configs" / "claude-settings-vps.json").read_text(encoding="utf-8"))
         self.assertNotIn("skipAutoPermissionPrompt", vps_cfg)
         self.assertNotIn("permissions", vps_cfg)
+        self.assertEqual(vps_cfg.get("enabledPlugins"), {})
         owner_cfg = json.loads((REPO / "iac" / "configs" / "claude-settings-owner.json").read_text(encoding="utf-8"))
         self.assertTrue(owner_cfg.get("skipAutoPermissionPrompt"))
         self.assertEqual((owner_cfg.get("permissions") or {}).get("defaultMode"), "auto")
@@ -1271,11 +1290,17 @@ EXPECTED_SETTINGS_SHA256=""
 
             prefs = json.loads((prof / "Default" / "Preferences").read_text(encoding="utf-8"))
             self.assertEqual(prefs["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp")
-            self.assertIs(prefs["webrtc"]["multiple_routes_enabled"], False)
-            self.assertIs(prefs["webrtc"]["nonproxied_udp_enabled"], False)
+            self.assertNotIn("multiple_routes_enabled", prefs["webrtc"])
+            self.assertNotIn("nonproxied_udp_enabled", prefs["webrtc"])
             self.assertEqual(prefs["intl"]["accept_languages"], "en-US,en")
             self.assertEqual(prefs["intl"]["selected_languages"], "en-US,en")
-            self.assertIs(prefs["dns_prefetching"]["enabled"], False)
+            self.assertEqual(prefs["net"]["network_prediction_options"], 2)
+            self.assertNotIn("dns_prefetching", prefs)
+            self.assertEqual(prefs["proxy"]["mode"], "fixed_servers")
+            self.assertEqual(prefs["proxy"]["server"], "socks5://127.0.0.1:10880")
+            self.assertEqual(prefs["proxy"]["bypass_list"], "<-loopback>")
+            cs = prefs["profile"]["default_content_setting_values"]
+            self.assertEqual((cs["geolocation"], cs["media_stream_mic"], cs["media_stream_camera"]), (2, 2, 2))
 
             state = json.loads((prof / "Local State").read_text(encoding="utf-8"))
             self.assertEqual(state["dns_over_https"]["mode"], "off")
@@ -1285,6 +1310,8 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertNotIn("--force-webrtc-ip-handling-policy", src)
             self.assertNotIn("--enforce-webrtc-ip-permission-check", src)
             self.assertIn("-AppleLanguages", src)
+            self.assertIn("--no-startup-window", src)
+            self.assertIn("SingletonLock", src)
             boot_src = (REPO / "iac" / "bootstrap-vps.sh").read_text(encoding="utf-8")
             self.assertIn("CLAUDE_INSTALL_ALLOW_SUDO=1", boot_src)
 
@@ -1311,6 +1338,8 @@ EXPECTED_SETTINGS_SHA256=""
                     "import json, os, sys\n"
                     f"print(json.dumps({{'tag': {tag!r}, 'argv': sys.argv[1:], 'tz': os.environ.get('TZ'), "
                     "'lang': os.environ.get('LANG'), 'lc_all': os.environ.get('LC_ALL'), "
+                    "'lc_ident': os.environ.get('LC_IDENTIFICATION'), "
+                    "'ssh_conn': os.environ.get('SSH_CONNECTION'), "
                     "'entrypoint': os.environ.get('CLAUDE_CODE_ENTRYPOINT')}))\n",
                     encoding="utf-8",
                 )
@@ -1325,6 +1354,8 @@ EXPECTED_SETTINGS_SHA256=""
                 **os.environ,
                 "LANG": "ru_RU.UTF-8",
                 "LC_ALL": "ru_RU.UTF-8",
+                "LC_IDENTIFICATION": "ru_RU.UTF-8",
+                "SSH_CONNECTION": "198.51.100.5 55000 203.0.113.10 22",
                 "LANGUAGE": "ru",
                 "TZ": "Europe/Moscow",
                 "CLAUDE_CODE_ENTRYPOINT": "claude-vscode",
@@ -1342,6 +1373,8 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertEqual(d1["tz"], "Asia/Singapore")
             self.assertIn(d1["lang"], ("en_US.UTF-8", "C.UTF-8"))
             self.assertIsNone(d1["lc_all"])
+            self.assertIsNone(d1["lc_ident"])
+            self.assertIsNone(d1["ssh_conn"])
             self.assertEqual(hyg_log.read_text(encoding="utf-8").strip(), "preflight")
 
             # 2. VS Code claudeCode.claudeProcessWrapper contract (`wrapper <bundled_claude> <args...>`)
@@ -1383,11 +1416,28 @@ EXPECTED_SETTINGS_SHA256=""
                 **os.environ,
                 "CC_HYGIENE_CONFIG": str(fake_cfg),
                 "CC_HYGIENE_CLAUDE_JSON": str(td_p / "missing.json"),
-                "LANG": "ru_RU.UTF-8",
+                "LANG": "en_RU.UTF-8",
+                "LC_IDENTIFICATION": "ru_RU.UTF-8",
+                "LD_PRELOAD": "/tmp/evil.so",
             }
             p = subprocess.run(["bash", str(HYGIENE), "preflight"], env=env, text=True, capture_output=True)
             self.assertEqual(p.returncode, 77)
-            self.assertIn("regional locale leak in env on SG server: LANG=ru_RU.UTF-8", p.stderr)
+            self.assertIn("regional locale leak in env on SG server: LANG=en_RU.UTF-8", p.stderr)
+            self.assertIn("regional locale leak in env on SG server: LC_IDENTIFICATION=ru_RU.UTF-8", p.stderr)
+            self.assertIn("forbidden env var set: LD_PRELOAD", p.stderr)
+
+            # Settings file with mismatched TZ or en_RU locale must also fail closed
+            fake_settings.write_text(
+                json.dumps({"env": {"TZ": "Europe/Moscow", "LANG": "en_RU.UTF-8", "NODE_OPTIONS": "--require /tmp/x.js"}}),
+                encoding="utf-8",
+            )
+            clean_env = {k: v for k, v in env.items() if k not in ("LANG", "LC_IDENTIFICATION", "LD_PRELOAD") and not k.startswith("LC_")}
+            clean_env["LANG"] = "en_US.UTF-8"
+            p2 = subprocess.run(["bash", str(HYGIENE), "preflight"], env=clean_env, text=True, capture_output=True)
+            self.assertEqual(p2.returncode, 77)
+            self.assertIn("settings.json:env.TZ=Europe/Moscow!=Asia/Singapore", p2.stderr)
+            self.assertIn("settings.json:env.LANG=en_RU.UTF-8", p2.stderr)
+            self.assertIn("settings.json:env.NODE_OPTIONS", p2.stderr)
 
 
 if __name__ == "__main__":

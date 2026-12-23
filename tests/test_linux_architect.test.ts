@@ -30,10 +30,20 @@ describe("Linux VPS policy.ts perimeter barrier", () => {
     expect(classifyBash("curl -s http://127.0.0.1:47301/botproxy/getMe", baseCtx).decision).toBe("deny");
   });
 
+  test("denies combined shell flags like bash -ec and sh -euc", () => {
+    expect(classifyBash('bash -ec "nft flush ruleset"', baseCtx).decision).toBe("deny");
+    expect(classifyBash('sh -euc "cat /etc/architect-secrets/hook.secret"', baseCtx).decision).toBe("deny");
+  });
+
   test("denies non-Bash file tools (Read/Write/Edit/Grep/Glob) against VPS perimeter & Architect state", () => {
     expect(classifyTool("Read", { file_path: "/etc/architect-secrets/private/telegram-bot.token" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Write", { file_path: "/home/claude/.architect/state/owner.json" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Edit", { file_path: "/home/claude/.claude/settings.json" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Edit", { file_path: "../.claude/settings.json" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Write", { file_path: "/home/claude/.vscode-server/data/Machine/settings.json" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Edit", { file_path: "/home/claude/.cursor-server/data/Machine/settings.json" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Write", { file_path: "/home/claude/.architect/config.local.json" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Write", { file_path: "/home/claude/.claude/CLAUDE.md" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Grep", { path: "/etc/architect-secrets" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Glob", { path: "/etc/cc-hygiene" }, baseCtx).decision).toBe("deny");
   });
@@ -153,6 +163,98 @@ describe("Linux tg-proxy.ts token isolation & response scrubbing", () => {
       expect(seenPath).toBe(`/bot${realToken}/getMe`);
       expect(bodyText).not.toContain(realToken);
       expect(bodyText).toContain("<REDACTED_BOT_TOKEN>");
+    } finally {
+      proc.kill();
+      await proc.exited;
+      upstream.stop(true);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("locks first paired numeric owner chat_id and blocks mismatched or non-numeric targets with HTTP 403", async () => {
+    const realToken = "999888777:AAABBBCCCDDDEEEFFFGGGHHHIIIJJJKKK222";
+    const tmp = mkdtempSync(join(tmpdir(), "frontier-tgowner-"));
+    const tokenFile = join(tmp, "telegram-bot.token");
+    const ownerFile = join(tmp, "owner.json");
+    writeFileSync(tokenFile, realToken + "\n", { mode: 0o600 });
+
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const proxyPort = 47398;
+    const proc = Bun.spawn(
+      ["bun", join(import.meta.dir, "..", "vps-stack", "architect-linux", "src", "tg-proxy.ts")],
+      {
+        env: {
+          ...process.env,
+          TG_PROXY_PORT: String(proxyPort),
+          TG_PROXY_TOKEN_FILE: tokenFile,
+          TG_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.port}`,
+          ARCH_LOCKED_OWNER_FILE: ownerFile,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+
+    try {
+      let ok1: Response | null = null;
+      for (let i = 0; i < 30; i++) {
+        try {
+          ok1 = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ chat_id: 123456789, text: "paired" }),
+          });
+          break;
+        } catch {
+          await Bun.sleep(100);
+        }
+      }
+      expect(ok1?.status).toBe(200);
+      const locked = JSON.parse(readFileSync(ownerFile, "utf8")) as { id: number };
+      expect(locked.id).toBe(123456789);
+
+      // Same owner succeeds
+      const ok2 = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: 123456789, text: "hello again" }),
+      });
+      expect(ok2.status).toBe(200);
+
+      // Mismatched numeric chat_id rejected with 403
+      const badChat = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: 987654321, text: "exfil" }),
+      });
+      expect(badChat.status).toBe(403);
+
+      // Non-numeric @channel exfiltration rejected with 403
+      const badChan = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: "@attacker_channel", text: "exfil" }),
+      });
+      expect(badChan.status).toBe(403);
+
+      // Multipart sendDocument with mismatched chat_id rejected with 403
+      const fd = new FormData();
+      fd.append("chat_id", "987654321");
+      fd.append("document", new Blob(["secret"]), "secret.txt");
+      const badDoc = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendDocument`, {
+        method: "POST",
+        body: fd,
+      });
+      expect(badDoc.status).toBe(403);
     } finally {
       proc.kill();
       await proc.exited;

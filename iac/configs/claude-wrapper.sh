@@ -11,8 +11,11 @@ export TZ="__EXPECTED_TZ__"
 export BROWSER="${BROWSER:-/usr/local/bin/xdg-open}"
 export CC_MAC_BRIDGE_SOCK="${CC_MAC_BRIDGE_SOCK:-/run/user/$(id -u)/mac-bridge.sock}"
 
-# Normalize process locale to clean UTF-8 server locale so client SendEnv/IDE locale never leaks
-unset LC_ALL LC_CTYPE LC_MESSAGES LC_TIME LC_NUMERIC LC_MONETARY LC_COLLATE LANGUAGE
+# Normalize process locale and strip client SSH/TTY metadata so client IP or locale never leaks
+unset SSH_CONNECTION SSH_CLIENT SSH_TTY LANGUAGE
+while IFS= read -r _lc_var; do
+  [[ -n "$_lc_var" ]] && unset "$_lc_var"
+done < <(compgen -v LC_ || true)
 if locale -a 2>/dev/null | grep -Eqi '^en_US\.utf-?8$'; then
   export LANG="en_US.UTF-8"
 else
