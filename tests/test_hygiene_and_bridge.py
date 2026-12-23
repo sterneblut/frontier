@@ -1480,14 +1480,14 @@ EXPECTED_SETTINGS_SHA256=""
                 **os.environ,
                 "CC_HYGIENE_CONFIG": str(fake_cfg),
                 "CC_HYGIENE_CLAUDE_JSON": str(td_p / "missing.json"),
-                "LANG": "en_RU.UTF-8",
-                "LC_IDENTIFICATION": "ru_RU.UTF-8",
+                "LANG": "ru-KZ",
+                "LC_IDENTIFICATION": "en_RU.UTF-8",
                 "LD_PRELOAD": "/tmp/evil.so",
             }
             p = subprocess.run(["bash", str(HYGIENE), "preflight"], env=env, text=True, capture_output=True)
             self.assertEqual(p.returncode, 77)
-            self.assertIn("regional locale leak in env on SG server: LANG=en_RU.UTF-8", p.stderr)
-            self.assertIn("regional locale leak in env on SG server: LC_IDENTIFICATION=ru_RU.UTF-8", p.stderr)
+            self.assertIn("regional locale leak in env on SG server: LANG=ru-KZ", p.stderr)
+            self.assertIn("regional locale leak in env on SG server: LC_IDENTIFICATION=en_RU.UTF-8", p.stderr)
             self.assertIn("forbidden env var set: LD_PRELOAD", p.stderr)
 
             # Settings file with mismatched TZ, en_RU locale, disableAllHooks, or DISABLE_TELEMETRY=0 must fail closed

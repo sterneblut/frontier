@@ -65,30 +65,71 @@ function persistLockedOwnerId(chatId: string): boolean {
   }
 }
 
-function extractChatId(url: URL, contentType: string, bodyBytes: Uint8Array | null): string | null {
-  const fromQuery = url.searchParams.get("chat_id");
-  if (fromQuery !== null) return fromQuery.trim();
-  if (!bodyBytes || bodyBytes.byteLength === 0) return null;
-  const ct = contentType.toLowerCase();
-  if (ct.includes("application/json")) {
-    try {
-      const obj = JSON.parse(new TextDecoder().decode(bodyBytes)) as Record<string, unknown>;
-      if (obj && typeof obj === "object" && obj.chat_id !== undefined && obj.chat_id !== null) {
-        return String(obj.chat_id).trim();
-      }
-    } catch {
-      return "";
-    }
-  } else if (ct.includes("application/x-www-form-urlencoded")) {
-    const params = new URLSearchParams(new TextDecoder().decode(bodyBytes));
-    const v = params.get("chat_id");
-    if (v !== null) return v.trim();
-  } else if (ct.includes("multipart/form-data")) {
-    const head = new TextDecoder("latin1").decode(bodyBytes.subarray(0, Math.min(bodyBytes.byteLength, 65536)));
-    const m = head.match(/name="chat_id"\r?\n(?:\s*[^\r\n]+\r?\n)*\r?\n([^\r\n]+)/);
-    if (m) return m[1].trim();
+type ChatIdResult =
+  | { ok: true; chatId: string; normalizedBody?: Uint8Array }
+  | { ok: false; reason: string };
+
+async function inspectOutgoingChatId(
+  req: Request,
+  url: URL,
+  bodyBytes: Uint8Array | null,
+): Promise<ChatIdResult> {
+  const candidates: string[] = [];
+  for (const q of url.searchParams.getAll("chat_id")) {
+    candidates.push(q.trim());
   }
-  return null;
+
+  let normalizedBody: Uint8Array | undefined = undefined;
+  if (bodyBytes && bodyBytes.byteLength > 0) {
+    const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+    if (ct.includes("application/json")) {
+      try {
+        const obj = JSON.parse(new TextDecoder().decode(bodyBytes)) as Record<string, unknown>;
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+          return { ok: false, reason: "invalid JSON body on outgoing chat method" };
+        }
+        if (obj.chat_id !== undefined && obj.chat_id !== null) {
+          candidates.push(String(obj.chat_id).trim());
+        }
+        // Re-serialize canonical JSON to eliminate duplicate-key parser differentials
+        normalizedBody = new TextEncoder().encode(JSON.stringify(obj));
+      } catch {
+        return { ok: false, reason: "malformed JSON body on outgoing chat method" };
+      }
+    } else if (ct.includes("application/x-www-form-urlencoded")) {
+      const params = new URLSearchParams(new TextDecoder().decode(bodyBytes));
+      for (const v of params.getAll("chat_id")) {
+        candidates.push(v.trim());
+      }
+    } else if (ct.includes("multipart/form-data")) {
+      try {
+        const fd = await new Response(bodyBytes, { headers: { "content-type": req.headers.get("content-type") ?? "" } }).formData();
+        for (const v of fd.getAll("chat_id")) {
+          if (typeof v !== "string") {
+            return { ok: false, reason: "non-string multipart chat_id blocked" };
+          }
+          candidates.push(v.trim());
+        }
+      } catch {
+        return { ok: false, reason: "malformed multipart body on outgoing chat method" };
+      }
+    } else {
+      return { ok: false, reason: "unsupported content-type on outgoing chat method" };
+    }
+  }
+
+  if (candidates.length === 0) {
+    return { ok: false, reason: "missing chat_id blocked by frontier tg-proxy" };
+  }
+  const unique = new Set(candidates);
+  if (unique.size !== 1) {
+    return { ok: false, reason: "conflicting chat_id parameters blocked by frontier tg-proxy" };
+  }
+  const chatId = candidates[0];
+  if (!NUMERIC_CHAT_ID_RE.test(chatId)) {
+    return { ok: false, reason: "non-numeric chat_id blocked by frontier tg-proxy" };
+  }
+  return { ok: true, chatId, normalizedBody };
 }
 
 function forbidden(description: string): Response {
@@ -152,10 +193,14 @@ Bun.serve({
     }
 
     if (isOutgoingChatCall) {
-      const chatId = extractChatId(url, req.headers.get("content-type") ?? "", bodyBytes);
-      if (chatId === null || !NUMERIC_CHAT_ID_RE.test(chatId)) {
-        return forbidden("missing or non-numeric chat_id blocked by frontier tg-proxy");
+      const checked = await inspectOutgoingChatId(req, url, bodyBytes);
+      if (!checked.ok) {
+        return forbidden(checked.reason);
       }
+      if (checked.normalizedBody !== undefined) {
+        forwardBody = checked.normalizedBody;
+      }
+      const chatId = checked.chatId;
       // Reload in case owner.json was created externally before first call
       if (lockedOwnerId === null) {
         lockedOwnerId = loadLockedOwnerId();
@@ -171,6 +216,9 @@ Bun.serve({
 
     const headers = new Headers(req.headers);
     headers.delete("host");
+    if (forwardBody instanceof Uint8Array) {
+      headers.delete("content-length");
+    }
     try {
       const upstreamRes = await fetch(`${UPSTREAM}${targetPath}`, {
         method: req.method,

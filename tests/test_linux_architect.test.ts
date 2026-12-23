@@ -255,6 +255,32 @@ describe("Linux tg-proxy.ts token isolation & response scrubbing", () => {
         body: fd,
       });
       expect(badDoc.status).toBe(403);
+
+      // Query-vs-body precedence bypass (?chat_id=owner + JSON body attacker) rejected with 403
+      const badSmuggle = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage?chat_id=123456789`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: 987654321, text: "smuggled" }),
+      });
+      expect(badSmuggle.status).toBe(403);
+
+      // Duplicate query parameter pollution (?chat_id=owner&chat_id=attacker) rejected with 403
+      const badDupQuery = await fetch(
+        `http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage?chat_id=123456789&chat_id=987654321`,
+        { method: "POST" },
+      );
+      expect(badDupQuery.status).toBe(403);
+
+      // Multipart duplicate chat_id (owner first, attacker second) rejected with 403
+      const fdDup = new FormData();
+      fdDup.append("chat_id", "123456789");
+      fdDup.append("document", new Blob(["secret"]), "secret.txt");
+      fdDup.append("chat_id", "987654321");
+      const badMultipartDup = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendDocument`, {
+        method: "POST",
+        body: fdDup,
+      });
+      expect(badMultipartDup.status).toBe(403);
     } finally {
       proc.kill();
       await proc.exited;

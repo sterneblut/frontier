@@ -161,13 +161,13 @@ check_tz_and_ntp() {
   if [[ -n "${EXPECTED_CF_LOC:-}" && "$EXPECTED_CF_LOC" != "RU" ]]; then
     local lv
     for lv in LANG LANGUAGE; do
-      if [[ "${!lv:-}" =~ (^|[_.-])[Rr][Uu]($|[_.-@]) ]]; then
+      if [[ "${!lv:-}" =~ (^|[_.@-])[Rr][Uu]($|[_.@-]) ]]; then
         add_fail "regional locale leak in env on ${EXPECTED_CF_LOC} server: ${lv}=${!lv}"
       fi
     done
     while IFS= read -r lv; do
       [[ -n "$lv" ]] || continue
-      if [[ "${!lv:-}" =~ (^|[_.-])[Rr][Uu]($|[_.-@]) ]]; then
+      if [[ "${!lv:-}" =~ (^|[_.@-])[Rr][Uu]($|[_.@-]) ]]; then
         add_fail "regional locale leak in env on ${EXPECTED_CF_LOC} server: ${lv}=${!lv}"
       fi
     done < <(compgen -v LC_ || true)
@@ -301,7 +301,7 @@ cwd_logical = Path(sys.argv[2])
 expected_tz = sys.argv[3]
 expected_loc = sys.argv[4]
 prod_mode = (sys.argv[5] == "1")
-RU_LOCALE_RE = re.compile(r"(^|[_.-])ru($|[_.-@])", re.I)
+RU_LOCALE_RE = re.compile(r"(^|[_.@-])ru($|[_.@-])", re.I)
 FORBIDDEN_ENV = {
     "ANTHROPIC_BASE_URL", "ANTHROPIC_API_HOST", "ANTHROPIC_ASSETS_HOST",
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS",
