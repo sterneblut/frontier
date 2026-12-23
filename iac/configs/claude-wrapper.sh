@@ -92,7 +92,7 @@ validate_worker_settings_path() {
   [[ -n "$cand_real" && "$cand_real" == "$allow_real" ]] || return 1
   local py_bin="python3"
   [[ -x /usr/bin/python3 ]] && py_bin="/usr/bin/python3"
-  "$py_bin" - "$cand_real" <<'PY' 2>/dev/null
+  "$py_bin" -I - "$cand_real" <<'PY' 2>/dev/null
 import json, sys
 p = sys.argv[1]
 try:
@@ -104,15 +104,21 @@ if not isinstance(d, dict) or set(d.keys()) != {"hooks"}:
 hooks = d.get("hooks")
 if not isinstance(hooks, dict) or not hooks or not set(hooks.keys()).issubset({"Notification"}):
     sys.exit(1)
+ALLOWED_CMDS = {
+    "/usr/local/bin/bun /opt/frontier/architect-linux/src/hook.ts",
+    "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/hook.ts'",
+}
 for entries in hooks.values():
     if not isinstance(entries, list) or not entries:
         sys.exit(1)
     for group in entries:
-        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list) or not group["hooks"]:
             sys.exit(1)
         for h in group["hooks"]:
-            cmd = str((h or {}).get("command") or "")
-            if "/opt/frontier/architect-linux/src/hook.ts" not in cmd:
+            if not isinstance(h, dict) or h.get("type") != "command":
+                sys.exit(1)
+            cmd = str(h.get("command") or "").strip()
+            if cmd not in ALLOWED_CMDS:
                 sys.exit(1)
 sys.exit(0)
 PY

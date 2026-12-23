@@ -270,12 +270,15 @@ if [[ -f "$REL_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
   shopt -u nullglob
   PERMIT_ROOT="no"
   [[ "$ADMIN_USER" == "root" ]] && PERMIT_ROOT="prohibit-password"
+  if [[ -f /etc/ssh/sshd_config.d/00-frontier.conf ]]; then
+    cp -p /etc/ssh/sshd_config.d/00-frontier.conf "$STAGE_DIR/00-frontier.conf.prev"
+  fi
   sed \
     -e "s|__ADMIN_USER__|${ADMIN_USER}|g" \
     -e "s|__PERMIT_ROOT_LOGIN__|${PERMIT_ROOT}|g" \
     -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
-    "$REL_DIR/iac/configs/sshd-00-frontier.conf" > /etc/ssh/sshd_config.d/00-frontier.conf
-  chmod 644 /etc/ssh/sshd_config.d/00-frontier.conf
+    "$REL_DIR/iac/configs/sshd-00-frontier.conf" > "$STAGE_DIR/00-frontier.conf.new"
+  install -m 644 "$STAGE_DIR/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
   rm -f /etc/ssh/sshd_config.d/99-frontier.conf
   for login_log in /var/log/wtmp /var/log/btmp /var/log/lastlog /run/utmp; do
     if [[ -f "$login_log" ]]; then
@@ -283,7 +286,12 @@ if [[ -f "$REL_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
       chmod 640 "$login_log" 2>/dev/null || true
     fi
   done
-  sshd -t
+  if ! sshd -t; then
+    if [[ -f "$STAGE_DIR/00-frontier.conf.prev" ]]; then
+      install -m 644 "$STAGE_DIR/00-frontier.conf.prev" /etc/ssh/sshd_config.d/00-frontier.conf
+    fi
+    exit 1
+  fi
   if systemctl is-active --quiet ssh.socket; then
     systemctl restart ssh.socket
   fi

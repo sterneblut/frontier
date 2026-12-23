@@ -35,6 +35,7 @@ import termios
 import time
 import tty
 from pathlib import Path
+from typing import Callable
 
 BRACKET_START = b"\x1b[200~"
 BRACKET_END = b"\x1b[201~"
@@ -219,12 +220,12 @@ def write_all(fd: int, data: bytes) -> None:
             return
 
 
-def handle_ctrl_v(master_fd: int) -> None:
+def handle_ctrl_v(enqueue: Callable[[bytes], None]) -> None:
     ru = is_ru_lang()
     if sys.platform == "darwin":
         pb_bin = resolve_helper("cc-pasteboard")
         if not pb_bin:
-            write_all(master_fd, b"\x16")
+            enqueue(b"\x16")
             return
         try:
             r = subprocess.run([pb_bin, "--mode", "smart-paste"], capture_output=True, text=True, timeout=15)
@@ -233,15 +234,15 @@ def handle_ctrl_v(master_fd: int) -> None:
             out = ""
         if out == "IMAGE_PUSHED":
             send_ui_hud("success", "Скриншот вставлен" if ru else "Screenshot pasted")
-            write_all(master_fd, b"\x16")
+            enqueue(b"\x16")
             return
         if out.startswith("FILES:"):
             paths = out[6:].strip()
             if paths:
                 send_ui_hud("success", "Файл добавлен в промпт" if ru else "File attached to prompt")
-                write_all(master_fd, BRACKET_START + (paths + " ").encode("utf-8") + BRACKET_END)
+                enqueue(BRACKET_START + (paths + " ").encode("utf-8") + BRACKET_END)
                 return
-        write_all(master_fd, b"\x16")
+        enqueue(b"\x16")
         return
 
     # Linux Wayland / X11 on-demand clipboard check on Ctrl+V
@@ -264,7 +265,7 @@ def handle_ctrl_v(master_fd: int) -> None:
 
     lines = [ln.strip() for ln in types_raw.splitlines() if ln.strip()]
     if not lines or "x-kde-passwordManagerHint" in lines:
-        write_all(master_fd, b"\x16")
+        enqueue(b"\x16")
         return
 
     if "text/uri-list" in lines:
@@ -287,7 +288,7 @@ def handle_ctrl_v(master_fd: int) -> None:
         if cands:
             pushed = push_dropped_files(cands)
             if pushed:
-                write_all(master_fd, BRACKET_START + (" ".join(pushed) + " ").encode("utf-8") + BRACKET_END)
+                enqueue(BRACKET_START + (" ".join(pushed) + " ").encode("utf-8") + BRACKET_END)
                 return
 
     text_idx = next((i for i, t in enumerate(lines) if t == "text/plain" or t.startswith("text/plain;")), None)
@@ -299,7 +300,7 @@ def handle_ctrl_v(master_fd: int) -> None:
                 subprocess.run([clip_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
             except Exception:
                 pass
-    write_all(master_fd, b"\x16")
+    enqueue(b"\x16")
 
 
 def sync_winsize(src_fd: int, dst_fd: int) -> None:
@@ -324,6 +325,7 @@ def run_pty(cmd: list[str]) -> int:
             os._exit(127)
 
     sync_winsize(0, master_fd)
+    os.set_blocking(master_fd, False)
 
     def _on_winch(_signum: int, _frame: object) -> None:
         sync_winsize(0, master_fd)
@@ -333,9 +335,28 @@ def run_pty(cmd: list[str]) -> int:
             pass
 
     prev_winch = signal.signal(signal.SIGWINCH, _on_winch)
+    stop_requested = False
+
+    def _on_term(signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
+
+    prev_term = signal.signal(signal.SIGTERM, _on_term)
+    prev_hup = signal.signal(signal.SIGHUP, _on_term)
+
+    tx_buf = bytearray()
+
+    def queue_master(data: bytes) -> None:
+        if data:
+            tx_buf.extend(data)
 
     in_paste = False
     passthrough_paste = False
+    passthrough_tail = b""
     paste_buf = bytearray()
     paste_start_ts = 0.0
     pending_esc = bytearray()
@@ -345,11 +366,11 @@ def run_pty(cmd: list[str]) -> int:
     def flush_pending_esc() -> None:
         nonlocal pending_esc
         if pending_esc:
-            write_all(master_fd, bytes(pending_esc))
+            queue_master(bytes(pending_esc))
             pending_esc.clear()
 
     def process_input_bytes(raw: bytes) -> None:
-        nonlocal in_paste, passthrough_paste, paste_buf, paste_start_ts, pending_esc, esc_ts
+        nonlocal in_paste, passthrough_paste, passthrough_tail, paste_buf, paste_start_ts, pending_esc, esc_ts
         buf = bytes(pending_esc) + raw
         pending_esc.clear()
         i = 0
@@ -358,13 +379,19 @@ def run_pty(cmd: list[str]) -> int:
 
         while i < n:
             if passthrough_paste:
-                end_pos = buf.find(BRACKET_END, i)
+                combined = passthrough_tail + buf[i:]
+                end_pos = combined.find(BRACKET_END)
                 if end_pos != -1:
-                    write_all(master_fd, buf[i : end_pos + len(BRACKET_END)])
-                    i = end_pos + len(BRACKET_END)
+                    advance = end_pos + len(BRACKET_END) - len(passthrough_tail)
+                    if advance > 0:
+                        queue_master(buf[i : i + advance])
+                        i += advance
+                    passthrough_tail = b""
                     passthrough_paste = False
                 else:
-                    write_all(master_fd, buf[i:])
+                    queue_master(buf[i:])
+                    keep = len(BRACKET_END) - 1
+                    passthrough_tail = combined[-keep:] if len(combined) >= keep else combined
                     i = n
                 continue
 
@@ -393,11 +420,13 @@ def run_pty(cmd: list[str]) -> int:
                                 f"Uploaded {len(pushed)} files" if len(pushed) > 1 else f"Uploaded {files[0].name}"
                             )
                             send_ui_hud("success", label)
-                    write_all(master_fd, BRACKET_START + (rewritten if rewritten is not None else inner) + BRACKET_END)
+                    queue_master(BRACKET_START + (rewritten if rewritten is not None else inner) + BRACKET_END)
                     if trailing:
                         process_input_bytes(trailing)
                 elif len(paste_buf) > MAX_DROP_PASTE_BYTES:
-                    write_all(master_fd, BRACKET_START + bytes(paste_buf))
+                    keep = len(BRACKET_END) - 1
+                    passthrough_tail = bytes(paste_buf[-keep:]) if len(paste_buf) >= keep else bytes(paste_buf)
+                    queue_master(BRACKET_START + bytes(paste_buf))
                     paste_buf.clear()
                     in_paste = False
                     passthrough_paste = True
@@ -408,15 +437,15 @@ def run_pty(cmd: list[str]) -> int:
             next_esc = buf.find(b"\x1b", i)
             candidates = [p for p in (next_ctrl_v, next_esc) if p != -1]
             if not candidates:
-                write_all(master_fd, buf[i:])
+                queue_master(buf[i:])
                 break
             pos = min(candidates)
             if pos > i:
-                write_all(master_fd, buf[i:pos])
+                queue_master(buf[i:pos])
                 i = pos
 
             if buf[i : i + 1] == b"\x16":
-                handle_ctrl_v(master_fd)
+                handle_ctrl_v(queue_master)
                 i += 1
                 continue
 
@@ -432,22 +461,23 @@ def run_pty(cmd: list[str]) -> int:
                 pending_esc.extend(rem)
                 esc_ts = time.monotonic()
                 break
-            # Regular escape sequence (arrows, Shift+Enter, Alt+key, etc.) -> write ESC and continue
-            write_all(master_fd, b"\x1b")
+            # Regular escape sequence (arrows, Shift+Enter, Alt+key, etc.) -> queue ESC and continue
+            queue_master(b"\x1b")
             i += 1
 
     try:
         tty.setraw(0)
-        while True:
+        while not stop_requested:
             timeout = 0.2
             if pending_esc:
                 timeout = min(timeout, max(0.005, ESC_HOLD_TIMEOUT_S - (time.monotonic() - esc_ts)))
             if in_paste:
                 timeout = min(timeout, max(0.01, DROP_PASTE_TIMEOUT_S - (time.monotonic() - paste_start_ts)))
 
-            rlist = [master_fd] if stdin_eof else [0, master_fd]
+            rlist = [master_fd] if (stdin_eof or len(tx_buf) >= 262144) else [0, master_fd]
+            wlist = [master_fd] if tx_buf else []
             try:
-                ready, _, _ = select.select(rlist, [], [], timeout)
+                r_ready, w_ready, _ = select.select(rlist, wlist, [], timeout)
             except OSError as exc:
                 if exc.errno == errno.EINTR:
                     continue
@@ -457,25 +487,38 @@ def run_pty(cmd: list[str]) -> int:
             if pending_esc and (now - esc_ts) >= ESC_HOLD_TIMEOUT_S:
                 flush_pending_esc()
             if in_paste and (now - paste_start_ts) >= DROP_PASTE_TIMEOUT_S:
-                write_all(master_fd, BRACKET_START + bytes(paste_buf))
+                keep = len(BRACKET_END) - 1
+                passthrough_tail = bytes(paste_buf[-keep:]) if len(paste_buf) >= keep else bytes(paste_buf)
+                queue_master(BRACKET_START + bytes(paste_buf))
                 paste_buf.clear()
                 in_paste = False
                 passthrough_paste = True
 
-            if master_fd in ready:
+            if master_fd in r_ready:
                 try:
                     data = os.read(master_fd, 65536)
                 except OSError as exc:
-                    if exc.errno in (errno.EIO, errno.EBADF):
+                    if exc.errno in (errno.EINTR, errno.EAGAIN):
+                        data = None
+                    elif exc.errno in (errno.EIO, errno.EBADF):
                         break
-                    if exc.errno == errno.EINTR:
-                        continue
-                    break
-                if not data:
-                    break
-                write_all(1, data)
+                    else:
+                        break
+                if data is not None:
+                    if not data:
+                        break
+                    write_all(1, data)
 
-            if 0 in ready:
+            if master_fd in w_ready and tx_buf:
+                try:
+                    written = os.write(master_fd, tx_buf)
+                    if written > 0:
+                        del tx_buf[:written]
+                except OSError as exc:
+                    if exc.errno not in (errno.EINTR, errno.EAGAIN):
+                        break
+
+            if 0 in r_ready:
                 try:
                     data = os.read(0, 65536)
                 except OSError as exc:
@@ -489,6 +532,8 @@ def run_pty(cmd: list[str]) -> int:
     finally:
         termios.tcsetattr(0, termios.TCSADRAIN, old_tty)
         signal.signal(signal.SIGWINCH, prev_winch)
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGHUP, prev_hup)
         try:
             os.close(master_fd)
         except OSError:

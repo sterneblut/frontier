@@ -147,6 +147,14 @@ open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=Fals
 PY
   NEW_MANAGED_SHA=$(sha256sum "$STAGE_DIR/managed-settings.json" | awk '{print $1}')
   install -m 644 -o root -g root "$STAGE_DIR/managed-settings.json" /etc/claude-code/managed-settings.json
+else
+  rm -f /etc/claude-code/managed-settings.json
+fi
+if [[ -f "$PREV_DIR/iac/configs/sapfir-architect.service" ]] && grep -q '/home/claude/.architect/config.local.json' "$PREV_DIR/iac/configs/sapfir-architect.service" 2>/dev/null; then
+  if [[ -f /etc/architect-secrets/config.local.json && ! -L /home/claude/.architect ]]; then
+    chattr -i /home/claude/.architect/config.local.json 2>/dev/null || true
+    install -m 640 -o root -g claude /etc/architect-secrets/config.local.json /home/claude/.architect/config.local.json
+  fi
 fi
 
 if [[ -r /etc/cc-hygiene/config.env ]]; then

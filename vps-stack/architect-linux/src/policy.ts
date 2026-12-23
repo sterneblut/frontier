@@ -220,6 +220,21 @@ const WRAPPERS = new Set([
   "setsid", "ionice", "chrt", "taskset", "strace", "ltrace", "busybox", "unshare", "nsenter", "runuser",
 ]);
 
+const WRAPPER_ARG_FLAGS: Record<string, RegExp> = {
+  sudo: /^-(u|g|C|D|h|p|r|t|T|U|R)$/,
+  runuser: /^-(u|g|G|s)$/,
+  exec: /^-a$/,
+  caffeinate: /^-(t|w)$/,
+  stdbuf: /^-(i|o|e)$/,
+  ionice: /^-(c|n|p|P|u)$/,
+  chrt: /^-p$/,
+  taskset: /^-p$/,
+  strace: /^-(o|e|p|u|s|S|P|E|I|a|b|X)$/,
+  ltrace: /^-(o|e|p|u|s|S|P|E|I|a|b|X)$/,
+  unshare: /^-(S|G|R|w)$/,
+  nsenter: /^-(t|S|G|r|w)$/,
+};
+
 // Strips prefixes: VAR=1, env, sudo, nice -n 5, timeout 30, flock /tmp/lock, setsid, etc.
 export function stripPrefixes(t: string[]): string[] {
   let i = 0;
@@ -228,10 +243,15 @@ export function stripPrefixes(t: string[]): string[] {
     const b = basename(w);
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) i++;
     else if (WRAPPERS.has(b)) {
+      const argFlags = WRAPPER_ARG_FLAGS[b];
       i++;
       while (i < t.length && t[i].startsWith("-")) {
-        // Wrapper options that take a separate argument
-        if (/^-(u|g|C|p|c|n|o|e|s|t|f|S|w|U|G|i|o|P)$/.test(t[i]) && b !== "time" && b !== "nohup" && b !== "setsid") {
+        if (t[i] === "--") {
+          i++;
+          break;
+        }
+        // Only consume the next token when this specific wrapper flag genuinely takes a separate argument
+        if (argFlags && argFlags.test(t[i])) {
           i += 2;
         } else {
           i++;
@@ -248,14 +268,28 @@ export function stripPrefixes(t: string[]): string[] {
       if (t[i] === "-c") i++;
     } else if (b === "env") {
       i++;
-      while (i < t.length && (t[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[i]))) i++;
+      while (i < t.length && (t[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[i]))) {
+        if (t[i] === "--") {
+          i++;
+          break;
+        }
+        if (/^-(u|C|S|-unset|-chdir|-split-string)$/.test(t[i])) i += 2;
+        else i++;
+      }
     } else if (b === "nice") {
       i++;
       if (t[i] === "-n") i += 2;
       else if (t[i]?.startsWith("-")) i++;
     } else if (b === "timeout" || b === "gtimeout") {
       i++;
-      while (i < t.length && t[i].startsWith("-")) i++;
+      while (i < t.length && t[i].startsWith("-")) {
+        if (t[i] === "--") {
+          i++;
+          break;
+        }
+        if (/^-(s|k|-signal|-kill-after)$/.test(t[i])) i += 2;
+        else i++;
+      }
       i++; // the duration
     } else break;
   }
@@ -717,6 +751,9 @@ export function classifyTool(tool: string, input: Record<string, unknown>, ctx: 
 const PROTECTED_TOOL_PATHS =
   /\/etc\/architect-secrets|\/etc\/cc-hygiene|\/etc\/nftables|\/etc\/claude-code|\/usr\/local\/bin\/cc-hygiene|\/var\/lib\/architect|\/\.architect\/state|\/\.claude\/(settings[\w.-]*\.json$|\.credentials\.json$)|\/\.ssh\/id_(rsa|ed25519|ecdsa)|(^|\/)(\.credentials\.json|telegram-bot\.token|hook\.secret)$/;
 
+const PROTECTED_SEARCH_ROOTS =
+  /^\/etc(\/|$)|\/\.ssh(\/|$)|\/\.claude(\/|$)|\/\.architect(\/|$)|\/var\/lib\/architect(\/|$)/;
+
 const PROTECTED_WRITE_PATHS =
   /\/\.(vscode-server|cursor-server)\/data\/Machine\/settings\.json$|\/\.architect\/config\.local\.json$|\/\.claude\/CLAUDE\.md$/;
 
@@ -740,12 +777,21 @@ function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: Poli
       const val = input?.[k];
       if (typeof val === "string" && val.trim()) rawTargets.push(val.trim());
     }
+    const isSearch = tool === "Grep" || tool === "Glob";
+    if (isSearch) {
+      const pVal = typeof input?.path === "string" ? input.path.trim() : "";
+      const gVal = typeof input?.glob === "string" ? input.glob.trim() : (tool === "Glob" && typeof input?.pattern === "string" ? input.pattern.trim() : "");
+      if (pVal && gVal) rawTargets.push(join(pVal, gVal));
+    }
     const isMutate = ["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(tool);
     let v: Verdict = OK;
     for (const candidate of rawTargets) {
       const forms = canonicalPaths(candidate, ctx.cwd);
       if (forms.some((p) => PROTECTED_TOOL_PATHS.test(p))) {
         return deny("прямой доступ инструментов к секретам, состоянию архитектора и периметру VPS запрещён");
+      }
+      if (isSearch && forms.some((p) => PROTECTED_SEARCH_ROOTS.test(p))) {
+        return deny("поиск по защищённым каталогам секретов и системным конфигам запрещён");
       }
       if (isMutate) {
         if (forms.some((p) => PROTECTED_WRITE_PATHS.test(p))) {

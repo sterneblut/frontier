@@ -1,7 +1,7 @@
 // Frontier macOS Menu Bar App (`Frontier.app` 0.1.0, LSUIElement = true)
 // Native AppKit companion for remote Claude Code on Linux:
-//   * Zero-TCC dynamic Cmd+V interception for screenshots & Finder files (armed ONLY while a
-//     target terminal is frontmost, clipboard holds image/files, and a server session is live)
+//   * Zero-TCC dynamic Cmd+V interception for clipboard screenshots (armed ONLY while a
+//     target terminal is frontmost, clipboard holds an image, and a server session is live)
 //   * Non-activating native AppKit HUD pill anchored below status item + `~/.frontier/ui.sock`
 //   * Inline status bar activity badges (`↻` / `✓`) — zero broken UserNotifications / osascript
 //   * Smart terminal detection (running terminal first, skips unapproved Gatekeeper quarantine,
@@ -638,10 +638,13 @@ class FrontierHUDPanel: NSPanel {
 class FrontierHUDController {
     private var panel: FrontierHUDPanel?
     private var dismissWork: DispatchWorkItem?
+    private var generation: UInt64 = 0
 
     func show(style: HUDStyle, title: String, subtitle: String? = nil, anchorButton: NSStatusBarButton?, duration: TimeInterval? = nil) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.generation &+= 1
+            let gen = self.generation
             self.dismissWork?.cancel()
             self.dismissWork = nil
 
@@ -715,8 +718,9 @@ class FrontierHUDController {
                 let iv = NSImageView(frame: NSRect(x: padX, y: iconY, width: iconSize, height: iconSize))
                 iv.imageScaling = .scaleProportionallyDown
                 if let base = NSImage(systemSymbolName: symName, accessibilityDescription: nil) {
+                    let palette: [NSColor] = (symName.hasSuffix(".fill") && tint != .labelColor) ? [.white, tint] : [tint]
                     let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-                        .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
+                        .applying(NSImage.SymbolConfiguration(paletteColors: palette))
                     iv.image = base.withSymbolConfiguration(cfg) ?? base
                 }
                 fx.addSubview(iv)
@@ -769,15 +773,19 @@ class FrontierHUDController {
 
             if style != .loading {
                 let ttl = duration ?? ((style == .error || style == .warning) ? 4.2 : 2.8)
-                let work = DispatchWorkItem { [weak self] in self?.dismiss() }
+                let work = DispatchWorkItem { [weak self] in self?.dismiss(expectedGeneration: gen) }
                 self.dismissWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + ttl, execute: work)
             }
         }
     }
 
-    func dismiss() {
+    func dismiss(expectedGeneration: UInt64? = nil) {
         DispatchQueue.main.async {
+            if let expected = expectedGeneration, expected != self.generation {
+                return
+            }
+            let closingGen = self.generation
             self.dismissWork?.cancel()
             self.dismissWork = nil
             guard let p = self.panel else { return }
@@ -785,7 +793,7 @@ class FrontierHUDController {
                 ctx.duration = 0.16
                 p.animator().alphaValue = 0.0
             }, completionHandler: {
-                if p.alphaValue <= 0.01 {
+                if self.generation == closingGen && p.alphaValue <= 0.01 {
                     p.orderOut(nil)
                 }
             })
@@ -1023,7 +1031,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     // Zero-TCC Carbon hotkeys:
     //   id 2 = Ctrl+Option+D (voice dictation, always armed)
-    //   id 3 = Cmd+V (dynamically armed ONLY while target terminal is frontmost + image/files on pasteboard + online)
+    //   id 3 = Cmd+V (dynamically armed ONLY while target terminal is frontmost + image on pasteboard + online)
     var hotKeyEventHandler: EventHandlerRef?
     var dictateHotKeyRef: EventHotKeyRef?
     var cmdVHotKeyRef: EventHotKeyRef?
@@ -1358,10 +1366,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         return !(st.tmuxSessions?.isEmpty ?? true)
     }
 
+    func statusLocSuffix() -> String {
+        guard let loc = latest?.targetLoc, !loc.isEmpty else { return "" }
+        return " \(loc)"
+    }
+
     func updateDynamicCmdVHotkey() {
         let kind = classifyLocalPasteboard()
         let shouldArm = isTargetTerminalFrontmost()
-            && (kind == .image || kind == .files)
+            && kind == .image
             && hasAttachedRemoteSession()
         if shouldArm {
             armCmdVHotkey()
@@ -1393,13 +1406,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     func handleDynamicCmdV() {
         let kind = classifyLocalPasteboard()
-        guard (kind == .image || kind == .files), isTargetTerminalFrontmost(), hasAttachedRemoteSession() else {
+        guard kind == .image, isTargetTerminalFrontmost(), hasAttachedRemoteSession() else {
             disarmCmdVHotkey()
             return
         }
         guard !isSmartPasting else { return }
         isSmartPasting = true
-        setTransientBadge("arrow.triangle.2.circlepath", text: " …")
+        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, out) = runProcess(resolveHelper("cc-smart-paste"), args: [], timeoutSec: 25.0)
@@ -1407,12 +1420,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 guard let self = self else { return }
                 self.isSmartPasting = false
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
                     if out.hasPrefix("IMAGE_PASTED") {
                         self.showHUD(.success, tr("Скриншот вставлен", "Screenshot pasted"))
                     } else if out.hasPrefix("FILES_PASTED:") {
-                        let countStr = out.split(separator: ":").dropFirst().first.map(String.init) ?? "1"
-                        self.showHUD(.success, tr("Файл вставлен (\(countStr))", "File pasted (\(countStr))"))
+                        self.showHUD(.success, tr("Файл вставлен", "File pasted"))
                     }
                 } else {
                     self.clearTransientBadge()
@@ -1429,8 +1441,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             return nil
         }
         if let color = tinted {
+            let palette: [NSColor] = name.hasSuffix(".fill") ? [.white, color] : [color]
             let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+                .applying(NSImage.SymbolConfiguration(paletteColors: palette))
             let img = base.withSymbolConfiguration(cfg) ?? base
             img.isTemplate = false
             return img
@@ -1541,7 +1554,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     if rc == 0 {
-                        self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                        self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
                         self.showHUD(.success, tr("Папка «\(folderName)» подключена", "Folder “\(folderName)” synced"))
                         self.manualRefresh()
                     } else {
@@ -1569,7 +1582,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if uploaded > 0 {
-                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
                     let title = uploaded == 1
                         ? tr("Файл отправлен на сервер", "File uploaded to server")
                         : tr("Файлы отправлены на сервер (\(uploaded))", "Files uploaded to server (\(uploaded))")
@@ -1776,18 +1789,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     // MARK: - QR Phone Preview
 
     func stopQrTunnel() {
-        if let proc = qrTunnelProcess {
-            if proc.isRunning {
-                proc.terminate()
-                let deadline = Date().addingTimeInterval(0.3)
-                while proc.isRunning && Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.03)
-                }
-                if proc.isRunning {
-                    kill(proc.processIdentifier, SIGKILL)
-                }
+        guard let proc = qrTunnelProcess else { return }
+        qrTunnelProcess = nil
+        if proc.isRunning {
+            proc.terminate()
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let deadline = Date().addingTimeInterval(0.3)
+            while proc.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.03)
             }
-            qrTunnelProcess = nil
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+            proc.waitUntilExit()
         }
     }
 
@@ -1927,7 +1942,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
                     self.showHUD(.success, tr("Папка «\(folderName)» подключена", "Synced “\(folderName)”"))
                     self.manualRefresh()
                 } else {
@@ -1961,7 +1976,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
                     self.showHUD(.success, tr("Синхронизация «\(projName)» отключена", "Stopped syncing “\(projName)”"))
                     self.manualRefresh()
                 } else {
@@ -2002,7 +2017,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                         _ = openCommandInTerminal("\(shellQuote(resolveHelper("cc-mac-quarantine.sh"))) \(action)")
                     }
                 } else if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
                     let msg = currentlyActive
                         ? tr("Локальные плагины возвращены", "Local Claude plugins restored")
                         : tr("Локальные плагины на паузе", "Local Claude plugins paused")
@@ -2094,7 +2109,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 self.isTranscribing = false
                 if rc == 0 && !out.isEmpty {
                     let preview = out.count > 95 ? String(out.prefix(95)) + "…" : out
-                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
                     self.showHUD(.success, tr("Текст вставлен", "Dictation pasted"), preview)
                 } else {
                     self.updateStatusBarAppearance()
@@ -2177,7 +2192,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             let ok = openRemoteIDE(scheme: "vscode", remotePath: remote, fallbackCLI: resolveCodeCLI)
             DispatchQueue.main.async {
                 if ok {
-                    self?.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen, clearAfter: 1.2)
+                    self?.flashBadge("checkmark.circle.fill", text: self?.statusLocSuffix() ?? "", tint: .systemGreen, clearAfter: 1.2)
                 } else {
                     self?.clearTransientBadge()
                     self?.showHUD(.error, tr("VS Code не удалось открыть", "Could not open VS Code"))
@@ -2193,7 +2208,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             let ok = openRemoteIDE(scheme: "cursor", remotePath: remote, fallbackCLI: resolveCursorCLI)
             DispatchQueue.main.async {
                 if ok {
-                    self?.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen, clearAfter: 1.2)
+                    self?.flashBadge("checkmark.circle.fill", text: self?.statusLocSuffix() ?? "", tint: .systemGreen, clearAfter: 1.2)
                 } else {
                     self?.clearTransientBadge()
                     self?.showHUD(.error, tr("Cursor не удалось открыть", "Could not open Cursor"))
@@ -2215,7 +2230,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen, clearAfter: 1.5)
+                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen, clearAfter: 1.5)
                     self.hud.dismiss()
                     let lockPath = "\(FRONTIER_DIR)/chrome-auth-profile/SingletonLock"
                     if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lockPath),
@@ -2247,7 +2262,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 if rc == 0 && (self.latest?.online ?? false) {
                     let rttStr = self.latest?.rttMs.map { "\($0) \(tr("мс", "ms"))" } ?? ""
                     let sub = rttStr.isEmpty ? nil : "\(self.latest?.targetLoc ?? "VPS") · \(rttStr)"
-                    self.flashBadge("checkmark.circle.fill", text: " ✓", tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
                     self.showHUD(.success, tr("Соединение восстановлено", "Reconnected"), sub)
                 } else {
                     self.clearTransientBadge()

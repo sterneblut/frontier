@@ -53,7 +53,7 @@ log_event() {
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   local target="${HYGIENE_LOG:-/var/log/cc-hygiene/events.jsonl}"
   if [[ -w "$target" ]] || [[ -w "$(dirname "$target")" ]]; then
-    python3 -c 'import json,sys; print(json.dumps({"ts":sys.argv[1],"mode":sys.argv[2],"level":sys.argv[3],"msg":sys.argv[4]}, ensure_ascii=False))' \
+    /usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"ts":sys.argv[1],"mode":sys.argv[2],"level":sys.argv[3],"msg":sys.argv[4]}, ensure_ascii=False))' \
       "$ts" "$MODE" "$level" "$msg" >> "$target" 2>/dev/null || true
   fi
   command -v logger >/dev/null 2>&1 && logger -t cc-hygiene "${level} (${MODE}): ${msg}" 2>/dev/null || true
@@ -148,9 +148,15 @@ check_env_vars() {
     RES_OPTIONS
     LD_AUDIT
     ARCH_HOOK_FORCE_URL
+    CC_PROMPT_GUARD_NO_HYGIENE
   )
-  if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" && "$(id -u)" != "0" && "${HOME:-}" != "/home/claude" ]]; then
-    add_fail "HOME override mismatch: HOME=${HOME:-UNSET} expected=/home/claude"
+  if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" && "$(id -u)" != "0" ]]; then
+    if [[ "${HOME:-}" != "/home/claude" ]]; then
+      add_fail "HOME override mismatch: HOME=${HOME:-UNSET} expected=/home/claude"
+    fi
+    if [[ -n "${ARCH_STATE_DIR:-}" ]]; then
+      add_fail "forbidden env var set: ARCH_STATE_DIR"
+    fi
   fi
   for v in "${bad_vars[@]}"; do
     if [[ -n "${!v:-}" ]]; then
@@ -255,7 +261,7 @@ check_dns_clean() {
     fi
     if command -v resolvectl >/dev/null 2>&1; then
       local bad_dns
-      bad_dns=$(resolvectl dns 2>/dev/null | python3 -c '
+      bad_dns=$(resolvectl dns 2>/dev/null | /usr/bin/python3 -I -c '
 import re, sys
 allowed = {"1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112", "8.8.8.8", "8.8.4.4"}
 bad = []
@@ -288,7 +294,7 @@ check_nonclone_claude_json() {
   local cj="$CLAUDE_JSON_PATH"
   [[ -f "$cj" ]] || return 0
   local bad
-  bad=$(python3 - "$cj" "$MAC_HASH_SALT" "$MAC_FORBIDDEN_HASH_USERID" "$MAC_FORBIDDEN_HASH_ANONID" "$MAC_FORBIDDEN_HASH_MACHINEID" <<'PY'
+  bad=$(/usr/bin/python3 -I - "$cj" "$MAC_HASH_SALT" "$MAC_FORBIDDEN_HASH_USERID" "$MAC_FORBIDDEN_HASH_ANONID" "$MAC_FORBIDDEN_HASH_MACHINEID" <<'PY'
 import hashlib, json, os, sys
 p, salt, h_u, h_a, h_m = sys.argv[1:6]
 forbidden = {x for x in (h_u, h_a, h_m) if x}
@@ -346,7 +352,7 @@ check_settings_and_binary() {
     fi
     local bad_settings prod_mode="0"
     [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" ]] && prod_mode="1"
-    bad_settings=$(python3 - "$sp" "$PWD" "${EXPECTED_TZ:-}" "${EXPECTED_CF_LOC:-}" "$prod_mode" <<'PY'
+    bad_settings=$(/usr/bin/python3 -I - "$sp" "$PWD" "${EXPECTED_TZ:-}" "${EXPECTED_CF_LOC:-}" "$prod_mode" <<'PY'
 import json, os, re, sys
 from pathlib import Path
 
@@ -509,7 +515,7 @@ PY
         fi
       fi
       local bad_managed
-      bad_managed=$(python3 - "$mp" <<'PY'
+      bad_managed=$(/usr/bin/python3 -I - "$mp" <<'PY'
 import json, sys
 p = sys.argv[1]
 try:

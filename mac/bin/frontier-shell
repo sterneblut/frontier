@@ -136,9 +136,9 @@ if any(p.startswith(".") for p in parts) or parts[0] in ("Library", "Application
 if len(parts) == 1 and parts[0] in ("Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public"):
     sys.exit(1)
 
-# Auto-sync any normal workspace subfolder (depth >= 2, e.g. ~/Desktop/<folder>, ~/Work/<folder>)
-# OR any depth-1 folder containing a real project marker.
-if len(parts) >= 2 and parts[0] not in ("Movies", "Music", "Pictures", "Public"):
+# Auto-sync dedicated workspace subfolders (depth >= 2, excluding Downloads/Documents/Media)
+# OR any folder containing a real project marker.
+if len(parts) >= 2 and parts[0] not in ("Downloads", "Documents", "Movies", "Music", "Pictures", "Public"):
     sys.exit(0)
 
 PROJECT_MARKERS = (
@@ -235,7 +235,7 @@ ensure_dir_synced() {
   frontier_bin="$(command -v frontier 2>/dev/null || echo "$HOME/.local/bin/frontier")"
   [[ -x "$frontier_bin" ]] && command -v mutagen >/dev/null 2>&1 || return 1
 
-  # Silent zero-prompt auto-sync ONLY inside directories with real project markers (.git, package.json, etc.)
+  # Silent zero-prompt auto-sync for workspace subfolders & directories with project markers
   if [[ "${FRONTIER_NO_AUTOSYNC:-0}" != "1" ]] && should_auto_sync_dir "$sync_root"; then
     "$frontier_bin" sync add "$sync_root" >/dev/null 2>&1 && return 0
     return 1

@@ -315,6 +315,7 @@ systemctl restart systemd-resolved 2>/dev/null || true
 if [[ -f /run/systemd/resolve/stub-resolv.conf ]]; then
   ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 fi
+systemctl restart cc-ipv6-lock.service 2>/dev/null || true
 ln -sf /usr/bin/fdfind /usr/local/bin/fd || true
 [[ -x /usr/bin/batcat && ! -x /usr/local/bin/bat ]] && ln -sf /usr/bin/batcat /usr/local/bin/bat || true
 

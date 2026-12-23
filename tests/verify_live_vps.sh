@@ -302,11 +302,16 @@ PY
 REMOTE_QA
 
 echo "================================================================="
-echo "6. CHAOS RECOVERY (SSH MUX DROP) & ENCRYPTED BACKUP VERIFY"
+echo "6. CHAOS RECOVERY (ISOLATED SSH MUX DROP) & ENCRYPTED BACKUP VERIFY"
 echo "================================================================="
-ssh -O exit frontier-vps 2>/dev/null || true
+TMP_MUX="$(mktemp -u "${TMPDIR:-/tmp}/frontier-cm-doctor.XXXXXX")"
+ssh -M -S "$TMP_MUX" -o ControlPersist=30s -o BatchMode=yes frontier-vps true
+ssh -S "$TMP_MUX" -O check frontier-vps >/dev/null 2>&1
+ssh -S "$TMP_MUX" -O exit frontier-vps 2>/dev/null || true
 sleep 1
-ssh -o BatchMode=yes frontier-vps "lsattr /home/claude/.claude/settings.json | grep -q -- '-i-' && echo SETTINGS_IMMUTABLE_OK"
+ssh -S "$TMP_MUX" -o ControlMaster=auto -o ControlPersist=5s -o BatchMode=yes frontier-vps "lsattr /home/claude/.claude/settings.json | grep -q -- '-i-' && echo SETTINGS_IMMUTABLE_OK"
+ssh -S "$TMP_MUX" -O exit frontier-vps 2>/dev/null || true
+rm -f "$TMP_MUX" 2>/dev/null || true
 echo "CHAOS_MUX_HEAL_OK"
 
 "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/iac/backup-logs.sh" frontier-vps

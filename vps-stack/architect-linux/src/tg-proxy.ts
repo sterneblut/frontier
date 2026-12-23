@@ -137,6 +137,20 @@ function tryPinOwnerFromGetUpdates(bodyText: string): void {
       }
       return;
     }
+    pair.attempts = (pair.attempts ?? 0) + 1;
+    if (pair.attempts >= 5) {
+      try {
+        rmSync(PAIR_FILE, { force: true });
+      } catch {}
+      return;
+    }
+    try {
+      const dir = dirname(PAIR_FILE);
+      const tmp = join(dir, `.pair.${process.pid}.${Date.now()}.tmp`);
+      writeFileSync(tmp, JSON.stringify(pair, null, 2) + "\n", { mode: 0o640 });
+      chmodSync(tmp, 0o640);
+      renameSync(tmp, PAIR_FILE);
+    } catch {}
   }
 }
 

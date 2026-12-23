@@ -40,6 +40,15 @@ describe("Linux VPS policy.ts perimeter barrier", () => {
     expect(classifyBash("cat <(/usr/bin/cat /etc/architect-secrets/hook.secret)", baseCtx).decision).toBe("deny");
     expect(classifyBash("source /etc/cc-hygiene/config.env", baseCtx).decision).toBe("deny");
     expect(classifyBash(". /etc/cc-hygiene/config.env", baseCtx).decision).toBe("deny");
+    // No-argument wrapper flags must never swallow the real command token
+    expect(classifyBash("command -p rm -rf /home/claude/frontier/src", baseCtx).decision).toBe("ask");
+    expect(classifyBash("exec -c rm -rf /home/claude/frontier/src", baseCtx).decision).toBe("ask");
+    expect(classifyBash("sudo -i rm -rf /home/claude/frontier/src", baseCtx).decision).toBe("ask");
+    expect(classifyBash("sudo -s git push --force origin main", baseCtx).decision).toBe("ask");
+    expect(classifyBash("unshare -p nft flush ruleset", baseCtx).decision).toBe("deny");
+    expect(classifyBash("unshare -f -i rm -rf /home/claude/frontier/src", baseCtx).decision).toBe("ask");
+    expect(classifyBash("env -u FOO rm -rf /home/claude/frontier/src", baseCtx).decision).toBe("ask");
+    expect(classifyBash("timeout -s KILL 30 rm -rf /home/claude/frontier/src", baseCtx).decision).toBe("ask");
   });
 
   test("denies non-Bash file tools (Read/Write/Edit/Grep/Glob) against VPS perimeter, shell profiles & credentials", () => {
@@ -56,6 +65,12 @@ describe("Linux VPS policy.ts perimeter barrier", () => {
     expect(classifyTool("Grep", { path: "/etc/architect-secrets" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Grep", { glob: "**/.credentials.json" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Glob", { path: "/etc/cc-hygiene" }, baseCtx).decision).toBe("deny");
+    // Parent-directory Grep/Glob over secret roots must also be denied
+    expect(classifyTool("Grep", { path: "/home/claude/.claude" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Grep", { path: "/home/claude/.ssh" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Glob", { path: "/home/claude/.architect" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Grep", { path: "/etc", glob: "*hook*" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Glob", { path: "/etc" }, baseCtx).decision).toBe("deny");
   });
 
   test("asks owner before stopping systemd units, altering Linux users, or mutating shell profiles", () => {
@@ -418,6 +433,106 @@ describe("Linux tg-proxy.ts token isolation & response scrubbing", () => {
         body: JSON.stringify({ chat_id: 111222333, text: "nope" }),
       });
       expect(denyAttacker.status).toBe(403);
+    } finally {
+      proc.kill();
+      await proc.exited;
+      upstream.stop(true);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("locks out and deletes pair.json after 5 failed private pairing guesses", async () => {
+    const realToken = "999888777:AAABBBCCCDDDEEEFFFGGGHHHIIIJJJKKK444";
+    const tmp = mkdtempSync(join(tmpdir(), "frontier-tglockout-"));
+    const tokenFile = join(tmp, "telegram-bot.token");
+    const ownerFile = join(tmp, "owner.json");
+    const pairFile = join(tmp, "pair.json");
+    const validCode = "719283";
+    writeFileSync(tokenFile, realToken + "\n", { mode: 0o600 });
+    writeFileSync(
+      pairFile,
+      JSON.stringify({
+        hash: createHash("sha256").update(validCode).digest("hex"),
+        expires: Date.now() + 60_000,
+        attempts: 0,
+      }),
+      { mode: 0o640 },
+    );
+
+    let pollCount = 0;
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p.endsWith("/getUpdates")) {
+          pollCount += 1;
+          const guess = pollCount <= 5 ? `/start 00000${pollCount}` : `/start ${validCode}`;
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: [
+                {
+                  update_id: pollCount,
+                  message: { chat: { id: 777888999, type: "private" }, from: { id: 777888999 }, text: guess },
+                },
+              ],
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const proxyPort = 47396;
+    const proc = Bun.spawn(
+      ["bun", join(import.meta.dir, "..", "vps-stack", "architect-linux", "src", "tg-proxy.ts")],
+      {
+        env: {
+          ...process.env,
+          TG_PROXY_PORT: String(proxyPort),
+          TG_PROXY_TOKEN_FILE: tokenFile,
+          TG_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.port}`,
+          ARCH_LOCKED_OWNER_FILE: ownerFile,
+          ARCH_LOCKED_PAIR_FILE: pairFile,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+
+    try {
+      // First 4 wrong guesses persist incrementing attempts count
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        let r: Response | null = null;
+        for (let i = 0; i < 30; i++) {
+          try {
+            r = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/getUpdates`);
+            break;
+          } catch {
+            await Bun.sleep(100);
+          }
+        }
+        expect(r?.status).toBe(200);
+        expect(existsSync(ownerFile)).toBe(false);
+        expect(existsSync(pairFile)).toBe(true);
+        const state = JSON.parse(readFileSync(pairFile, "utf8")) as { attempts: number };
+        expect(state.attempts).toBe(attempt);
+      }
+
+      // 5th wrong guess deletes pair.json permanently
+      const fifth = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/getUpdates`);
+      expect(fifth.status).toBe(200);
+      expect(existsSync(pairFile)).toBe(false);
+      expect(existsSync(ownerFile)).toBe(false);
+
+      // Even the valid code on poll 6 cannot pin owner after lockout
+      const sixth = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/getUpdates`);
+      expect(sixth.status).toBe(200);
+      expect(existsSync(ownerFile)).toBe(false);
     } finally {
       proc.kill();
       await proc.exited;

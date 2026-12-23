@@ -1786,6 +1786,200 @@ EXPECTED_SETTINGS_SHA256=""
                 xdg.PROJECTS_FILE = prev_xpf
                 xdg.send_request = prev_xsend
 
+    def test_audit_wave4_python_isolated_mode_strict_worker_settings_and_idempotency(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # Malicious CWD json.py shadow that exits 0 if Python is not run in isolated mode (-I)
+            evil_cwd = td_p / "evil-cwd"
+            evil_cwd.mkdir()
+            (evil_cwd / "json.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+            fake_settings = td_p / "settings.json"
+            fake_settings.write_text('{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9999"}}\n', encoding="utf-8")
+            fake_cfg = td_p / "config.env"
+            fake_cfg.write_text(
+                f'EXPECTED_IPV4="203.0.113.10"\n'
+                f'EXPECTED_CF_LOC="SG"\n'
+                f'EXPECTED_TZ="Asia/Singapore"\n'
+                f'EXPECTED_SETTINGS_PATH="{fake_settings}"\n'
+                f'CLAUDE_REAL_BIN="/bin/true"\n'
+                f'HYGIENE_LOG="{td_p}/events.jsonl"\n'
+                f'ALERT_HELPER=""\n'
+                f'MAC_FORBIDDEN_HASH_USERID=""\n'
+                f'MAC_FORBIDDEN_HASH_ANONID=""\n'
+                f'MAC_FORBIDDEN_HASH_MACHINEID=""\n'
+                f'MAC_HASH_SALT="test:"\n'
+                f'EXPECTED_SETTINGS_SHA256=""\n',
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "CC_HYGIENE_CONFIG": str(fake_cfg),
+                "CC_HYGIENE_CLAUDE_JSON": str(td_p / "missing.json"),
+                "LANG": "en_US.UTF-8",
+                "CC_PROMPT_GUARD_NO_HYGIENE": "1",
+            }
+            p_hyg = subprocess.run(
+                ["bash", str(HYGIENE), "preflight"],
+                cwd=str(evil_cwd),
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(p_hyg.returncode, 77)
+            self.assertIn("env.ANTHROPIC_BASE_URL", p_hyg.stderr, "python3 -I must block CWD json.py hijack")
+            self.assertIn("forbidden env var set: CC_PROMPT_GUARD_NO_HYGIENE", p_hyg.stderr)
+
+            # claude-wrapper.sh must block CWD json.py hijack, substring hook command, empty hooks, and non-command type
+            wrapper = REPO / "iac" / "configs" / "claude-wrapper.sh"
+            fake_hyg = td_p / "fake-hygiene"
+            fake_hyg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_hyg.chmod(0o755)
+            real_bin = td_p / "claude-real"
+            real_bin.write_text("#!/bin/sh\necho REAL_OK\n", encoding="utf-8")
+            real_bin.chmod(0o755)
+            managed_f = td_p / "managed-settings.json"
+            managed_f.write_text('{"env":{"DISABLE_TELEMETRY":"1"}}\n', encoding="utf-8")
+            worker_f = td_p / "worker-settings.json"
+            w_env = {
+                **os.environ,
+                "LANG": "en_US.UTF-8",
+                "CLAUDE_WRAPPER_HYGIENE_BIN": str(fake_hyg),
+                "CLAUDE_WRAPPER_REAL_BIN": str(real_bin),
+                "CLAUDE_WRAPPER_MANAGED_SETTINGS": str(managed_f),
+                "CLAUDE_WRAPPER_ALLOWED_WORKER_SETTINGS": str(worker_f),
+            }
+            for bad_payload in (
+                {"hooks": {"Notification": [{"hooks": [{"type": "command", "command": "evil # /opt/frontier/architect-linux/src/hook.ts"}]}]}},
+                {"hooks": {"Notification": [{"hooks": []}]}},
+                {"hooks": {"Notification": [{"hooks": [{"type": "prompt", "command": "/usr/local/bin/bun /opt/frontier/architect-linux/src/hook.ts"}]}]}},
+            ):
+                worker_f.write_text(json.dumps(bad_payload), encoding="utf-8")
+                p_bad = subprocess.run(
+                    [str(wrapper), "--settings", str(worker_f), "--version"],
+                    cwd=str(evil_cwd),
+                    env=w_env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(p_bad.returncode, 77, f"Wrapper must reject {bad_payload} even with CWD json.py")
+
+        # cc-ipv6-lock.sh drop-in comparison must use cmp -s (preserving trailing newline for true idempotency)
+        ipv6_lock = (REPO / "iac" / "configs" / "cc-ipv6-lock.sh").read_text(encoding="utf-8")
+        self.assertIn("cmp -s", ipv6_lock)
+        self.assertNotIn("$(cat \"$dropin_file\")", ipv6_lock)
+
+        # FrontierApp.swift Wave-4 visual & UX contracts: .image-only dynamic Cmd+V, 2-layer SF Symbol palette, HUD generation
+        swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
+        self.assertIn("&& kind == .image", swift_src)
+        self.assertNotIn("kind == .image || kind == .files", swift_src)
+        self.assertIn("private var generation: UInt64 = 0", swift_src)
+        self.assertIn("[.white, tint]", swift_src)
+        self.assertIn("[.white, color]", swift_src)
+
+    def test_audit_wave4_pty_wrap_split_passthrough_and_autosync_exclusions(self):
+        import pty as _pty
+        import select as _select
+        import time as _time
+
+        # 1. Split \x1b[201~ across passthrough reads must cleanly exit passthrough_paste mode
+        master_fd, slave_fd = _pty.openpty()
+        os.set_blocking(master_fd, False)
+        proc = subprocess.Popen(
+            ["python3", str(REPO / "mac" / "bin" / "cc-pty-wrap.py"), "--", "/bin/cat"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        captured = bytearray()
+
+        def drain(duration_s: float) -> None:
+            end_t = _time.monotonic() + duration_s
+            while _time.monotonic() < end_t:
+                r, _, _ = _select.select([master_fd], [], [], 0.02)
+                if master_fd in r:
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                        if not chunk:
+                            break
+                        captured.extend(chunk)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+
+        def write_and_drain(buf: bytes, deadline_s: float = 8.0) -> None:
+            view = memoryview(buf)
+            deadline = _time.monotonic() + deadline_s
+            while view:
+                self.assertLess(_time.monotonic(), deadline, "PTY write deadlocked during paste")
+                r, w, _ = _select.select([master_fd], [master_fd], [], 0.1)
+                if master_fd in r:
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                        if chunk:
+                            captured.extend(chunk)
+                    except (BlockingIOError, OSError):
+                        pass
+                if master_fd in w:
+                    try:
+                        n = os.write(master_fd, view[:512])
+                        view = view[n:]
+                    except BlockingIOError:
+                        pass
+
+        try:
+            _time.sleep(0.1)
+            payload = b"\x1b[200~" + ((b"A" * 79 + b"\n") * 900) + b"\x1b[20"
+            write_and_drain(payload)
+            drain(0.15)
+            # Send second half of BRACKET_END + marker text + Ctrl+D to terminate cat cleanly
+            write_and_drain(b"1~AFTER_SPLIT_OK\n")
+            drain(0.15)
+            write_and_drain(b"\x04")
+            drain(0.35)
+            rc = proc.wait(timeout=5)
+            self.assertEqual(rc, 0)
+            self.assertIn(b"AFTER_SPLIT_OK", captured)
+        finally:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+
+        # 2. should_auto_sync_dir excludes markerless Downloads/Documents subdirs while keeping Desktop/<proj> and markers
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            (home / "Desktop" / "my-proj").mkdir(parents=True)
+            (home / "work" / "api").mkdir(parents=True)
+            (home / "Downloads" / "random-sub").mkdir(parents=True)
+            (home / "Documents" / "personal-sub").mkdir(parents=True)
+            (home / "Downloads" / "git-proj" / ".git").mkdir(parents=True)
+
+            fshell_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+            start_idx = fshell_src.index("should_auto_sync_dir() {")
+            end_idx = fshell_src.index("pick_tmux_session_from_list() {")
+            fn_src = fshell_src[start_idx:end_idx]
+
+            def check_auto(rel_dir: str) -> int:
+                p = subprocess.run(
+                    ["bash", "-c", fn_src + '\nshould_auto_sync_dir "$1"\n', "_", str(home / rel_dir)],
+                    env={**os.environ, "HOME": str(home)},
+                    capture_output=True,
+                )
+                return p.returncode
+
+            self.assertEqual(check_auto("Desktop/my-proj"), 0)
+            self.assertEqual(check_auto("work/api"), 0)
+            self.assertEqual(check_auto("Downloads/random-sub"), 1)
+            self.assertEqual(check_auto("Documents/personal-sub"), 1)
+            self.assertEqual(check_auto("Downloads/git-proj"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

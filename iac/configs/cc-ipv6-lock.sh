@@ -49,7 +49,7 @@ if [[ "$(id -u)" == "0" || -n "${CC_IPV6_LOCK_NETWORKD_ETC:-}" ]]; then
     dropin_dir="${NETWORKD_ETC_DIR}/${unit_base}.d"
     dropin_file="${dropin_dir}/99-frontier-no-isp-dns.conf"
     mkdir -p "$dropin_dir"
-    if [[ ! -f "$dropin_file" ]] || [[ "$(cat "$dropin_file" 2>/dev/null || true)" != "$DROPIN_CONTENT" ]]; then
+    if [[ ! -f "$dropin_file" ]] || ! cmp -s "$dropin_file" <(printf '%s' "$DROPIN_CONTENT"); then
       printf '%s' "$DROPIN_CONTENT" > "$dropin_file"
       chmod 644 "$dropin_file"
       NETWORKD_CHANGED=1

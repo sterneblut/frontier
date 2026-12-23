@@ -16,7 +16,6 @@ import re
 import socket
 import subprocess
 import sys
-import time
 
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
 
@@ -72,15 +71,11 @@ def request_client_file_share(local_path: str) -> str | None:
 
 def verify_production_hygiene() -> str | None:
     """Fail-closed hygiene check in production VPS so direct claude-real calls cannot bypass cc-hygiene."""
-    if os.environ.get("CC_PROMPT_GUARD_NO_HYGIENE") == "1" or not os.path.isfile("/etc/cc-hygiene/config.env"):
+    is_installed = os.path.realpath(__file__).startswith("/usr/local/bin/")
+    if not is_installed and os.environ.get("CC_PROMPT_GUARD_NO_HYGIENE") == "1":
         return None
-    cache = "/run/cc-hygiene/preflight.ok"
-    try:
-        st = os.stat(cache)
-        if st.st_uid == 0 and (time.time() - st.st_mtime) < 360:
-            return None
-    except OSError:
-        pass
+    if not os.path.isfile("/etc/cc-hygiene/config.env") or not os.path.isfile("/usr/local/bin/cc-hygiene"):
+        return None
     try:
         r = subprocess.run(
             ["/usr/local/bin/cc-hygiene", "preflight"],
@@ -136,7 +131,7 @@ def main() -> int:
         notes.append(
             f"Note: local path(s) [{shown}] do not exist on this Linux VPS "
             "(outside synced project folders). Ask the user to drop the file onto Frontier in the menu bar, "
-            "press Ctrl+Option+V / run `frontier paste`, or run `frontier push \"<path>\"`."
+            "press Cmd+V / Ctrl+V, run `frontier paste`, or run `frontier push \"<path>\"`."
         )
 
     print(
