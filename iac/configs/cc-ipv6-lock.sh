@@ -38,35 +38,41 @@ UseDomains=false
 [IPv6AcceptRA]
 UseDNS=false
 '
+NETWORKD_RUN_DIR="${CC_IPV6_LOCK_NETWORKD_RUN:-/run/systemd/network}"
+NETWORKD_ETC_DIR="${CC_IPV6_LOCK_NETWORKD_ETC:-/etc/systemd/network}"
 NETWORKD_CHANGED=0
-shopt -s nullglob
-for net_unit in /run/systemd/network/*.network /etc/systemd/network/*.network; do
-  unit_base="$(basename "$net_unit")"
-  [[ "$unit_base" == "zzzz-dracut-default.network" ]] && continue
-  dropin_dir="/etc/systemd/network/${unit_base}.d"
-  dropin_file="${dropin_dir}/99-frontier-no-isp-dns.conf"
-  mkdir -p "$dropin_dir"
-  if [[ ! -f "$dropin_file" ]] || [[ "$(cat "$dropin_file" 2>/dev/null || true)" != "$DROPIN_CONTENT" ]]; then
-    printf '%s' "$DROPIN_CONTENT" > "$dropin_file"
-    chmod 644 "$dropin_file"
-    NETWORKD_CHANGED=1
-  fi
-done
-shopt -u nullglob
+if [[ "$(id -u)" == "0" || -n "${CC_IPV6_LOCK_NETWORKD_ETC:-}" ]]; then
+  shopt -s nullglob
+  for net_unit in "${NETWORKD_RUN_DIR}"/*.network "${NETWORKD_ETC_DIR}"/*.network; do
+    unit_base="$(basename "$net_unit")"
+    [[ "$unit_base" == "zzzz-dracut-default.network" ]] && continue
+    dropin_dir="${NETWORKD_ETC_DIR}/${unit_base}.d"
+    dropin_file="${dropin_dir}/99-frontier-no-isp-dns.conf"
+    mkdir -p "$dropin_dir"
+    if [[ ! -f "$dropin_file" ]] || [[ "$(cat "$dropin_file" 2>/dev/null || true)" != "$DROPIN_CONTENT" ]]; then
+      printf '%s' "$DROPIN_CONTENT" > "$dropin_file"
+      chmod 644 "$dropin_file"
+      NETWORKD_CHANGED=1
+    fi
+  done
+  shopt -u nullglob
+fi
 
-# 2. Debian 12 dhclient guard: prevent dhclient from overwriting /etc/resolv.conf on lease renewal
-if [[ -d /etc/dhcp/dhclient-enter-hooks.d ]]; then
-  cat > /etc/dhcp/dhclient-enter-hooks.d/99-frontier-nodns <<'DHHOOK'
+if [[ "$(id -u)" == "0" ]]; then
+  # 2. Debian 12 dhclient guard: prevent dhclient from overwriting /etc/resolv.conf on lease renewal
+  if [[ -d /etc/dhcp/dhclient-enter-hooks.d ]]; then
+    cat > /etc/dhcp/dhclient-enter-hooks.d/99-frontier-nodns <<'DHHOOK'
 # Managed by Frontier: keep /etc/resolv.conf pinned to systemd-resolved stub
 make_resolv_conf() { :; }
 DHHOOK
-  chmod 755 /etc/dhcp/dhclient-enter-hooks.d/99-frontier-nodns
-fi
+    chmod 755 /etc/dhcp/dhclient-enter-hooks.d/99-frontier-nodns
+  fi
 
-# 3. Ensure /etc/resolv.conf stays pinned to systemd-resolved stub resolver
-if [[ -f /run/systemd/resolve/stub-resolv.conf ]]; then
-  if [[ "$(readlink -f /etc/resolv.conf 2>/dev/null || true)" != "/run/systemd/resolve/stub-resolv.conf" ]]; then
-    ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+  # 3. Ensure /etc/resolv.conf stays pinned to systemd-resolved stub resolver
+  if [[ -f /run/systemd/resolve/stub-resolv.conf ]]; then
+    if [[ "$(readlink -f /etc/resolv.conf 2>/dev/null || true)" != "/run/systemd/resolve/stub-resolv.conf" ]]; then
+      ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+    fi
   fi
 fi
 

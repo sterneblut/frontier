@@ -1125,9 +1125,27 @@ EXPECTED_SETTINGS_SHA256=""
             )
             (fake_bin / "sysctl").chmod(0o755)
 
-            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "FAKE_CMD_LOG": str(log_f)}
+            run_netd = td_p / "run-netd"
+            etc_netd = td_p / "etc-netd"
+            run_netd.mkdir()
+            etc_netd.mkdir()
+            (run_netd / "10-netplan-ens3.network").write_text("[Match]\nName=ens3\n", encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "FAKE_CMD_LOG": str(log_f),
+                "CC_IPV6_LOCK_NETWORKD_RUN": str(run_netd),
+                "CC_IPV6_LOCK_NETWORKD_ETC": str(etc_netd),
+            }
             p = subprocess.run(["bash", str(REPO / "iac" / "configs" / "cc-ipv6-lock.sh")], env=env, text=True, capture_output=True)
             self.assertEqual(p.returncode, 0, p.stderr)
+            dropin = etc_netd / "10-netplan-ens3.network.d" / "99-frontier-no-isp-dns.conf"
+            self.assertTrue(dropin.is_file(), "networkd drop-in must be created for cloud-init/netplan unit")
+            dropin_txt = dropin.read_text(encoding="utf-8")
+            self.assertIn("UseDNS=false", dropin_txt)
+            self.assertIn("DNSDefaultRoute=false", dropin_txt)
+            self.assertIn("IPv6AcceptRA=no", dropin_txt)
             lines = log_f.read_text(encoding="utf-8").splitlines()
             self.assertIn("sysctl -w net.ipv6.conf.eth0.disable_ipv6=1", lines)
             self.assertIn("sysctl -w net.ipv6.conf.eth0/100.disable_ipv6=1", lines)
