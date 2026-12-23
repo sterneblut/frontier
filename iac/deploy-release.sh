@@ -228,6 +228,9 @@ systemctl restart cc-hygiene-monitor.timer cc-hygiene-asn.timer 2>/dev/null || t
 
 # Migrate user-level tmpfiles rule (remove root /etc/tmpfiles.d rule that tripped unsafe path transition)
 rm -f /etc/tmpfiles.d/frontier-inbox.conf
+if [[ ! -L /home/claude && ! -L /home/claude/.config && -d /home/claude/.config && "$(stat -c %u /home/claude/.config 2>/dev/null || echo 1)" == "0" ]]; then
+  chown -R --no-dereference claude:claude /home/claude/.config
+fi
 if [[ -f "$REL_DIR/iac/configs/frontier-tmpfiles.conf" ]]; then
   CLAUDE_UID=$(id -u claude)
   sudo -u claude -H bash -lc '

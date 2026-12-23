@@ -619,6 +619,9 @@ install -m 755 "$STAGE/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-inspe
 install -m 755 "$STAGE/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$STAGE/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 rm -f /etc/tmpfiles.d/frontier-inbox.conf
+if [[ ! -L /home/claude && ! -L /home/claude/.config && -d /home/claude/.config && "$(stat -c %u /home/claude/.config 2>/dev/null || echo 1)" == "0" ]]; then
+  chown -R --no-dereference claude:claude /home/claude/.config
+fi
 sudo -u claude -H bash -lc '
 set -euo pipefail
 mkdir -p "$HOME/.config/user-tmpfiles.d"
