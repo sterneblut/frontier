@@ -1718,6 +1718,17 @@ EXPECTED_SETTINGS_SHA256=""
         for required_sym in ("FrontierHUDPanel", "ui.sock", "isQuarantinedUnapproved", "openRemoteIDE", "menuNeedsUpdate", "handleDynamicCmdV"):
             self.assertIn(required_sym, swift_src)
 
+        # 3b. OpenSSH 10.2+ reverse Unix socket (-R mac-bridge.sock) requires both AllowTcpForwarding yes & AllowStreamLocalForwarding yes
+        sshd_cfg = (REPO / "iac" / "configs" / "sshd-00-frontier.conf").read_text(encoding="utf-8")
+        for req_line in (
+            "AllowTcpForwarding yes",
+            "AllowStreamLocalForwarding yes",
+            "StreamLocalBindUnlink yes",
+            "GatewayPorts no",
+            "AllowAgentForwarding no",
+        ):
+            self.assertIn(req_line, sshd_cfg)
+
         # 4. Bridge open_synced_dir + xdg-open synced-project no-ephemeral-cache fallback
         os.environ["CC_BRIDGE_DRY_RUN"] = "1"
         xdg = load_mod("vps_xdg_open_dir", REPO / "vps" / "bin" / "xdg-open")
