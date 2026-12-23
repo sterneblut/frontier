@@ -117,7 +117,13 @@ assert len(payload) > 50_000
 orig_sha = hashlib.sha256(payload).hexdigest()
 
 p = subprocess.run(
-    ["ssh", "-o", "BatchMode=yes", "frontier-vps", "tmux new-session -d -s qa_clip 2>/dev/null || true; tmux load-buffer -b qa50k - && tmux save-buffer -b qa50k -"],
+    [
+        "ssh", "-o", "BatchMode=yes", "frontier-vps",
+        "tmux new-session -d -s qa_clip 2>/dev/null || true; "
+        "tmux load-buffer -b qa50k - && tmux save-buffer -b qa50k -; "
+        "rc=$?; tmux delete-buffer -b qa50k 2>/dev/null || true; "
+        "tmux kill-session -t '=qa_clip' 2>/dev/null || true; exit $rc",
+    ],
     input=payload, capture_output=True, check=True,
 )
 back_sha = hashlib.sha256(p.stdout).hexdigest()

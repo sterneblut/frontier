@@ -40,13 +40,18 @@ case "$cmd" in
       lo_profile=$(mktemp -d "${TMPDIR:-/tmp}/lo-profile.XXXXXX")
       chmod 700 "$lo_profile"
       trap 'rm -rf "$lo_profile"' EXIT
-      soffice "-env:UserInstallation=file://${lo_profile}" --headless --convert-to pdf --outdir "$out_dir" -- "$input" >/dev/null
+      abs_input=$(realpath "$input")
+      soffice "-env:UserInstallation=file://${lo_profile}" --headless --convert-to pdf --outdir "$out_dir" "$abs_input" >/dev/null
       base=$(basename -- "${input%.*}")
       pdf_path="$out_dir/${base}.pdf"
       [[ -f "$pdf_path" ]] || { echo "cc-visual-inspect: LibreOffice did not produce $pdf_path" >&2; exit 1; }
     fi
     "$QA_PY" - "$pdf_path" "$out_dir" <<'PY'
-import fitz, json, os, re, sys
+import json, os, re, sys
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz
 pdf_path, out_dir = sys.argv[1], sys.argv[2]
 doc = fitz.open(pdf_path)
 report = {"pdf": pdf_path, "pages": len(doc), "defects": [], "images": []}

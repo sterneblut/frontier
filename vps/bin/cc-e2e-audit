@@ -166,7 +166,7 @@ DOM_AUDIT_JS = r"""
     }
   }
   const bodyText = document.body ? document.body.innerText : '';
-  const anomalyRx = /(#REF!|#NAME\?|#VALUE!|#DIV\/0!|\bNaN\b|\bundefined\b|Ð|Ñ[€-¿])/g;
+  const anomalyRx = /(#REF!|#NAME\?|#VALUE!|#DIV\/0!|\bNaN\b|\bundefined\b|Ð[\u0080-\u00bf]|Ñ[\u0080-\u00bf])/g;
   const anomalies = Array.from(new Set((bodyText.match(anomalyRx) || []).slice(0, 20)));
 
   return {

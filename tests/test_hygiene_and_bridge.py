@@ -1156,6 +1156,31 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertEqual(p_ver.returncode, 0)
         self.assertIn("0.1.0", p_ver.stdout)
 
+        p_bk = subprocess.run(
+            ["bash", str(REPO / "iac" / "backup-logs.sh"), "-oProxyCommand=id"],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(p_bk.returncode, 2)
+
+        # Ensure cc-push-drop-file inline Python works cleanly under stock macOS Python 3.9+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_bin = td_p / ".frontier" / "bin"
+            fake_bin.mkdir(parents=True)
+            (fake_bin / "ssh").write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+            (fake_bin / "ssh").chmod(0o755)
+            drop_f = td_p / ("long-file-name-" * 10 + ".pdf")
+            drop_f.write_bytes(b"%PDF-1.4\n")
+            p_drop = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "cc-push-drop-file"), str(drop_f)],
+                env={**os.environ, "HOME": str(td_p), "PATH": f"{fake_bin}:/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(p_drop.returncode, 0, p_drop.stderr)
+            self.assertTrue(p_drop.stdout.strip().strip("'\"").endswith(".pdf"), p_drop.stdout)
+
     def test_plugin_cache_install_stages_durable_app_copy_and_wires_shell(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)

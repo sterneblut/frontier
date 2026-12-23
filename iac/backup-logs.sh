@@ -13,7 +13,18 @@ TARGET_ENV="$HOME/.frontier/target.env"
 # shellcheck disable=SC1090
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
 
+case "${1:-}" in
+  -h|--help)
+    echo "Usage: $(basename "$0") [ssh_host_alias]"
+    exit 0
+    ;;
+esac
+
 VPS_HOST="${1:-frontier-vps}"
+if [[ "$VPS_HOST" == -* || ! "$VPS_HOST" =~ ^[A-Za-z0-9._@-]+$ ]]; then
+  echo "Invalid SSH host alias: $VPS_HOST" >&2
+  exit 2
+fi
 BACKUP_ROOT="${FRONTIER_BACKUP_DIR:-$HOME/.frontier/backups}"
 KEY_FILE="${FRONTIER_AGE_KEY:-$HOME/.frontier/backup-age.key}"
 mkdir -p "$BACKUP_ROOT" "$HOME/.frontier"
