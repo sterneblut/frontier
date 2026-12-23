@@ -11,6 +11,7 @@ import fcntl
 import glob
 import json
 import os
+import queue
 import shutil
 import signal
 import socket
@@ -108,19 +109,48 @@ def run_daemon() -> int:
     import mlx_whisper
     transcribe_mod = sys.modules["mlx_whisper.transcribe"]
 
-    model_lock = threading.Lock()
+    # MLX binds Metal streams per thread: run BOTH model prewarm AND all transcribe() calls
+    # on ONE dedicated GPU worker thread so Stream(gpu, N) stays consistent.
     state = {"loaded": False, "error": ""}
+    work_q: queue.Queue[tuple[str, str | None, dict, threading.Event] | None] = queue.Queue()
 
-    def prewarm_worker() -> None:
-        with model_lock:
+    def mlx_worker() -> None:
+        try:
+            transcribe_mod.ModelHolder.get_model(model_repo, mx.float16)
+            state["loaded"] = True
+        except Exception as exc:
+            state["error"] = str(exc)
+
+        while True:
+            job = work_q.get()
+            if job is None:
+                break
+            audio, lang, result_box, done_ev = job
+            t0 = time.monotonic()
             try:
-                transcribe_mod.ModelHolder.get_model(model_repo, mx.float16)
-                state["loaded"] = True
+                if not state["loaded"]:
+                    transcribe_mod.ModelHolder.get_model(model_repo, mx.float16)
+                    state["loaded"] = True
+                out = mlx_whisper.transcribe(
+                    audio,
+                    path_or_hf_repo=model_repo,
+                    language=lang,
+                    verbose=False,
+                )
+                text = str((out or {}).get("text") or "").strip()
+                result_box.update({
+                    "ok": True,
+                    "text": text,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                    "model": model_repo,
+                })
             except Exception as exc:
-                state["error"] = str(exc)
+                result_box.update({"ok": False, "error": str(exc)})
+            finally:
+                done_ev.set()
 
-    loader = threading.Thread(target=prewarm_worker, daemon=True)
-    loader.start()
+    worker = threading.Thread(target=mlx_worker, daemon=True)
+    worker.start()
 
     try:
         SOCK_PATH.unlink()
@@ -189,27 +219,13 @@ def run_daemon() -> int:
                     if not audio or not os.path.isfile(audio):
                         resp = {"ok": False, "error": "missing audio file"}
                     else:
-                        t0 = time.monotonic()
-                        with model_lock:
-                            try:
-                                if not state["loaded"]:
-                                    transcribe_mod.ModelHolder.get_model(model_repo, mx.float16)
-                                    state["loaded"] = True
-                                out = mlx_whisper.transcribe(
-                                    audio,
-                                    path_or_hf_repo=model_repo,
-                                    language=lang,
-                                    verbose=False,
-                                )
-                                text = str((out or {}).get("text") or "").strip()
-                                resp = {
-                                    "ok": True,
-                                    "text": text,
-                                    "ms": int((time.monotonic() - t0) * 1000),
-                                    "model": model_repo,
-                                }
-                            except Exception as exc:
-                                resp = {"ok": False, "error": str(exc)}
+                        result_box: dict = {}
+                        done_ev = threading.Event()
+                        work_q.put((audio, lang, result_box, done_ev))
+                        if done_ev.wait(timeout=42.0):
+                            resp = result_box
+                        else:
+                            resp = {"ok": False, "error": "transcription timed out"}
                         last_active = time.monotonic()
                 else:
                     resp = {"ok": False, "error": "unknown action"}
@@ -219,6 +235,7 @@ def run_daemon() -> int:
                 except OSError:
                     pass
     finally:
+        work_q.put(None)
         srv.close()
         try:
             SOCK_PATH.unlink()
@@ -270,6 +287,8 @@ def main() -> int:
         if res and res.get("ok"):
             print(res.get("text", ""))
             return 0
+        if res and res.get("error"):
+            print(f"cc-mlx-whisperd: {res['error']}", file=sys.stderr)
         return 1
     if args and args[0] == "--shutdown":
         query_daemon({"action": "shutdown"}, timeout_s=1.5)
