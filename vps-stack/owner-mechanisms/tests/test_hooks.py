@@ -255,6 +255,14 @@ class StopGate(Base):
         r = subprocess.run([sys.executable, '-I', os.path.join(HOOKS, 'stop_gate.py')], input='не json', capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (0, ''))
 
+    def test_transcript_fallback_when_last_assistant_message_omitted(self):
+        recs = [
+            human('сделай правку'),
+            {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Всё готово.'}]}},
+        ]
+        inp = dict(hook_event_name='Stop', transcript_path=self.transcript(recs), session_id='fallback-1')
+        self.assertIn('gotovo', [r for r, _ in G.decide(inp)])
+
 
 class RealTurns(unittest.TestCase):
     """Multi-step turn fixtures: editing HTML without inspecting a fresh screenshot is blocked;

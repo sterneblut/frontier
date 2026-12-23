@@ -19,6 +19,11 @@ SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/ma
 PROJECTS_FILE = Path(os.environ.get("FRONTIER_VPS_PROJECTS_FILE") or (Path.home() / ".frontier" / "projects.json"))
 DEFAULT_REMOTE_ROOT = Path("/home/claude/frontier").resolve()
 MAX_PUSH_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
+SAFE_OPEN_EXTS = {
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".csv", ".xlsx", ".docx", ".pptx",
+    ".txt", ".md", ".json", ".mp4", ".mov",
+}
 
 POLICY_REFUSAL_MARKERS = (
     "not in safe allowlist",
@@ -119,6 +124,12 @@ def handle_target(arg: str) -> int:
                 return 1
         except ValueError:
             continue
+
+    # Fast-fail locally before reading or base64-encoding disallowed file extensions
+    ext = p.suffix.lower()
+    if ext not in SAFE_OPEN_EXTS:
+        print(f"cc-open error: extension '{ext or '(none)'}' is not in safe allowlist", file=sys.stderr)
+        return 1
 
     # Otherwise stream file bytes into client's auto-cleaned cache
     size = p.stat().st_size

@@ -90,6 +90,22 @@ def harvest(recs, inp):
                     C.log_word(proj, (inp.get('session_id') or '')[:8], 'telegram', text)
 
 
+def last_assistant_text(recs):
+    out = ''
+    for d in recs:
+        if d.get('type') != 'assistant':
+            continue
+        msg = d.get('message') or {}
+        content = msg.get('content')
+        if isinstance(content, str) and content.strip():
+            out = content
+        elif isinstance(content, list):
+            parts = [x.get('text', '') for x in content if isinstance(x, dict) and x.get('type') == 'text' and x.get('text')]
+            if parts:
+                out = '\n'.join(parts)
+    return out
+
+
 def decide(inp):
     sub = inp.get('hook_event_name') == 'SubagentStop'
     path = inp.get('agent_transcript_path') if sub else inp.get('transcript_path')
@@ -100,10 +116,13 @@ def decide(inp):
         except Exception:
             pass
     ev = C.events(recs, sidechain_ok=sub)
-    reasons = judge(ev, inp.get('last_assistant_message') or '', sub)
+    msg = inp.get('last_assistant_message') or ''
+    if not msg and not sub and recs:
+        msg = last_assistant_text(recs)
+    reasons = judge(ev, msg, sub)
     if not reasons:
         return []
-    seen = json.dumps([ev, inp.get('last_assistant_message') or ''], ensure_ascii=False)
+    seen = json.dumps([ev, msg], ensure_ascii=False)
     key = f"{turn}:{hashlib.sha1(seen.encode()).hexdigest()[:16]}:{','.join(sorted(r for r, _ in reasons))}"
     sid = re.sub(r'\W', '_', (inp.get('agent_id') if sub else inp.get('session_id')) or 'none')[:60]
     state = os.path.join(C.BASE, 'state', f'{sid}.json')

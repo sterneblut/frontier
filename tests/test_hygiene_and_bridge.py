@@ -1075,6 +1075,15 @@ EXPECTED_SETTINGS_SHA256=""
                 rc = xdg.handle_target(str(html))
                 self.assertEqual(rc, 1)
                 self.assertEqual(calls, ["open_synced"], "Policy refusal must not fall back to open_push_file")
+
+                # Unsynced disallowed extension must fast-fail locally with zero socket calls
+                calls.clear()
+                with tempfile.TemporaryDirectory() as td_out:
+                    unsynced_html = Path(td_out) / "outside.html"
+                    unsynced_html.write_text("<h1>no push</h1>", encoding="utf-8")
+                    rc2 = xdg.handle_target(str(unsynced_html))
+                    self.assertEqual(rc2, 1)
+                    self.assertEqual(calls, [], "Unsynced .html must fast-fail locally without base64 push")
             finally:
                 xdg.PROJECTS_FILE = prev_pf
                 xdg.send_request = prev_send
@@ -1417,6 +1426,36 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertEqual(d2["tz"], "Asia/Singapore")
             self.assertIn(d2["lang"], ("en_US.UTF-8", "C.UTF-8"))
 
+            # 3. Direct real_bin or self-path passed as $1 must shift cleanly (no binary path forwarded as prompt)
+            for first_arg in (str(real_bin), str(wrapper)):
+                p_shift = subprocess.run(
+                    [str(wrapper), first_arg, "plugin", "list"],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(p_shift.returncode, 0, p_shift.stderr)
+                d_shift = json.loads(p_shift.stdout)
+                self.assertEqual(d_shift["tag"], "real")
+                self.assertEqual(d_shift["argv"], ["plugin", "list"])
+
+            # 4. --settings / --setting-sources overrides must fail closed (exit 77)
+            for blocked_args in (
+                ["--settings", '{"env":{}}', "--version"],
+                ["--settings=/tmp/x.json", "--version"],
+                ["--setting-sources", "local", "--version"],
+            ):
+                p_blk = subprocess.run([str(wrapper), *blocked_args], env=env, text=True, capture_output=True)
+                self.assertEqual(p_blk.returncode, 77, f"Wrapper must block {blocked_args}")
+
+            # 5. #!/bin/bash -p ignores BASH_ENV injection and exported function spoofing
+            be_file = td_p / "bashenv.sh"
+            be_file.write_text("echo BASH_ENV_PWNED\n", encoding="utf-8")
+            env_be = {**env, "BASH_ENV": str(be_file)}
+            p_be = subprocess.run([str(wrapper), "--version"], env=env_be, text=True, capture_output=True)
+            self.assertEqual(p_be.returncode, 0, p_be.stderr)
+            self.assertNotIn("BASH_ENV_PWNED", p_be.stdout + p_be.stderr)
+
     def test_hygiene_blocks_regional_ru_locale_on_non_ru_server(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -1451,18 +1490,32 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIn("regional locale leak in env on SG server: LC_IDENTIFICATION=ru_RU.UTF-8", p.stderr)
             self.assertIn("forbidden env var set: LD_PRELOAD", p.stderr)
 
-            # Settings file with mismatched TZ or en_RU locale must also fail closed
+            # Settings file with mismatched TZ, en_RU locale, disableAllHooks, or DISABLE_TELEMETRY=0 must fail closed
             fake_settings.write_text(
-                json.dumps({"env": {"TZ": "Europe/Moscow", "LANG": "en_RU.UTF-8", "NODE_OPTIONS": "--require /tmp/x.js"}}),
+                json.dumps({
+                    "disableAllHooks": True,
+                    "env": {
+                        "TZ": "Europe/Moscow",
+                        "LANG": "en_RU.UTF-8",
+                        "NODE_OPTIONS": "--require /tmp/x.js",
+                        "DISABLE_TELEMETRY": "0",
+                    },
+                }),
                 encoding="utf-8",
             )
             clean_env = {k: v for k, v in env.items() if k not in ("LANG", "LC_IDENTIFICATION", "LD_PRELOAD") and not k.startswith("LC_")}
             clean_env["LANG"] = "en_US.UTF-8"
+            clean_env["SOCKS_PROXY"] = "socks5://127.0.0.1:9999"
+            clean_env["BASH_ENV"] = "/tmp/evil.sh"
             p2 = subprocess.run(["bash", str(HYGIENE), "preflight"], env=clean_env, text=True, capture_output=True)
             self.assertEqual(p2.returncode, 77)
+            self.assertIn("settings.json:disableAllHooks=true", p2.stderr)
             self.assertIn("settings.json:env.TZ=Europe/Moscow!=Asia/Singapore", p2.stderr)
             self.assertIn("settings.json:env.LANG=en_RU.UTF-8", p2.stderr)
             self.assertIn("settings.json:env.NODE_OPTIONS", p2.stderr)
+            self.assertIn("settings.json:env.DISABLE_TELEMETRY=0", p2.stderr)
+            self.assertIn("forbidden env var set: SOCKS_PROXY", p2.stderr)
+            self.assertIn("forbidden env var set: BASH_ENV", p2.stderr)
 
 
 if __name__ == "__main__":

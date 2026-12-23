@@ -382,6 +382,8 @@ if [[ ! -f /etc/architect-secrets/hook.secret ]]; then
 fi
 
 echo "--- [5/8] Upstream toolchains (${UNAME_M}: Node 24 SHA256, Bun, uv, Typst, DuckDB, qsv, yq, odiff, lighthouse) ---"
+chown root:root /usr/local/bin /usr/local/lib 2>/dev/null || true
+chmod 755 /usr/local/bin /usr/local/lib 2>/dev/null || true
 if [[ ! -x /usr/local/bin/node ]]; then
   SHASUMS=$(curl -4 -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt)
   NODE_LINE=$(printf '%s\n' "$SHASUMS" | grep -m1 "linux-${NODE_ARCH}.tar.xz")

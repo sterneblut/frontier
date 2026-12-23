@@ -143,6 +143,8 @@ ln -sfn /opt/frontier/current/vps-stack/owner-mechanisms /opt/frontier/owner-mec
 ln -sfn /opt/frontier/current/vps-stack/architect-linux /opt/frontier/architect-linux
 ln -sfn /opt/frontier/architect-linux/bin/arch /usr/local/bin/archi
 
+chown root:root /usr/local/bin /usr/local/lib 2>/dev/null || true
+chmod 755 /usr/local/bin /usr/local/lib 2>/dev/null || true
 install -m 755 "$REL_DIR/vps/bin/xdg-open" /usr/local/bin/xdg-open
 ln -sf /usr/local/bin/xdg-open /usr/local/bin/open
 if [[ -f "$REL_DIR/vps/bin/code" ]]; then

@@ -537,7 +537,7 @@ else
   CLAUDE_INVOCATION="claude${QUOTED_CLAUDE_ARGS:+ ${QUOTED_CLAUDE_ARGS}}"
   INNER_SCRIPT="source /opt/frontier/architect-linux/bin/claude-wrap.bash 2>/dev/null || true; ${CLAUDE_INVOCATION}; rc=\$?; [ \"\$rc\" -eq 0 ] && exit 0; exec bash -l"
   INNER_SCRIPT_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$INNER_SCRIPT")"
-  TMUX_INNER=" \"bash -lc ${INNER_SCRIPT_Q}\""
+  TMUX_INNER=" bash -lc ${INNER_SCRIPT_Q}"
 fi
 
 if [[ -n "$EXPLICIT_SESSION" ]]; then

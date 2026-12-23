@@ -119,6 +119,11 @@ main() {
     return 0
   fi
 
+  if [ "$DRY_RUN" -eq 1 ] && [ "$CLIENT_ONLY" -eq 0 ]; then
+    printf 'DRY_RUN_OK (staged %s)\n' "$APP"
+    return 0
+  fi
+
   # Chain straight into `frontier connect` when an IP was supplied or a TTY is attached
   if [ $# -gt 0 ]; then
     CONNECT_ARGS="yes"

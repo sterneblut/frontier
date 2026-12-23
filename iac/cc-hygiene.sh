@@ -1,12 +1,21 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # Frontier fail-closed egress and settings guard (`cc-hygiene`)
 # Installed to /usr/local/bin/cc-hygiene (root:root 0755).
 # Ignores caller environment path overrides when invoked as the installed system binary.
 set -uo pipefail
 
-SELF_PATH="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+if [[ -x /usr/bin/realpath ]]; then
+  REALPATH_BIN="/usr/bin/realpath"
+elif [[ -x /bin/realpath ]]; then
+  REALPATH_BIN="/bin/realpath"
+else
+  REALPATH_BIN="realpath"
+fi
+
+SELF_PATH="$("$REALPATH_BIN" "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" ]]; then
-  # Installed production guard: hardcode trusted root-owned paths (cannot be overridden by `claude` env)
+  # Installed production guard: lock PATH and hardcode trusted root-owned paths
+  export PATH="/usr/local/bin:/usr/bin:/bin"
   CONFIG_FILE="/etc/cc-hygiene/config.env"
   CLAUDE_JSON_PATH="/home/claude/.claude.json"
   TRACE_PRIMARY="https://api.anthropic.com/cdn-cgi/trace"
@@ -107,17 +116,27 @@ check_env_vars() {
     HTTP_PROXY http_proxy
     HTTPS_PROXY https_proxy
     ALL_PROXY all_proxy
+    SOCKS_PROXY socks_proxy
     NODE_EXTRA_CA_CERTS
+    NODE_TLS_REJECT_UNAUTHORIZED
     SSL_CERT_FILE
     SSL_CERT_DIR
     CURL_CA_BUNDLE
     REQUESTS_CA_BUNDLE
     DENO_CERT
     LD_PRELOAD
+    LD_LIBRARY_PATH
     NODE_OPTIONS
     BUN_OPTIONS
+    BASH_ENV
+    ENV
+    PYTHONSTARTUP
+    PYTHONPATH
     CLAUDE_CODE_SUBAGENT_MODEL_FORCE
   )
+  if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" && "$(id -u)" != "0" && "${HOME:-}" != "/home/claude" ]]; then
+    add_fail "HOME override mismatch: HOME=${HOME:-UNSET} expected=/home/claude"
+  fi
   for v in "${bad_vars[@]}"; do
     if [[ -n "${!v:-}" ]]; then
       add_fail "forbidden env var set: $v"
@@ -271,15 +290,17 @@ check_settings_and_binary() {
         add_fail "settings.json integrity hash mismatch (tampered or drifted)"
       fi
     fi
-    local bad_settings
-    bad_settings=$(python3 - "$sp" "$PWD" "${EXPECTED_TZ:-}" "${EXPECTED_CF_LOC:-}" <<'PY'
+    local bad_settings prod_mode="0"
+    [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" ]] && prod_mode="1"
+    bad_settings=$(python3 - "$sp" "$PWD" "${EXPECTED_TZ:-}" "${EXPECTED_CF_LOC:-}" "$prod_mode" <<'PY'
 import json, os, re, sys
 from pathlib import Path
 
 sp = Path(sys.argv[1])
-cwd = Path(sys.argv[2])
+cwd_logical = Path(sys.argv[2])
 expected_tz = sys.argv[3]
 expected_loc = sys.argv[4]
+prod_mode = (sys.argv[5] == "1")
 RU_LOCALE_RE = re.compile(r"(^|[_.-])ru($|[_.-@])", re.I)
 FORBIDDEN_ENV = {
     "ANTHROPIC_BASE_URL", "ANTHROPIC_API_HOST", "ANTHROPIC_ASSETS_HOST",
@@ -301,9 +322,11 @@ FORBIDDEN_ENV = {
     "CLAUDE_LOCAL_OAUTH_CONSOLE_BASE", "CLAUDE_REMOTE_TOOLS_BRIDGE_URL",
     "CLAUDE_RUNNER_API_BASE_URL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
     "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
-    "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "SOCKS_PROXY", "socks_proxy",
+    "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE", "SSL_CERT_DIR",
     "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "DENO_CERT",
-    "LD_PRELOAD", "NODE_OPTIONS", "BUN_OPTIONS",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS", "BUN_OPTIONS",
+    "BASH_ENV", "ENV", "PYTHONSTARTUP", "PYTHONPATH",
 }
 
 def scan_file(path: Path, label: str) -> list[str]:
@@ -316,6 +339,8 @@ def scan_file(path: Path, label: str) -> list[str]:
         return [f"{label}:invalid JSON ({e})"]
     if not isinstance(d, dict):
         return [f"{label}:non-object JSON"]
+    if d.get("disableAllHooks") is True:
+        found.append(f"{label}:disableAllHooks=true")
     env_map = d.get("env") or {}
     if isinstance(env_map, dict):
         for k, v in env_map.items():
@@ -324,6 +349,8 @@ def scan_file(path: Path, label: str) -> list[str]:
                 found.append(f"{label}:env.{k}")
             if isinstance(v, str) and v.startswith("ocx-"):
                 found.append(f"{label}:env.{k}={v}")
+            if k == "DISABLE_TELEMETRY" and sv.lower() in ("0", "false", "no", "off"):
+                found.append(f"{label}:env.DISABLE_TELEMETRY={sv}")
             if k == "TZ" and expected_tz and sv and sv != expected_tz:
                 found.append(f"{label}:env.TZ={sv}!={expected_tz}")
             if expected_loc and expected_loc != "RU" and (k in ("LANG", "LANGUAGE") or k.startswith("LC_")) and sv:
@@ -342,21 +369,30 @@ def scan_file(path: Path, label: str) -> list[str]:
 
 hits = scan_file(sp, "settings.json")
 
-# Scan user settings.local.json and every ancestor project .claude/settings*.json from $PWD
+# Scan user settings.local.json and every ancestor project .claude/settings*.json along BOTH logical $PWD and physical realpath($PWD)
 seen: set[str] = {str(sp)}
 aux_candidates: list[Path] = [sp.parent / "settings.local.json"]
-cur = cwd
-for _ in range(32):
-    cdir = cur / ".claude"
-    if cdir.is_dir() or cdir.is_symlink():
-        if cdir.is_symlink():
-            hits.append(f"{cdir}:symlink")
-        else:
-            aux_candidates.append(cdir / "settings.json")
-            aux_candidates.append(cdir / "settings.local.json")
-    if cur == cur.parent:
-        break
-    cur = cur.parent
+start_dirs: list[Path] = [cwd_logical]
+try:
+    cwd_phys = cwd_logical.resolve()
+    if str(cwd_phys) != str(cwd_logical):
+        start_dirs.append(cwd_phys)
+except OSError:
+    pass
+
+for start in start_dirs:
+    cur = start
+    for _ in range(32):
+        cdir = cur / ".claude"
+        if cdir.is_dir() or cdir.is_symlink():
+            if cdir.is_symlink():
+                hits.append(f"{cdir}:symlink")
+            else:
+                aux_candidates.append(cdir / "settings.json")
+                aux_candidates.append(cdir / "settings.local.json")
+        if cur == cur.parent:
+            break
+        cur = cur.parent
 
 for cand in aux_candidates:
     key = str(cand)
@@ -365,6 +401,19 @@ for cand in aux_candidates:
     seen.add(key)
     if cand.exists() or cand.is_symlink():
         hits.extend(scan_file(cand, str(cand)))
+
+if prod_mode:
+    for ide_root in (".vscode-server", ".cursor-server"):
+        mcfg = Path("/home/claude") / ide_root / "data" / "Machine" / "settings.json"
+        if mcfg.is_symlink():
+            hits.append(f"{mcfg}:symlink")
+        elif mcfg.is_file():
+            try:
+                md = json.loads(mcfg.read_text(encoding="utf-8"))
+                if not isinstance(md, dict) or md.get("claudeCode.claudeProcessWrapper") != "/usr/local/bin/claude":
+                    hits.append(f"{mcfg}:claudeProcessWrapper tampered")
+            except Exception as e:
+                hits.append(f"{mcfg}:invalid JSON ({e})")
 
 if hits:
     print(", ".join(hits))
