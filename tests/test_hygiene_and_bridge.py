@@ -1285,6 +1285,8 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertNotIn("--force-webrtc-ip-handling-policy", src)
             self.assertNotIn("--enforce-webrtc-ip-permission-check", src)
             self.assertIn("-AppleLanguages", src)
+            boot_src = (REPO / "iac" / "bootstrap-vps.sh").read_text(encoding="utf-8")
+            self.assertIn("CLAUDE_INSTALL_ALLOW_SUDO=1", boot_src)
 
     def test_claude_wrapper_scrubs_locale_tz_and_supports_vscode_process_wrapper(self):
         with tempfile.TemporaryDirectory() as td:

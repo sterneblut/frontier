@@ -452,7 +452,7 @@ if [[ ! -x /usr/local/lib/frontier/claude-real ]]; then
   CLAUDE_STAGE_HOME="$TOOL_TMP/claude-home"
   mkdir -p "$CLAUDE_STAGE_HOME"
   chmod 700 "$CLAUDE_STAGE_HOME"
-  curl -4 -fsSL https://claude.ai/install.sh | env HOME="$CLAUDE_STAGE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" bash
+  curl -4 -fsSL https://claude.ai/install.sh | env -u SUDO_USER -u SUDO_UID -u SUDO_GID CLAUDE_INSTALL_ALLOW_SUDO=1 HOME="$CLAUDE_STAGE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" bash
   CANDIDATE="$CLAUDE_STAGE_HOME/.local/bin/claude"
   if [[ -e "$CANDIDATE" ]]; then
     SRC_CLAUDE=$(realpath "$CANDIDATE")
