@@ -661,6 +661,8 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
   if (ctx.spendPattern && new RegExp(ctx.spendPattern, "i").test(raw)) v = worst(v, ask("трата денег"));
 
   // other sessions and processes, the architect's service, the machine
+  if (cmd === "claude-real" || t.some((x) => /\/usr\/local\/lib\/frontier(\/|$)/.test(x)))
+    v = worst(v, deny("прямой вызов внутреннего бинарника claude-real в обход cc-hygiene запрещён"));
   if (cmd === "claude" && ["stop", "kill", "rm", "respawn", "purge"].includes(t[1] ?? "")) v = worst(v, ask(`claude ${t[1]} — вмешательство в сессии`));
   if (cmd === "claude" && t[1] === "daemon" && t[2] === "stop") v = worst(v, ask("остановка всех фоновых сессий"));
   if (cmd === "pkill" || cmd === "killall") v = worst(v, stopRule(cmd, t.slice(1), ctx));
@@ -675,8 +677,10 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
   if (cmd === "ip" && t.some((x) => x === "-6" || x === "route" || x === "addr") && t.some((x) => /^(add|del|flush|replace|change|set)$/.test(x)))
     v = worst(v, deny("изменение сетевых интерфейсов/маршрутов VPS запрещено"));
   if (/^(visudo|usermod|useradd|userdel|chage|chattr|loginctl)$/.test(cmd)) v = worst(v, ask(`системное администрирование Linux (${cmd})`));
-  if (t.some((x) => /\/etc\/architect-secrets|\/etc\/cc-hygiene|\/etc\/nftables|\/usr\/local\/bin\/cc-hygiene|\/\.architect\/state|\/var\/lib\/architect|127\.0\.0\.1:47301|localhost:47301/.test(x)))
+  if (t.some((x) => /\/etc\/architect-secrets|\/etc\/cc-hygiene|\/etc\/nftables|\/etc\/claude-code|\/usr\/local\/bin\/cc-hygiene|\/\.architect\/state|\/var\/lib\/architect|\.credentials\.json|\/\.ssh\/id_ed25519_github|:(47300|47301)(?:[/?#:'"\s]|$)/.test(x)))
     v = worst(v, deny("доступ к конфигам, прокси и секретам периметра VPS запрещён"));
+  if (ctx.archHome.startsWith("/opt/frontier/") && t.some((x) => /\/\.ssh\/id_(rsa|ed25519|ecdsa)/.test(x)))
+    v = worst(v, deny("прямое чтение приватных SSH-ключей VPS запрещено"));
   if ((cmd === "arch" || cmd === "archi" || t[0].endsWith("/bin/arch")) && ["off", "stop", "restart", "token", "pair", "uninstall"].includes(t[1] ?? "")) v = worst(v, ask("управление архитектором"));
   if (t.some((x) => /(^|\/)src\/secret\.ts$/.test(x))) v = worst(v, ask("секреты архитектора"));
   if (["shutdown", "reboot", "halt"].includes(cmd) || (cmd === "diskutil" && /erase|partition|reformat/i.test(raw)) || cmd === "mkfs") v = worst(v, ask("опасная операция с машиной"));
@@ -782,15 +786,17 @@ function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: Poli
       const pVal = typeof input?.path === "string" ? input.path.trim() : "";
       const gVal = typeof input?.glob === "string" ? input.glob.trim() : (tool === "Glob" && typeof input?.pattern === "string" ? input.pattern.trim() : "");
       if (pVal && gVal) rawTargets.push(join(pVal, gVal));
+      if (!pVal && ctx.cwd) rawTargets.push(ctx.cwd);
     }
     const isMutate = ["Write", "Edit", "MultiEdit", "NotebookEdit"].includes(tool);
     let v: Verdict = OK;
+    const homeDir = homedir();
     for (const candidate of rawTargets) {
       const forms = canonicalPaths(candidate, ctx.cwd);
       if (forms.some((p) => PROTECTED_TOOL_PATHS.test(p))) {
         return deny("прямой доступ инструментов к секретам, состоянию архитектора и периметру VPS запрещён");
       }
-      if (isSearch && forms.some((p) => PROTECTED_SEARCH_ROOTS.test(p))) {
+      if (isSearch && forms.some((p) => PROTECTED_SEARCH_ROOTS.test(p) || p === "/" || p === "/home" || p === homeDir || p === "/home/claude")) {
         return deny("поиск по защищённым каталогам секретов и системным конфигам запрещён");
       }
       if (isMutate) {

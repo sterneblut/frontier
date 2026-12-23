@@ -51,13 +51,13 @@ if [[ "$SELF_PATH" == "/usr/local/bin/claude" ]]; then
   HYGIENE_BIN="/usr/local/bin/cc-hygiene"
   REAL_BIN="/usr/local/lib/frontier/claude-real"
   MANAGED_SETTINGS_PATH="/etc/claude-code/managed-settings.json"
-  ALLOWED_WORKER_SETTINGS="/home/claude/.architect/state/worker-settings.json"
+  ALLOWED_WORKER_SETTINGS="/etc/claude-code/worker-settings.json"
   PATH="/usr/local/bin:/usr/bin:/bin" "$HYGIENE_BIN" preflight
 else
   HYGIENE_BIN="${CLAUDE_WRAPPER_HYGIENE_BIN:-/usr/local/bin/cc-hygiene}"
   REAL_BIN="${CLAUDE_WRAPPER_REAL_BIN:-/usr/local/lib/frontier/claude-real}"
   MANAGED_SETTINGS_PATH="${CLAUDE_WRAPPER_MANAGED_SETTINGS:-/etc/claude-code/managed-settings.json}"
-  ALLOWED_WORKER_SETTINGS="${CLAUDE_WRAPPER_ALLOWED_WORKER_SETTINGS:-/home/claude/.architect/state/worker-settings.json}"
+  ALLOWED_WORKER_SETTINGS="${CLAUDE_WRAPPER_ALLOWED_WORKER_SETTINGS:-/etc/claude-code/worker-settings.json}"
   "$HYGIENE_BIN" preflight
 fi
 

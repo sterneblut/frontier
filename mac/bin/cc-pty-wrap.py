@@ -187,24 +187,94 @@ def classify_dropped_files(
     return out
 
 
-def push_dropped_files(files: list[Path], pusher: str | None = None) -> list[str] | None:
+def run_helper_draining_pty(cmd: list[str], timeout_s: float, master_fd: int | None = None) -> tuple[int, str]:
+    """Run a local helper subprocess while continuously draining master_fd -> stdout so streaming TUI never stalls."""
+    if master_fd is None:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+            return r.returncode, r.stdout
+        except (subprocess.TimeoutExpired, OSError):
+            return 1, ""
+
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return 1, ""
+
+    assert proc.stdout is not None
+    out_fd = proc.stdout.fileno()
+    os.set_blocking(out_fd, False)
+    chunks = bytearray()
+    out_eof = False
+    deadline = time.monotonic() + timeout_s
+
+    while True:
+        if proc.poll() is not None and out_eof:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            proc.kill()
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+            break
+        rlist = [master_fd] if out_eof else [master_fd, out_fd]
+        try:
+            ready, _, _ = select.select(rlist, [], [], min(0.05, remaining))
+        except OSError as exc:
+            if exc.errno == errno.EINTR:
+                continue
+            break
+        if master_fd in ready:
+            try:
+                pty_data = os.read(master_fd, 65536)
+                if pty_data:
+                    write_all(1, pty_data)
+            except OSError:
+                pass
+        if out_fd in ready:
+            try:
+                b = os.read(out_fd, 65536)
+                if not b:
+                    out_eof = True
+                else:
+                    chunks.extend(b)
+            except BlockingIOError:
+                pass
+            except OSError:
+                out_eof = True
+        if proc.poll() is not None and not out_eof:
+            try:
+                while True:
+                    b = os.read(out_fd, 65536)
+                    if not b:
+                        out_eof = True
+                        break
+                    chunks.extend(b)
+            except BlockingIOError:
+                pass
+            except OSError:
+                out_eof = True
+
+    try:
+        proc.stdout.close()
+    except OSError:
+        pass
+    rc = proc.wait(timeout=1) if proc.poll() is None else (proc.returncode or 0)
+    return rc, chunks.decode("utf-8", errors="replace")
+
+
+def push_dropped_files(files: list[Path], pusher: str | None = None, master_fd: int | None = None) -> list[str] | None:
     helper = pusher or resolve_helper("cc-push-drop-file")
     if not helper:
         return None
     remote_paths: list[str] = []
     for f in files:
-        try:
-            r = subprocess.run(
-                [helper, "--", str(f)],
-                capture_output=True,
-                text=True,
-                timeout=25,
-            )
-        except (subprocess.TimeoutExpired, OSError):
+        rc, out = run_helper_draining_pty([helper, "--", str(f)], timeout_s=25.0, master_fd=master_fd)
+        if rc != 0 or not out.strip():
             return None
-        if r.returncode != 0 or not r.stdout.strip():
-            return None
-        remote_paths.append(r.stdout.strip())
+        remote_paths.append(out.strip())
     return remote_paths
 
 
@@ -220,18 +290,15 @@ def write_all(fd: int, data: bytes) -> None:
             return
 
 
-def handle_ctrl_v(enqueue: Callable[[bytes], None]) -> None:
+def handle_ctrl_v(enqueue: Callable[[bytes], None], master_fd: int | None = None) -> None:
     ru = is_ru_lang()
     if sys.platform == "darwin":
         pb_bin = resolve_helper("cc-pasteboard")
         if not pb_bin:
             enqueue(b"\x16")
             return
-        try:
-            r = subprocess.run([pb_bin, "--mode", "smart-paste"], capture_output=True, text=True, timeout=15)
-            out = r.stdout.strip() if r.returncode == 0 else ""
-        except (subprocess.TimeoutExpired, OSError):
-            out = ""
+        rc, raw_out = run_helper_draining_pty([pb_bin, "--mode", "smart-paste"], timeout_s=15.0, master_fd=master_fd)
+        out = raw_out.strip() if rc == 0 else ""
         if out == "IMAGE_PUSHED":
             send_ui_hud("success", "Скриншот вставлен" if ru else "Screenshot pasted")
             enqueue(b"\x16")
@@ -347,6 +414,7 @@ def run_pty(cmd: list[str]) -> int:
 
     prev_term = signal.signal(signal.SIGTERM, _on_term)
     prev_hup = signal.signal(signal.SIGHUP, _on_term)
+    child_status: int | None = None
 
     tx_buf = bytearray()
 
@@ -411,7 +479,7 @@ def run_pty(cmd: list[str]) -> int:
                         inner_text = ""
                     files = classify_dropped_files(inner_text) if inner_text else None
                     if files:
-                        pushed = push_dropped_files(files)
+                        pushed = push_dropped_files(files, master_fd=master_fd)
                         if pushed:
                             rewritten = (" ".join(pushed) + " ").encode("utf-8")
                             label = (
@@ -445,7 +513,7 @@ def run_pty(cmd: list[str]) -> int:
                 i = pos
 
             if buf[i : i + 1] == b"\x16":
-                handle_ctrl_v(queue_master)
+                handle_ctrl_v(queue_master, master_fd=master_fd)
                 i += 1
                 continue
 
@@ -529,6 +597,25 @@ def run_pty(cmd: list[str]) -> int:
                     stdin_eof = True
                     continue
                 process_input_bytes(data)
+
+            # Propagate child SIGTSTP (e.g., OpenSSH `~^Z`) so suspending ssh never wedges the terminal
+            try:
+                wpid, wstatus = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
+                if wpid == pid:
+                    if os.WIFSTOPPED(wstatus):
+                        termios.tcsetattr(0, termios.TCSADRAIN, old_tty)
+                        os.kill(os.getpid(), signal.SIGTSTP)
+                        tty.setraw(0)
+                        sync_winsize(0, master_fd)
+                        try:
+                            os.kill(pid, signal.SIGCONT)
+                        except OSError:
+                            pass
+                    elif os.WIFEXITED(wstatus) or os.WIFSIGNALED(wstatus):
+                        child_status = wstatus
+                        break
+            except ChildProcessError:
+                break
     finally:
         termios.tcsetattr(0, termios.TCSADRAIN, old_tty)
         signal.signal(signal.SIGWINCH, prev_winch)
@@ -539,7 +626,10 @@ def run_pty(cmd: list[str]) -> int:
         except OSError:
             pass
 
-    _, status = os.waitpid(pid, 0)
+    if child_status is None:
+        _, status = os.waitpid(pid, 0)
+    else:
+        status = child_status
     if os.WIFEXITED(status):
         return os.WEXITSTATUS(status)
     if os.WIFSIGNALED(status):

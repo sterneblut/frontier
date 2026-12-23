@@ -132,8 +132,47 @@ for p in projs:
     print(f"{p['name']}\t{p['local']} <-> {p['remote']}")
 PY
       if command -v mutagen >/dev/null 2>&1; then
-        mutagen sync list 2>/dev/null | grep -E 'Name:|Status:' || true
+        mutagen sync list 2>/dev/null | python3 -c '
+import sys
+in_conflict = False
+for line in sys.stdin:
+    s = line.rstrip("\n")
+    if s.startswith(("Name:", "Status:")):
+        in_conflict = False
+        print(s)
+    elif s.startswith("Conflicts:"):
+        in_conflict = True
+        print(s)
+    elif in_conflict and (s.startswith(" ") or s.startswith("\t")):
+        print(s)
+    else:
+        in_conflict = False
+' || true
       fi
+      ;;
+    conflicts)
+      command -v mutagen >/dev/null 2>&1 || { echo "Mutagen is not installed." >&2; exit 1; }
+      mutagen sync list 2>/dev/null | python3 -c '
+import sys
+cur_name = ""
+in_conflict = False
+found = 0
+for line in sys.stdin:
+    s = line.rstrip("\n")
+    if s.startswith("Name:"):
+        cur_name = s.split(":", 1)[1].strip()
+        in_conflict = False
+    elif s.startswith("Conflicts:"):
+        in_conflict = True
+        found += 1
+        print(f"[{cur_name}] {s}")
+    elif in_conflict and (s.startswith(" ") or s.startswith("\t")):
+        print(s)
+    else:
+        in_conflict = False
+if not found:
+    print("No sync conflicts.")
+'
       ;;
     add)
       command -v mutagen >/dev/null 2>&1 || {
@@ -952,9 +991,13 @@ if mode:
 open(out_sp, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY
 NEW_SHA=$(sha256sum "$TMP_SP" | awk '{print $1}')
-chattr -i "$SP" 2>/dev/null || true
-install -m 644 -o root -g claude "$TMP_SP" "$SP"
-chattr +i "$SP" 2>/dev/null || true
+if [[ -x /usr/local/libexec/cc-safe-write ]]; then
+  /usr/bin/python3 -I /usr/local/libexec/cc-safe-write "$TMP_SP" /home/claude ".claude/settings.json" 644 root:claude --dir-uid-gid claude:claude --immutable
+else
+  chattr -i "$SP" 2>/dev/null || true
+  install -m 644 -o root -g claude "$TMP_SP" "$SP"
+  chattr +i "$SP" 2>/dev/null || true
+fi
 sed -i "s|^EXPECTED_SETTINGS_SHA256=.*|EXPECTED_SETTINGS_SHA256=\"${NEW_SHA}\"|" /etc/cc-hygiene/config.env
 /usr/local/bin/cc-hygiene verify
 echo "SETTINGS_UPDATED_OK (sha256=${NEW_SHA:0:12})"

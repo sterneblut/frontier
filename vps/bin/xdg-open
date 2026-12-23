@@ -169,13 +169,21 @@ def handle_target(arg: str) -> int:
 def parse_args(argv: list[str]) -> list[str]:
     targets: list[str] = []
     after_dd = False
-    for a in argv:
+    i = 0
+    while i < len(argv):
+        a = argv[i]
         if not after_dd and a == "--":
             after_dd = True
+            i += 1
+            continue
+        if not after_dd and a in ("-a", "-b"):
+            i += 2
             continue
         if not after_dd and a.startswith("-"):
+            i += 1
             continue
         targets.append(a)
+        i += 1
     return targets
 
 

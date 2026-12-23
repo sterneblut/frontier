@@ -29,6 +29,14 @@ describe("Linux VPS policy.ts perimeter barrier", () => {
     expect(classifyBash("echo hi > /usr/local/bin/cc-hygiene", baseCtx).decision).toBe("deny");
     expect(classifyBash("echo hi > /etc/nftables.conf", baseCtx).decision).toBe("deny");
     expect(classifyBash("curl -s http://127.0.0.1:47301/botproxy/getMe", baseCtx).decision).toBe("deny");
+    // Wave-5 P0-2: credentials, SSH keys, direct claude-real, and non-canonical loopback ports :47300/:47301
+    expect(classifyBash("cat ~/.claude/.credentials.json", baseCtx).decision).toBe("deny");
+    expect(classifyBash("cat /home/claude/.ssh/id_ed25519_github", baseCtx).decision).toBe("deny");
+    expect(classifyBash("/usr/local/lib/frontier/claude-real --bare -p hi", baseCtx).decision).toBe("deny");
+    expect(classifyBash("curl -s http://127.1:47301/botx/getUpdates", baseCtx).decision).toBe("deny");
+    expect(classifyBash("curl -s http://0.0.0.0:47301/botx/getMe", baseCtx).decision).toBe("deny");
+    expect(classifyBash("curl --resolve x:47301:127.0.0.1 http://x:47301/botx/getMe", baseCtx).decision).toBe("deny");
+    expect(classifyBash("curl -s http://127.1:47300/hook/pre", baseCtx).decision).toBe("deny");
   });
 
   test("denies combined shell flags, wrapper commands, process substitution, and dot-sourcing", () => {
@@ -71,6 +79,12 @@ describe("Linux VPS policy.ts perimeter barrier", () => {
     expect(classifyTool("Glob", { path: "/home/claude/.architect" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Grep", { path: "/etc", glob: "*hook*" }, baseCtx).decision).toBe("deny");
     expect(classifyTool("Glob", { path: "/etc" }, baseCtx).decision).toBe("deny");
+    // Searching / or /home/claude (ancestor of .ssh/.claude/.architect) must also be denied
+    expect(classifyTool("Grep", { path: "/home/claude", glob: "**/*" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Glob", { path: "/" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Grep", { glob: "**/*" }, { ...baseCtx, cwd: "/home/claude" }).decision).toBe("deny");
+    // Normal project subdirectory search stays allowed
+    expect(classifyTool("Grep", { path: "/home/claude/frontier/src", pattern: "hello" }, baseCtx).decision).toBe("ok");
   });
 
   test("asks owner before stopping systemd units, altering Linux users, or mutating shell profiles", () => {

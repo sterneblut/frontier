@@ -2,7 +2,7 @@
 // Only through the claude CLI: claude agents --json, claude --bg, claude stop, claude --resume --bg.
 import { existsSync, openSync, readSync, closeSync, fstatSync, realpathSync, statSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ARCH_HOME, HOME, STATE, WORK, config, isTestCwd, projectDir, tr } from "./config";
+import { ARCH_HOME, HOME, IS_PROD_FRONTIER, STATE, WORK, config, isTestCwd, projectDir, tr } from "./config";
 import { courierIds, type Courier } from "./courier";
 import { clip, log, readJson, run, tilde, writeJson } from "./util";
 
@@ -35,11 +35,12 @@ export type Worker = {
 
 const WORKERS_FILE = join(STATE, "workers.json");
 const OUTBOX_FILE = join(STATE, "outbox.json");
-export const WORKER_SETTINGS = join(STATE, "worker-settings.json");
+export const WORKER_SETTINGS = IS_PROD_FRONTIER ? "/etc/claude-code/worker-settings.json" : join(STATE, "worker-settings.json");
 
 // Worker hooks, all one command (hook.ts): the gate runs in it even without the host, the rest goes to the host over
 // HTTP. The hook reads the secret from the Keychain, so the settings file holds none.
 export function writeWorkerSettings(bunPath: string) {
+  if (IS_PROD_FRONTIER && existsSync(WORKER_SETTINGS)) return;
   const env = process.env.ARCH_STATE_DIR ? `ARCH_STATE_DIR='${process.env.ARCH_STATE_DIR}' ARCH_HOOK_PORT=${config.hookPort} ` : "";
   const cmd = (timeout: number, onFailure?: "block") => ({ hooks: [{ type: "command", command: `${env}'${bunPath}' '${join(ARCH_HOME, "src", "hook.ts")}'`, timeout, ...(onFailure ? { onFailure } : {}) }] });
   // On Linux VPS production, /home/claude/.claude/settings.json (root-immutable) ALREADY enforces

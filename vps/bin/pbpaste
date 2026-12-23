@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VPS-side `pbpaste` shim (reads strictly from VPS-local Xvfb DISPLAY=:99 clipboard).
+# VPS-side `pbpaste` shim (reads text strictly from VPS-local Xvfb DISPLAY=:99 clipboard).
 # Security boundary: NEVER pulls clipboard data from the client Mac/Linux workstation.
 set -euo pipefail
 
@@ -8,4 +8,13 @@ if ! command -v xclip >/dev/null 2>&1; then
   echo "pbpaste: xclip not installed on server" >&2
   exit 1
 fi
-exec xclip -selection clipboard -o
+
+TARGETS="$(xclip -selection clipboard -t TARGETS -o 2>/dev/null || true)"
+for mime in UTF8_STRING text/plain\;charset=utf-8 text/plain STRING TEXT; do
+  if printf '%s\n' "$TARGETS" | grep -qFx "$mime"; then
+    exec xclip -selection clipboard -t "$mime" -o
+  fi
+done
+
+echo "pbpaste: server clipboard does not contain text (empty or holds image/png)" >&2
+exit 1

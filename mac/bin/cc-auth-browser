@@ -234,6 +234,7 @@ CHROME_FLAGS=(
   --accept-lang="$AUTH_ACCEPT_LANG"
   "--disable-features=DnsOverHttps,DnsOverHttpsUpgrade,AsyncDns,MediaRouter"
   "--enable-features=WebRtcHideLocalIpsWithMdns"
+  --disable-speech-api
   --disable-quic
   --disable-extensions
   --disable-sync
@@ -275,11 +276,37 @@ HTML = """<!doctype html><meta charset="utf-8"><title>PENDING</title><script>
     relLocale: new Intl.RelativeTimeFormat().resolvedOptions().locale,
     listLocale: new Intl.ListFormat().resolvedOptions().locale,
     pluralLocale: new Intl.PluralRules().resolvedOptions().locale,
+    segLocale: new Intl.Segmenter().resolvedOptions().locale,
+    dispLocale: new Intl.DisplayNames(undefined, {type: "language"}).resolvedOptions().locale,
+    speechDisabled: !("speechSynthesis" in window),
     dateString: new Date().toString(),
+    workerLocale: "",
+    workerTz: "",
+    workerDateString: "",
     acceptLanguage: "",
     webrtcCandidates: [],
     ipv6Blocked: false,
   };
+  try {
+    const wSrc = `self.postMessage({
+      locale: Intl.DateTimeFormat().resolvedOptions().locale,
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      dateString: new Date().toString(),
+    });`;
+    const wUrl = URL.createObjectURL(new Blob([wSrc], {type: "application/javascript"}));
+    const wRes = await new Promise((resolve) => {
+      const w = new Worker(wUrl);
+      const t = setTimeout(() => { w.terminate(); resolve(null); }, 1500);
+      w.onmessage = (ev) => { clearTimeout(t); w.terminate(); resolve(ev.data); };
+      w.onerror = () => { clearTimeout(t); w.terminate(); resolve(null); };
+    });
+    URL.revokeObjectURL(wUrl);
+    if (wRes) {
+      res.workerLocale = wRes.locale || "";
+      res.workerTz = wRes.tz || "";
+      res.workerDateString = wRes.dateString || "";
+    }
+  } catch (e) { res.workerError = String(e); }
   try {
     const h = await (await fetch("/headers")).json();
     res.acceptLanguage = h.acceptLanguage || "";
@@ -423,16 +450,24 @@ if res.get("timeZone") != expected_tz:
 
 ru_rx = re.compile(r"(^|[,;\s_-])ru($|[,;\s_-])", re.I)
 if expected_loc != "RU":
-    for field in ("language", "acceptLanguage", "dtLocale", "numLocale", "collLocale", "relLocale", "listLocale", "pluralLocale"):
+    for field in ("language", "acceptLanguage", "dtLocale", "numLocale", "collLocale", "relLocale", "listLocale", "pluralLocale", "segLocale", "dispLocale", "workerLocale"):
         val = str(res.get(field) or "")
         if ru_rx.search(val):
             errors.append(f"{field} leaked {val!r}")
     for entry in (res.get("languages") or []):
         if ru_rx.search(str(entry or "")):
             errors.append(f"navigator.languages leaked {entry!r}")
-    date_str = str(res.get("dateString") or "")
-    if re.search(r"[\u0400-\u04FF]", date_str):
-        errors.append(f"Date.toString() leaked Cyrillic locale: {date_str!r}")
+    for dfield in ("dateString", "workerDateString"):
+        date_str = str(res.get(dfield) or "")
+        if re.search(r"[\u0400-\u04FF]", date_str):
+            errors.append(f"{dfield} leaked Cyrillic locale: {date_str!r}")
+
+if res.get("workerTz") and res.get("workerTz") != expected_tz:
+    errors.append(f"workerTz={res.get('workerTz')} != {expected_tz}")
+if not res.get("workerLocale"):
+    errors.append("WebWorker locale probe did not complete")
+if res.get("speechDisabled") is not True:
+    errors.append("speechSynthesis API unexpectedly enabled")
 
 if leaked_ips:
     errors.append(f"WebRTC leaked candidates: {leaked_ips}")
@@ -446,6 +481,7 @@ print(
     f"AUTH_BROWSER_LEAK_AUDIT_OK lang={res.get('language')} "
     f"accept={res.get('acceptLanguage')} tz={res.get('timeZone')} "
     f"dt={res.get('dtLocale')} num={res.get('numLocale')} "
+    f"worker={res.get('workerLocale')}/{res.get('workerTz')} speech=off "
     f"webrtc_leaks=0 ipv6=blocked oauth_localhost_socks5=ok"
 )
 PY
@@ -560,12 +596,14 @@ env["LANG"] = "en_US.UTF-8"
 env["LC_ALL"] = "en_US.UTF-8"
 
 if platform.system() == "Darwin" and not already_running:
+    apple_locale = auth_lang.replace("-", "_")
     phase1_cmd = [
         chrome,
         f"--user-data-dir={prof_s}",
         *flags,
         "--no-startup-window",
         "-AppleLanguages", f"({auth_lang})",
+        "-AppleLocale", apple_locale,
     ]
     p1 = subprocess.Popen(phase1_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     sock_file = prof / "SingletonSocket"

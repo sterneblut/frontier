@@ -14,8 +14,34 @@ SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
 LANG_CODE=""
 AUDIO_FILE=""
 PASTE_TMUX=1
+PREWARM_ONLY=0
 TMP_DIR=""
 REC_PID=""
+
+find_mlx_helper() {
+  local cand
+  for cand in \
+    "$HOME/.frontier/bin/cc-mlx-whisperd.py" \
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cc-mlx-whisperd.py" \
+    "$HOME/.local/bin/cc-mlx-whisperd.py"; do
+    if [[ -r "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+prewarm_local_mlx() {
+  [[ "$(uname -s)" == "Darwin" ]] || return 0
+  local helper
+  helper="$(find_mlx_helper || true)"
+  [[ -n "$helper" ]] || return 0
+  if python3 "$helper" --ping >/dev/null 2>&1; then
+    return 0
+  fi
+  (nohup python3 "$helper" >/dev/null 2>&1 </dev/null &) || true
+}
 
 cleanup() {
   if [[ -n "$REC_PID" ]]; then
@@ -33,16 +59,33 @@ while [[ $# -gt 0 ]]; do
     --lang) LANG_CODE="${2:?Missing --lang}"; shift 2 ;;
     --file) AUDIO_FILE="${2:?Missing --file}"; shift 2 ;;
     --no-paste) PASTE_TMUX=0; shift ;;
+    --prewarm) PREWARM_ONLY=1; shift ;;
     -h|--help)
-      echo "Usage: frontier dictate [--lang <code>] [--file <audio>] [--no-paste]"
+      echo "Usage: frontier dictate [--lang <code>|auto] [--file <audio>] [--no-paste] [--prewarm]"
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
+if (( PREWARM_ONLY == 1 )); then
+  prewarm_local_mlx
+  exit 0
+fi
+
+if [[ -z "$LANG_CODE" ]]; then
+  if [[ -n "${FRONTIER_DICTATE_LANG:-}" ]]; then
+    LANG_CODE="$FRONTIER_DICTATE_LANG"
+  elif [[ "${FRONTIER_LANG:-${LANG:-}}" == ru* || "${FRONTIER_LANG:-${LANG:-}}" == RU* ]]; then
+    LANG_CODE="ru"
+  fi
+fi
+if [[ "$LANG_CODE" == "auto" ]]; then
+  LANG_CODE=""
+fi
+
 if [[ -n "$LANG_CODE" && ! "$LANG_CODE" =~ ^[a-z]{2}$ ]]; then
-  echo "Invalid language code: $LANG_CODE (expected 2-letter ISO code like en or ru)" >&2
+  echo "Invalid language code: $LANG_CODE (expected 2-letter ISO code like en, ru, or auto)" >&2
   exit 2
 fi
 
@@ -60,6 +103,7 @@ if [[ -z "$AUDIO_FILE" ]]; then
   AUDIO_FILE="$TMP_DIR/audio.wav"
   echo "Recording from microphone (16 kHz mono WAV). Press Enter to stop and transcribe..." >&2
   if [[ "$(uname -s)" == "Darwin" ]]; then
+    prewarm_local_mlx
     ffmpeg -nostdin -loglevel error -f avfoundation -i ":default" -ac 1 -ar 16000 -y "$AUDIO_FILE" &
   else
     ffmpeg -nostdin -loglevel error -f pulse -i default -ac 1 -ar 16000 -y "$AUDIO_FILE" &
@@ -75,6 +119,15 @@ fi
 
 transcribe_local_mlx() {
   [[ "$(uname -s)" == "Darwin" ]] || return 1
+  local helper
+  helper="$(find_mlx_helper || true)"
+  if [[ -n "$helper" ]] && python3 "$helper" --ping >/dev/null 2>&1; then
+    local warm_out=""
+    if warm_out="$(python3 "$helper" --transcribe "$AUDIO_FILE" "$LANG_CODE" 2>/dev/null)" && [[ -n "$warm_out" ]]; then
+      printf '%s\n' "$warm_out"
+      return 0
+    fi
+  fi
   local mlx_bin=""
   if command -v mlx_whisper >/dev/null 2>&1; then
     mlx_bin="$(command -v mlx_whisper)"
@@ -149,8 +202,8 @@ if ! RAW_TEXT="$(transcribe_local_mlx)"; then
     "HF_HUB_OFFLINE=1 /usr/local/bin/cc-whisper ${REMOTE_ARGS}" < "$AUDIO_FILE")
 fi
 
-# Strip ASCII control / ESC bytes to prevent bracketed-paste breakout (`\x1b[201~`) in remote tmux
-TEXT=$(printf '%s' "$RAW_TEXT" | tr -d '\000-\037\177' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+# Convert line breaks/tabs to spaces before stripping remaining control / ESC bytes (`\x1b[201~`)
+TEXT=$(printf '%s' "$RAW_TEXT" | tr '\r\n\t' '   ' | tr -d '\000-\037\177' | sed -E -e 's/[[:space:]]+/ /g' -e 's/^ //' -e 's/ $//')
 
 if [[ -z "$TEXT" ]]; then
   echo "No speech detected." >&2

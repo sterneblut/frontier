@@ -1980,6 +1980,126 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertEqual(check_auto("Documents/personal-sub"), 1)
             self.assertEqual(check_auto("Downloads/git-proj"), 0)
 
+    def test_wave5_hygiene_arch_env_safe_write_code_goto_xdg_open_and_session_validation(self):
+        # 1. cc-hygiene.sh blocks ARCH_HOOK_PORT, ARCH_HOOK_URL, ARCH_FORCE_PRESENCE, CC_PROMPT_GUARD_NO_BRIDGE,
+        #    and tampered ARCH_CONFIG in both env and settings.json while allowing pinned production ARCH_CONFIG.
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_settings = td_p / "settings.json"
+            fake_settings.write_text(
+                json.dumps({
+                    "env": {
+                        "ARCH_HOOK_PORT": "19999",
+                        "ARCH_HOOK_URL": "http://127.0.0.1:19999",
+                        "ARCH_CONFIG": "/tmp/evil.json",
+                    }
+                }) + "\n",
+                encoding="utf-8",
+            )
+            fake_cfg = td_p / "config.env"
+            fake_cfg.write_text(
+                f'EXPECTED_IPV4="203.0.113.10"\n'
+                f'EXPECTED_CF_LOC="SG"\n'
+                f'EXPECTED_TZ="Asia/Singapore"\n'
+                f'EXPECTED_SETTINGS_PATH="{fake_settings}"\n'
+                f'CLAUDE_REAL_BIN="/bin/true"\n'
+                f'HYGIENE_LOG="{td_p}/events.jsonl"\n'
+                f'ALERT_HELPER=""\n'
+                f'MAC_FORBIDDEN_HASH_USERID=""\n'
+                f'MAC_FORBIDDEN_HASH_ANONID=""\n'
+                f'MAC_FORBIDDEN_HASH_MACHINEID=""\n'
+                f'MAC_HASH_SALT="test:"\n'
+                f'EXPECTED_SETTINGS_SHA256=""\n',
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "CC_HYGIENE_CONFIG": str(fake_cfg),
+                "CC_HYGIENE_CLAUDE_JSON": str(td_p / "missing.json"),
+                "LANG": "en_US.UTF-8",
+                "ARCH_HOOK_PORT": "19999",
+                "ARCH_HOOK_URL": "http://127.0.0.1:19999",
+                "ARCH_FORCE_PRESENCE": "here",
+                "CC_PROMPT_GUARD_NO_BRIDGE": "1",
+            }
+            p_bad = subprocess.run(["bash", str(HYGIENE), "preflight"], env=env, text=True, capture_output=True)
+            self.assertEqual(p_bad.returncode, 77)
+            for needle in (
+                "forbidden env var set: ARCH_HOOK_PORT",
+                "forbidden env var set: ARCH_HOOK_URL",
+                "forbidden env var set: ARCH_FORCE_PRESENCE",
+                "forbidden env var set: CC_PROMPT_GUARD_NO_BRIDGE",
+                "settings.json:env.ARCH_HOOK_PORT",
+                "settings.json:env.ARCH_HOOK_URL",
+                "settings.json:env.ARCH_CONFIG=/tmp/evil.json",
+            ):
+                self.assertIn(needle, p_bad.stderr)
+
+            # 2. cc-safe-write.py atomically writes regular files and refuses symlinked parent dirs (O_NOFOLLOW)
+            safe_write = REPO / "iac" / "configs" / "cc-safe-write.py"
+            src_f = td_p / "src.json"
+            src_f.write_text('{"ok": true}\n', encoding="utf-8")
+            fake_home = td_p / "fake-home"
+            fake_home.mkdir()
+            uid_gid = f"{os.getuid()}:{os.getgid()}"
+            p_ok = subprocess.run(
+                ["python3", "-I", str(safe_write), str(src_f), str(fake_home), ".claude/settings.json", "644", uid_gid],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            self.assertEqual((fake_home / ".claude" / "settings.json").read_text(encoding="utf-8"), '{"ok": true}\n')
+
+            victim_dir = td_p / "victim"
+            victim_dir.mkdir()
+            sym_home = td_p / "sym-home"
+            sym_home.mkdir()
+            (sym_home / ".claude").symlink_to(victim_dir)
+            p_sym = subprocess.run(
+                ["python3", "-I", str(safe_write), str(src_f), str(sym_home), ".claude/settings.json", "644", uid_gid],
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(p_sym.returncode, 0, "cc-safe-write must refuse symlinked .claude directory")
+            self.assertFalse((victim_dir / "settings.json").exists())
+
+        # 3. vps/bin/code non-greedy GOTO_RE handles file:line:col accurately
+        code_mod = load_mod("vps_code_wave5", REPO / "vps" / "bin" / "code")
+        diff_p, targets = code_mod.parse_args(["-g", "/Users/alice/proj/src/app.ts:42:5"])
+        self.assertIsNone(diff_p)
+        self.assertEqual(targets, [("/Users/alice/proj/src/app.ts", 42, 5)])
+
+        # 4. vps/bin/xdg-open consumes macOS -a / -b option values instead of treating app names as files
+        xdg_mod = load_mod("vps_xdg_wave5", REPO / "vps" / "bin" / "xdg-open")
+        self.assertEqual(xdg_mod.parse_args(["-a", "Google Chrome", "https://example.com"]), ["https://example.com"])
+        self.assertEqual(xdg_mod.parse_args(["-b", "com.apple.Preview", "report.pdf"]), ["report.pdf"])
+
+        # 5. Remote tmux session validation & Terminal.app control-char rejection + cc-auth-browser Wave-5 flags
+        swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
+        self.assertIn("func isValidSessionName(", swift_src)
+        self.assertIn("sc.value < 0x20 || sc.value == 0x7F", swift_src)
+        self.assertIn('args: ["--prewarm"]', swift_src)
+
+        watcher_src = (REPO / "mac" / "bin" / "cc-port-watcher.py").read_text(encoding="utf-8")
+        self.assertIn(r're.fullmatch(r"[A-Za-z0-9_.-]{1,64}", s)', watcher_src)
+
+        auth_src = (REPO / "mac" / "bin" / "cc-auth-browser").read_text(encoding="utf-8")
+        self.assertIn("--disable-speech-api", auth_src)
+        self.assertIn('"-AppleLocale", apple_locale', auth_src)
+        self.assertIn("new Worker(wUrl)", auth_src)
+
+        # 6. frontier-shell CLI_SSH_ALIAS order & T_ELAPSED >= 12 fail-closed guard
+        fshell_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        self.assertIn('CLI_SSH_ALIAS="${CC_SSH_ALIAS:-}"', fshell_src)
+        self.assertIn("T_ELAPSED >= 12", fshell_src)
+        self.assertIn("if [[ -t 1 ]]; then", fshell_src)
+
+        # 7. cc-hygiene-alert.sh production path must NOT fall back to claude-writable owner.json
+        alert_src = (REPO / "iac" / "configs" / "cc-hygiene-alert.sh").read_text(encoding="utf-8")
+        prod_block = alert_src.split("else", 1)[0]
+        self.assertIn('OWNER_FILE="/etc/architect-secrets/owner.json"', prod_block)
+        self.assertNotIn("/home/claude/.architect/state/owner.json", prod_block)
+
 
 if __name__ == "__main__":
     unittest.main()

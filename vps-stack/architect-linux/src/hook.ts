@@ -3,7 +3,7 @@
 // AskUserQuestion and messages for a busy session.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ARCH_HOME, STATE, config } from "./config";
+import { ARCH_HOME, IS_PROD_FRONTIER, STATE, config } from "./config";
 import { readHookSecret } from "./secret";
 import { classifyTool, gitBranchSync } from "./policy";
 import { stopsNow } from "./procs";
@@ -103,7 +103,7 @@ const out = (o: Record<string, unknown>) => ({ hookSpecificOutput: { hookEventNa
 const isRuLocale = (process.env.ARCH_LANG ?? process.env.LANG ?? "").toLowerCase().startsWith("ru");
 const tgConfigured =
   existsSync("/etc/architect-secrets/tg-enabled") ||
-  Boolean(process.env.ARCH_HOOK_URL) ||
+  (!IS_PROD_FRONTIER && Boolean(process.env.ARCH_HOOK_URL)) ||
   existsSync(join(STATE, "host.pid"));
 
 if (verdict.decision === "deny") {

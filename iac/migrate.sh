@@ -8,6 +8,9 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+CLI_ADMIN_USER="${FRONTIER_ADMIN_USER:-}"
+CLI_SSH_KEY="${FRONTIER_SSH_KEY:-}"
+
 TARGET_ENV="$HOME/.frontier/target.env"
 # shellcheck disable=SC1090
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
@@ -25,8 +28,8 @@ OLD_HOST="${4:-frontier-vps}"
 OLD_ADMIN="${5:-frontier-vps-admin}"
 BACKUP_ROOT="${FRONTIER_BACKUP_DIR:-$HOME/.frontier/backups}"
 KEY_FILE="${FRONTIER_AGE_KEY:-$HOME/.frontier/backup-age.key}"
-SSH_KEY="${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}"
-ADMIN_USER="${FRONTIER_ADMIN_USER:-ubuntu}"
+SSH_KEY="${CLI_SSH_KEY:-${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}}"
+ADMIN_USER="${CLI_ADMIN_USER:-${FRONTIER_ADMIN_USER:-ubuntu}}"
 
 # Pre-validate target parameters and verify NEW_IP reachability BEFORE touching the old server
 [[ "$NEW_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid target IPv4: $NEW_IP" >&2; exit 2; }

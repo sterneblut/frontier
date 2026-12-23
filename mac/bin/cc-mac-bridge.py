@@ -842,7 +842,27 @@ def handle_connection(conn: socket.socket) -> None:
             pass
 
 
+def hydrate_linux_graphical_env() -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return
+    if not shutil.which("systemctl"):
+        return
+    try:
+        out = subprocess.check_output(["systemctl", "--user", "show-environment"], text=True, timeout=3)
+    except Exception:
+        return
+    for line in out.splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") and v and not os.environ.get(k):
+            os.environ[k] = v
+
+
 def serve() -> None:
+    hydrate_linux_graphical_env()
     SOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     if SOCK_PATH.parent.resolve() == FRONTIER_DIR.resolve():
         os.chmod(SOCK_PATH.parent, 0o700)

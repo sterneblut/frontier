@@ -12,13 +12,16 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+CLI_ADMIN_USER="${FRONTIER_ADMIN_USER:-}"
+CLI_SSH_KEY="${FRONTIER_SSH_KEY:-}"
+
 TARGET_ENV="$HOME/.frontier/target.env"
 # shellcheck disable=SC1090
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
 
 VPS_IP="${1:-${FRONTIER_VPS_IP:-${CC_EXPECTED_IPV4:-}}}"
-SSH_KEY="${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}"
-ADMIN_USER="${FRONTIER_ADMIN_USER:-ubuntu}"
+SSH_KEY="${CLI_SSH_KEY:-${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}}"
+ADMIN_USER="${CLI_ADMIN_USER:-${FRONTIER_ADMIN_USER:-ubuntu}}"
 
 if [[ -z "$VPS_IP" ]]; then
   echo "Usage: $0 <vps_ip> (or configure CC_EXPECTED_IPV4 in ~/.frontier/target.env)" >&2
@@ -335,17 +338,16 @@ open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=Fals
 PY
   NEW_MANAGED_SHA=$(sha256sum "$STAGE_DIR/managed-settings.json" | awk '{print $1}')
   install -m 644 -o root -g root "$STAGE_DIR/managed-settings.json" /etc/claude-code/managed-settings.json
+  printf '{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"'\''/usr/local/bin/bun'\'' '\''/opt/frontier/architect-linux/src/hook.ts'\''","timeout":15}]}]}}\n' > "$STAGE_DIR/worker-settings.json"
+  install -m 644 -o root -g root "$STAGE_DIR/worker-settings.json" /etc/claude-code/worker-settings.json
 fi
 
-[[ ! -L /home/claude && ! -L /home/claude/.claude ]] || { echo "DEPLOY REFUSED: symlink at /home/claude or /home/claude/.claude" >&2; exit 1; }
-chattr -i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
-[[ -L /home/claude/.claude/CLAUDE.md ]] && rm -f /home/claude/.claude/CLAUDE.md
+[[ -f "$REL_DIR/iac/configs/cc-safe-write.py" ]] && install -m 755 -o root -g root "$REL_DIR/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
 cp "$REL_DIR/iac/configs/CLAUDE-vps.md" "$STAGE_DIR/CLAUDE.md"
 if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
   printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$STAGE_DIR/CLAUDE.md"
 fi
-install -m 644 -o root -g claude "$STAGE_DIR/CLAUDE.md" /home/claude/.claude/CLAUDE.md
-chattr +i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
+/usr/bin/python3 -I /usr/local/libexec/cc-safe-write "$STAGE_DIR/CLAUDE.md" /home/claude ".claude/CLAUDE.md" 644 root:claude --dir-uid-gid claude:claude --immutable
 
 if [[ -f "$SETTINGS_TMPL" && -r /etc/cc-hygiene/config.env ]]; then
   if [[ -f "$REL_DIR/iac/configs/claude-wrapper.sh" ]]; then
@@ -434,10 +436,7 @@ if "mode" in preserved:
 open(dst_p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY
   NEW_SHA=$(sha256sum "$STAGE_DIR/settings.json" | awk '{print $1}')
-  chattr -i /home/claude/.claude/settings.json 2>/dev/null || true
-  [[ -L /home/claude/.claude/settings.json ]] && rm -f /home/claude/.claude/settings.json
-  install -m 644 -o root -g claude "$STAGE_DIR/settings.json" /home/claude/.claude/settings.json
-  chattr +i /home/claude/.claude/settings.json 2>/dev/null || true
+  /usr/bin/python3 -I /usr/local/libexec/cc-safe-write "$STAGE_DIR/settings.json" /home/claude ".claude/settings.json" 644 root:claude --dir-uid-gid claude:claude --immutable
 
   python3 - "/etc/cc-hygiene/config.env" "$NEW_SHA" "$NEW_MANAGED_SHA" <<'PY'
 import os, sys

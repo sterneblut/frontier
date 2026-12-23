@@ -4,13 +4,16 @@
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+CLI_ADMIN_USER="${FRONTIER_ADMIN_USER:-}"
+CLI_SSH_KEY="${FRONTIER_SSH_KEY:-}"
+
 TARGET_ENV="$HOME/.frontier/target.env"
 # shellcheck disable=SC1090
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
 
 VPS_IP="${1:-${FRONTIER_VPS_IP:-${CC_EXPECTED_IPV4:-}}}"
-SSH_KEY="${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}"
-ADMIN_USER="${FRONTIER_ADMIN_USER:-ubuntu}"
+SSH_KEY="${CLI_SSH_KEY:-${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}}"
+ADMIN_USER="${CLI_ADMIN_USER:-${FRONTIER_ADMIN_USER:-ubuntu}}"
 
 if [[ -z "$VPS_IP" ]]; then
   echo "Usage: $0 <vps_ip> (or configure CC_EXPECTED_IPV4 in ~/.frontier/target.env)" >&2
@@ -60,6 +63,7 @@ install -m 755 "$PREV_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$PREV_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 install -m 755 "$PREV_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 [[ -f "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
+[[ -f "$PREV_DIR/iac/configs/cc-safe-write.py" ]] && install -m 755 -o root -g root "$PREV_DIR/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
 
 CUR_TZ="UTC"
 if [[ -r /etc/cc-hygiene/config.env ]]; then
@@ -105,29 +109,56 @@ fi
 if [[ -f "$PREV_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
   PERMIT_ROOT="no"
   [[ "$ADMIN_USER" == "root" ]] && PERMIT_ROOT="prohibit-password"
+  if [[ -f /etc/ssh/sshd_config.d/00-frontier.conf ]]; then
+    cp -a /etc/ssh/sshd_config.d/00-frontier.conf "$STAGE_DIR/00-frontier.conf.prev"
+  fi
   sed \
     -e "s|__ADMIN_USER__|${ADMIN_USER}|g" \
     -e "s|__PERMIT_ROOT_LOGIN__|${PERMIT_ROOT}|g" \
     -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
-    "$PREV_DIR/iac/configs/sshd-00-frontier.conf" > /etc/ssh/sshd_config.d/00-frontier.conf
-  chmod 644 /etc/ssh/sshd_config.d/00-frontier.conf
-  sshd -t
+    "$PREV_DIR/iac/configs/sshd-00-frontier.conf" > "$STAGE_DIR/00-frontier.conf.new"
+  install -m 644 "$STAGE_DIR/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
+  if ! sshd -t; then
+    if [[ -f "$STAGE_DIR/00-frontier.conf.prev" ]]; then
+      cp -a "$STAGE_DIR/00-frontier.conf.prev" /etc/ssh/sshd_config.d/00-frontier.conf
+    else
+      rm -f /etc/ssh/sshd_config.d/00-frontier.conf
+    fi
+    exit 1
+  fi
   if systemctl is-active --quiet ssh.socket; then
     systemctl restart ssh.socket
   fi
   systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
 fi
 
-[[ ! -L /home/claude && ! -L /home/claude/.claude ]] || { echo "ROLLBACK REFUSED: symlink at /home/claude or /home/claude/.claude" >&2; exit 1; }
+SAFE_WRITE_BIN=""
+if [[ -x "$PREV_DIR/iac/configs/cc-safe-write.py" ]]; then
+  SAFE_WRITE_BIN="$PREV_DIR/iac/configs/cc-safe-write.py"
+elif [[ -x /usr/local/libexec/cc-safe-write ]]; then
+  SAFE_WRITE_BIN="/usr/local/libexec/cc-safe-write"
+fi
+safe_write_claude() {
+  local src="$1" rel_dst="$2" mode="$3" owner="$4" imm="${5:-0}"
+  if [[ -n "$SAFE_WRITE_BIN" ]]; then
+    local extra=()
+    (( imm == 1 )) && extra+=(--immutable)
+    /usr/bin/python3 -I "$SAFE_WRITE_BIN" "$src" /home/claude "$rel_dst" "$mode" "$owner" --dir-uid-gid claude:claude "${extra[@]+"${extra[@]}"}"
+  else
+    [[ ! -L /home/claude && ! -L "/home/claude/$(dirname "$rel_dst")" ]] || { echo "ROLLBACK REFUSED: symlink in /home/claude" >&2; exit 1; }
+    chattr -i "/home/claude/${rel_dst}" 2>/dev/null || true
+    [[ -L "/home/claude/${rel_dst}" ]] && rm -f "/home/claude/${rel_dst}"
+    install -m "$mode" -o "${owner%%:*}" -g "${owner#*:}" "$src" "/home/claude/${rel_dst}"
+    (( imm == 1 )) && chattr +i "/home/claude/${rel_dst}" 2>/dev/null || true
+  fi
+}
+
 if [[ -f "$PREV_DIR/iac/configs/CLAUDE-vps.md" ]]; then
-  chattr -i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
-  [[ -L /home/claude/.claude/CLAUDE.md ]] && rm -f /home/claude/.claude/CLAUDE.md
   cp "$PREV_DIR/iac/configs/CLAUDE-vps.md" "$STAGE_DIR/CLAUDE.md"
   if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
     printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$STAGE_DIR/CLAUDE.md"
   fi
-  install -m 644 -o root -g claude "$STAGE_DIR/CLAUDE.md" /home/claude/.claude/CLAUDE.md
-  chattr +i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
+  safe_write_claude "$STAGE_DIR/CLAUDE.md" ".claude/CLAUDE.md" 644 root:claude 1
 fi
 
 NEW_MANAGED_SHA=""
@@ -147,13 +178,14 @@ open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=Fals
 PY
   NEW_MANAGED_SHA=$(sha256sum "$STAGE_DIR/managed-settings.json" | awk '{print $1}')
   install -m 644 -o root -g root "$STAGE_DIR/managed-settings.json" /etc/claude-code/managed-settings.json
+  printf '{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"'\''/usr/local/bin/bun'\'' '\''/opt/frontier/architect-linux/src/hook.ts'\''","timeout":15}]}]}}\n' > "$STAGE_DIR/worker-settings.json"
+  install -m 644 -o root -g root "$STAGE_DIR/worker-settings.json" /etc/claude-code/worker-settings.json
 else
-  rm -f /etc/claude-code/managed-settings.json
+  rm -f /etc/claude-code/managed-settings.json /etc/claude-code/worker-settings.json
 fi
 if [[ -f "$PREV_DIR/iac/configs/sapfir-architect.service" ]] && grep -q '/home/claude/.architect/config.local.json' "$PREV_DIR/iac/configs/sapfir-architect.service" 2>/dev/null; then
-  if [[ -f /etc/architect-secrets/config.local.json && ! -L /home/claude/.architect ]]; then
-    chattr -i /home/claude/.architect/config.local.json 2>/dev/null || true
-    install -m 640 -o root -g claude /etc/architect-secrets/config.local.json /home/claude/.architect/config.local.json
+  if [[ -f /etc/architect-secrets/config.local.json ]]; then
+    safe_write_claude /etc/architect-secrets/config.local.json ".architect/config.local.json" 640 root:claude 0
   fi
 fi
 
@@ -206,10 +238,7 @@ if "mode" in preserved:
 open(dst_p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY
     NEW_SHA=$(sha256sum "$STAGE_DIR/settings.json" | awk '{print $1}')
-    chattr -i /home/claude/.claude/settings.json 2>/dev/null || true
-    [[ -L /home/claude/.claude/settings.json ]] && rm -f /home/claude/.claude/settings.json
-    install -m 644 -o root -g claude "$STAGE_DIR/settings.json" /home/claude/.claude/settings.json
-    chattr +i /home/claude/.claude/settings.json 2>/dev/null || true
+    safe_write_claude "$STAGE_DIR/settings.json" ".claude/settings.json" 644 root:claude 1
 
     python3 - "/etc/cc-hygiene/config.env" "$NEW_SHA" "$NEW_MANAGED_SHA" <<'PY'
 import os, sys

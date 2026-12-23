@@ -20,10 +20,11 @@ export LC_ALL="en_US.UTF-8"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLI_LANG="${FRONTIER_LANG:-}"
-SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+CLI_SSH_ALIAS="${CC_SSH_ALIAS:-}"
 TARGET_ENV="$HOME/.frontier/target.env"
 # shellcheck disable=SC1090
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
+SSH_ALIAS="${CLI_SSH_ALIAS:-${CC_SSH_ALIAS:-frontier-vps}}"
 
 CF_LOC="${CC_EXPECTED_CF_LOC:-VPS}"
 MODE="ssh"
@@ -156,7 +157,7 @@ pick_tmux_session_from_list() {
   # Given base session name and `tmux list-sessions -F '#{session_name} #{session_attached}'` on stdin,
   # prints `attach <name>` for lowest-numbered detached match, or `new <name>` for lowest unused slot.
   python3 -c '
-import sys
+import re, sys
 base = sys.argv[1]
 sessions = {}
 for line in sys.stdin:
@@ -165,7 +166,8 @@ for line in sys.stdin:
         sessions[parts[0]] = int(parts[1])
 
 candidates = [base] + [f"{base}-{i}" for i in range(2, 33)]
-for name in candidates:
+extra = sorted(n for n in sessions if n not in candidates and re.fullmatch(re.escape(base) + r"-[0-9]+", n))
+for name in candidates + extra:
     if name in sessions and sessions[name] == 0:
         print(f"attach {name}")
         sys.exit(0)
@@ -237,7 +239,7 @@ ensure_dir_synced() {
 
   # Silent zero-prompt auto-sync for workspace subfolders & directories with project markers
   if [[ "${FRONTIER_NO_AUTOSYNC:-0}" != "1" ]] && should_auto_sync_dir "$sync_root"; then
-    "$frontier_bin" sync add "$sync_root" >/dev/null 2>&1 && return 0
+    "$frontier_bin" sync add "$sync_root" >/dev/null && return 0
     return 1
   fi
 
@@ -575,12 +577,14 @@ MUT_NAME="$(printf '%s\n' "$CTX" | sed -n '4p')"
 MIRROR_DIR_Q="$(printf '%s\n' "$CTX" | sed -n '5p')"
 
 # Silent auto-sync for directories with real project markers (skipped for meta commands like --version / auth or explicit --project)
+JUST_SYNCED_NEW=0
 if [[ "$MATCHED" == "0" && -z "$EXPLICIT_SESSION" && -z "$EXPLICIT_PROJECT" && "$SKIP_AUTOSYNC_FOR_META" == "0" ]]; then
   INTERACTIVE_OK=1
   if (( CLAUDE_PASSTHROUGH == 1 )) && [[ ! -t 0 || ! -t 1 ]]; then
     INTERACTIVE_OK=0
   fi
   if ensure_dir_synced "$MATCHED" "$INTERACTIVE_OK"; then
+    JUST_SYNCED_NEW=1
     CTX="$(resolve_project_context)"
     AUTO_SESSION="$(printf '%s\n' "$CTX" | sed -n '1p')"
     REMOTE_DIR_Q="$(printf '%s\n' "$CTX" | sed -n '2p')"
@@ -636,8 +640,10 @@ if (( CLAUDE_PASSTHROUGH == 1 )); then
       env TERM="$REMOTE_TERM" ssh "${SSH_STDIN_OPT[@]+"${SSH_STDIN_OPT[@]}"}" -o BatchMode=yes -o ConnectTimeout=8 "$SSH_ALIAS" "$REMOTE_EXEC"
       RC=$?
     else
-      trap 'printf "\033]0;\007"' EXIT
-      printf '\033]0;[VPS · %s] %s\007' "$CF_LOC" "$AUTO_SESSION"
+      if [[ -t 1 ]]; then
+        trap 'printf "\033]0;\007"' EXIT
+        printf '\033]0;[VPS · %s] %s\007' "$CF_LOC" "$AUTO_SESSION"
+      fi
       env TERM="$REMOTE_TERM" ssh -o ConnectTimeout=8 -t "$SSH_ALIAS" "$REMOTE_EXEC"
       RC=$?
     fi
@@ -651,8 +657,19 @@ if (( CLAUDE_PASSTHROUGH == 1 )); then
   fi
 fi
 
-# Non-blocking background sync flush for interactive TUI (eliminates 800ms+ startup stall)
-flush_mutagen_bg "$MUT_NAME"
+# Non-TTY `--shell` runs bash directly over SSH without tmux or OSC title escapes on stdout
+if (( SHELL_ONLY == 1 )) && [[ ! -t 0 || ! -t 1 ]]; then
+  flush_mutagen_soft "$MUT_NAME"
+  exec env TERM="$REMOTE_TERM" ssh -o BatchMode=yes -o ConnectTimeout=8 "$SSH_ALIAS" "${CD_CMD}; exec bash -l"
+fi
+
+# Synchronize once on brand-new auto-synced folders so Claude sees CLAUDE.md/.git immediately;
+# otherwise run non-blocking background flush (zero startup stall).
+if (( JUST_SYNCED_NEW == 1 )); then
+  flush_mutagen_soft "$MUT_NAME"
+else
+  flush_mutagen_bg "$MUT_NAME"
+fi
 
 SESSION="${EXPLICIT_SESSION:-$AUTO_SESSION}"
 # tmux converts '.' and ':' in session names to '_'; sanitize consistently so reattach always matches
@@ -664,14 +681,16 @@ if [[ ! "$SESSION" =~ ^[A-Za-z0-9_-]+$ ]]; then
   exit 2
 fi
 
-# Prefix `[VPS ·` is matched by WezTerm right-status and smart Cmd+V callback; clear title on exit
-trap 'printf "\033]0;\007"' EXIT
-printf '\033]0;[VPS · %s] %s\007' "$CF_LOC" "$SESSION"
+# Prefix `[VPS ·` is matched by WezTerm right-status; emit ONLY when stdout is a TTY
+if [[ -t 1 ]]; then
+  trap 'printf "\033]0;\007"' EXIT
+  printf '\033]0;[VPS · %s] %s\007' "$CF_LOC" "$SESSION"
+fi
 
 # Build the remote session entrypoint:
 #   * Explicit session name (`frontier shell my-tab`): attach exact match `=my-tab` or create it.
-#   * Explicit Claude args (`claude -c` / `claude "prompt"`): allocate unique slot on the SAME single SSH call
-#     (zero extra pre-flight SSH round-trip!) and re-attach to that exact slot if the network reconnects.
+#   * Explicit Claude args (`claude -c` / `claude "prompt"`): allocate lowest unused slot in `${SESSION}` / `${SESSION}-2..32`
+#     so detached sessions stay in the standard pool and never become orphaned.
 #   * Default (`claude` / `cc`): reattach to any detached `=<proj>` / `=<proj>-N` after sleep/roaming,
 #     or spawn an independent `=<proj>-N` slot when another live terminal tab is already attached (parallel tabs!).
 if (( SHELL_ONLY == 1 )); then
@@ -686,16 +705,20 @@ fi
 if [[ -n "$EXPLICIT_SESSION" ]]; then
   REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; if tmux has-session -t '=${SESSION}' 2>/dev/null; then exec tmux attach-session -t '=${SESSION}'; else exec tmux new-session -s '${SESSION}'${TMUX_INNER}; fi"
 elif [[ -n "$QUOTED_CLAUDE_ARGS" ]]; then
-  BOUND_SLOT_ID="${SESSION}-$$"
-  REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; if tmux has-session -t '=${BOUND_SLOT_ID}' 2>/dev/null; then exec tmux attach-session -t '=${BOUND_SLOT_ID}'; else exec tmux new-session -s '${BOUND_SLOT_ID}'${TMUX_INNER}; fi"
+  REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; TGT=\$(tmux list-sessions -F '#{session_name}' 2>/dev/null | python3 -c 'import sys
+base=sys.argv[1]; used={l.strip() for l in sys.stdin if l.strip()}
+for n in [base]+[f\"{base}-{i}\" for i in range(2,33)]:
+ if n not in used: print(n); sys.exit(0)
+print(f\"{base}-33\")' '${SESSION}'); exec tmux new-session -s \"\${TGT}\"${TMUX_INNER}"
 else
-  REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; PICK=\$(tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null | python3 -c 'import sys
+  REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; PICK=\$(tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null | python3 -c 'import re,sys
 base=sys.argv[1]; s={}
 for l in sys.stdin:
  p=l.strip().split()
  if len(p)>=2 and p[1].isdigit(): s[p[0]]=int(p[1])
 cands=[base]+[f\"{base}-{i}\" for i in range(2,33)]
-for n in cands:
+extra=sorted(n for n in s if n not in cands and re.fullmatch(re.escape(base)+r\"-[0-9]+\",n))
+for n in cands+extra:
  if n in s and s[n]==0: print(\"attach\",n); sys.exit(0)
 for n in cands:
  if n not in s: print(\"new\",n); sys.exit(0)
@@ -724,7 +747,7 @@ while true; do
   RC=$?
   set -e
   T_ELAPSED=$(( $(date +%s) - T_START ))
-  if (( T_ELAPSED >= 3 )); then
+  if (( RC != 255 || T_ELAPSED >= 12 )); then
     CONNECTED_ONCE=1
     BACKOFF=1
   fi

@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 
 export const HOME = homedir();
 export const ARCH_HOME = dirname(import.meta.dir);
+export const IS_PROD_FRONTIER = ARCH_HOME.startsWith("/opt/frontier/");
 export const TEST_HOME = join(ARCH_HOME, "test"); // test sessions run here; the real host ignores them
 // The test folder of any Architect checkout, not only this one: otherwise the shared hook would send
 // a test session from another checkout to the real chat.
@@ -21,11 +22,11 @@ export function pluginData(root: string, home = HOME): string | undefined {
   return m ? join(home, ".claude", "plugins", "data", `${m[2]}@${m[1]}`.replace(/[^A-Za-z0-9_-]/g, "-")) : undefined;
 }
 // Not CLAUDE_PLUGIN_DATA: Claude Code can leave another plugin's folder in it
-export const DATA = process.env.ARCH_DATA ?? pluginData(ARCH_HOME);
+export const DATA = IS_PROD_FRONTIER ? "/home/claude/.architect" : (process.env.ARCH_DATA ?? pluginData(ARCH_HOME));
 export const WORK = DATA ? join(DATA, "architect") : ARCH_HOME;
-// ARCH_STATE_DIR and ARCH_LOGS_DIR are set by tests
-export const STATE = process.env.ARCH_STATE_DIR ?? join(DATA ?? ARCH_HOME, "state");
-export const LOGS = process.env.ARCH_LOGS_DIR ?? join(DATA ?? ARCH_HOME, "logs");
+// ARCH_STATE_DIR and ARCH_LOGS_DIR are set by tests (ignored on production VPS)
+export const STATE = IS_PROD_FRONTIER ? join("/home/claude/.architect", "state") : (process.env.ARCH_STATE_DIR ?? join(DATA ?? ARCH_HOME, "state"));
+export const LOGS = IS_PROD_FRONTIER ? join("/home/claude/.architect", "logs") : (process.env.ARCH_LOGS_DIR ?? join(DATA ?? ARCH_HOME, "logs"));
 export const INBOX = join(STATE, "inbox");
 export const SHOTS = join(STATE, "shots");
 export const PROJECTS = join(HOME, ".claude", "projects");
@@ -61,7 +62,9 @@ export type Config = {
 
 // config.json is the shared template. Each Mac's own settings live in config.local.json, which git ignores, so
 // "archi update" never conflicts with them. ARCH_CONFIG replaces both with one complete file (tests, the bot manager).
-export const CONFIG_FILE = process.env.ARCH_CONFIG ?? join(DATA ?? ARCH_HOME, "config.local.json");
+export const CONFIG_FILE = IS_PROD_FRONTIER
+  ? "/etc/architect-secrets/config.local.json"
+  : (process.env.ARCH_CONFIG ?? join(DATA ?? ARCH_HOME, "config.local.json"));
 // Local settings override the template. The template's setupDone (false: the setup questions) applies to a new
 // install, one with no owner paired yet, even if config.local.json already holds something such as the language; an
 // install that was in use before setup existed keeps going without it.
@@ -77,7 +80,7 @@ const fresh = !existsSync(join(STATE, "owner.json"));
 export const config: Config = { roots: ["~"], sites: [], repos: [], githubOwner: "", hostingPattern: "", label: "app.archi.host", ...(mergeConfig(template, local, fresh) as Partial<Config>) } as Config;
 if (!config.hostingPattern) config.hostingPattern = "(?!)"; // matches nothing
 config.roots = config.roots.map((r) => r.replace(/^~(?=\/|$)/, HOME));
-if (process.env.ARCH_HOOK_PORT) config.hookPort = Number(process.env.ARCH_HOOK_PORT);
+if (!IS_PROD_FRONTIER && process.env.ARCH_HOOK_PORT) config.hookPort = Number(process.env.ARCH_HOOK_PORT);
 if (process.env.ARCH_LANG) config.lang = process.env.ARCH_LANG === "en" ? "en" : "ru";
 
 // Owner-facing text as a Russian/English pair: tr("Сайт", "Site"). The language is read on every call,

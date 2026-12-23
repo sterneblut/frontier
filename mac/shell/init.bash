@@ -15,6 +15,10 @@ fi
 case "$-" in
   *i*)
     cc() {
+      if [[ ! -x "$HOME/.frontier/bin/frontier-shell" ]]; then
+        echo "Frontier is not connected yet. Run: frontier connect <vps_ip>" >&2
+        return 1
+      fi
       "$HOME/.frontier/bin/frontier-shell" "$@"
     }
 
@@ -28,6 +32,10 @@ case "$-" in
         wrap=$(awk -F= '/^FRONTIER_WRAP_CLAUDE=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print v; exit}' "$HOME/.frontier/target.env" 2>/dev/null)
       fi
       if [[ "$wrap" == "1" || "$wrap" == "on" || "$wrap" == "true" ]]; then
+        if [[ ! -x "$HOME/.frontier/bin/frontier-shell" ]]; then
+          echo "Frontier is not connected yet. Run: frontier connect <vps_ip> (or FRONTIER_LOCAL=1 claude)" >&2
+          return 1
+        fi
         "$HOME/.frontier/bin/frontier-shell" --claude "$@"
         return $?
       fi

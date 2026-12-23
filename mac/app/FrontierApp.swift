@@ -459,7 +459,24 @@ func runningTerminalIds() -> Set<String> {
     return out
 }
 
+func isValidSessionName(_ name: String) -> Bool {
+    guard !name.isEmpty, name.count <= 64 else { return false }
+    for sc in name.unicodeScalars {
+        let v = sc.value
+        let ok = (v >= 0x30 && v <= 0x39)
+            || (v >= 0x41 && v <= 0x5A)
+            || (v >= 0x61 && v <= 0x7A)
+            || v == 0x5F || v == 0x2D || v == 0x2E
+        if !ok { return false }
+    }
+    return true
+}
+
 func openCommandInTerminal(_ command: String) -> Bool {
+    // Reject ASCII control characters (< 0x20, 0x7F) to block TTY Ctrl-C / newline injection in Terminal.app
+    for sc in command.unicodeScalars where sc.value < 0x20 || sc.value == 0x7F {
+        return false
+    }
     let preferred = (readTargetEnv()["FRONTIER_TERMINAL"] ?? "").lowercased()
     let running = runningTerminalIds()
 
@@ -1727,17 +1744,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             menu.addItem(portsParent)
         }
 
-        // 5. Active tmux sessions submenu (when live)
-        if let st = st, st.online, let sessions = st.tmuxSessions, !sessions.isEmpty {
-            let sessMenu = NSMenu()
-            for sName in sessions {
-                let sItem = makeItem(sName, action: #selector(openTmuxSession(_:)))
-                sItem.representedObject = sName
-                sessMenu.addItem(sItem)
+        // 5. Active tmux sessions submenu (when live; strictly validated session names)
+        if let st = st, st.online, let rawSessions = st.tmuxSessions {
+            let sessions = rawSessions.filter { isValidSessionName($0) }
+            if !sessions.isEmpty {
+                let sessMenu = NSMenu()
+                for sName in sessions {
+                    let sItem = makeItem(sName, action: #selector(openTmuxSession(_:)))
+                    sItem.representedObject = sName
+                    sessMenu.addItem(sItem)
+                }
+                let sessParent = NSMenuItem(title: "\(tr("Сессии", "Sessions")) (\(sessions.count))", action: nil, keyEquivalent: "")
+                sessParent.submenu = sessMenu
+                menu.addItem(sessParent)
             }
-            let sessParent = NSMenuItem(title: "\(tr("Сессии", "Sessions")) (\(sessions.count))", action: nil, keyEquivalent: "")
-            sessParent.submenu = sessMenu
-            menu.addItem(sessParent)
         }
 
         menu.addItem(NSMenuItem.separator())
@@ -2054,6 +2074,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                     self.showHUD(.error, tr("Не удалось начать запись с микрофона", "Could not start recording"))
                     return
                 }
+                // Pre-warm local Apple Silicon MLX Whisper weights in the background while user speaks
+                _ = spawnDetached(resolveHelper("cc-dictate"), args: ["--prewarm"])
                 self.audioRecorder = rec
                 self.recordingURL = wavURL
                 self.recordingStart = Date()
@@ -2156,7 +2178,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     @objc func openTmuxSession(_ sender: NSMenuItem) {
-        guard let sessionName = sender.representedObject as? String, !sessionName.isEmpty else { return }
+        guard let sessionName = sender.representedObject as? String, isValidSessionName(sessionName) else { return }
         let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) -- \(shellQuote(sessionName))"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if !openCommandInTerminal(cmd) {

@@ -18,7 +18,7 @@ from pathlib import Path
 
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
 ALLOWED_ROOT = Path(os.environ.get("FRONTIER_IDE_ALLOW_ROOT") or "/home/claude").resolve()
-GOTO_RE = re.compile(r"^(.*):(\d+)(?::(\d+))?$")
+GOTO_RE = re.compile(r"^(.*?):(\d+)(?::(\d+))?$")
 VALUE_FLAGS = {"--user-data-dir", "--extensions-dir", "--locale", "--log", "-a", "--add", "--profile"}
 
 

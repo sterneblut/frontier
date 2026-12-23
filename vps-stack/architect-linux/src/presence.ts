@@ -5,6 +5,7 @@
 //   Never uses /dev/pts mtime because detached tmux panes update mtime on agent stdout.
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { IS_PROD_FRONTIER } from "./config";
 import { run } from "./util";
 
 let cache = { at: 0, idle: 0 };
@@ -79,7 +80,7 @@ export function resetPresenceCache() {
 }
 
 export async function ownerAway(): Promise<boolean> {
-  if (process.env.ARCH_FORCE_PRESENCE) return process.env.ARCH_FORCE_PRESENCE === "away"; // tests
+  if (!IS_PROD_FRONTIER && process.env.ARCH_FORCE_PRESENCE) return process.env.ARCH_FORCE_PRESENCE === "away"; // tests
   return (await idleSeconds()) >= AWAY_AFTER_S;
 }
 

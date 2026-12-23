@@ -45,12 +45,14 @@ def main() -> int:
         return 1
     text = data.decode("utf-8", errors="replace")
 
-    # Best-effort mirror to local Xvfb :99 clipboard as well
-    if shutil.which("xclip") and os.environ.get("DISPLAY"):
+    # Best-effort mirror to local Xvfb :99 clipboard even when DISPLAY is unset (e.g. non-tmux SSH)
+    if shutil.which("xclip"):
         try:
+            xenv = {**os.environ, "DISPLAY": os.environ.get("DISPLAY") or ":99"}
             subprocess.run(
                 ["xclip", "-selection", "clipboard", "-i"],
                 input=data,
+                env=xenv,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=2,

@@ -550,7 +550,11 @@ def main() -> None:
             if hyg_ok
             else ("VPS offline" if not online else f"CHECK: {data.get('hygieneLine', 'no cache')[:60]}")
         )
-        tmux_sessions = data.get("tmuxSessions", []) if online else []
+        raw_sessions = data.get("tmuxSessions", []) if online else []
+        tmux_sessions = [
+            s for s in raw_sessions
+            if isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", s)
+        ]
         now_ts = int(time.time())
 
         atomic_write_json(PORTS_STATE_FILE, {"ports": sorted(forwarded), "ts": now_ts})

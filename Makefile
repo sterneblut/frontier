@@ -35,7 +35,7 @@ lint:
 		tests/verify_live_vps.sh
 
 test:
-	python3 -m py_compile mac/bin/cc-mac-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py tests/contracts/run_hurl_contracts.py tests/check_repo_hygiene.py
+	python3 -m py_compile mac/bin/cc-mac-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py mac/bin/cc-mlx-whisperd.py iac/configs/cc-safe-write.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py tests/contracts/run_hurl_contracts.py tests/check_repo_hygiene.py
 	for f in tests/*.test.ts; do bun test "$$f" || exit 1; done
 	if [ -d vps-stack/architect-linux/node_modules ]; then (cd vps-stack/architect-linux && bun run check && for f in test/*.test.ts; do bun test "$$f" || exit 1; done); fi
 	python3 tests/test_stop_race.py

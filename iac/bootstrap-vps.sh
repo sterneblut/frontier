@@ -633,6 +633,7 @@ sed "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" "$STAGE/iac/configs/claude-wrapper.sh" 
 chmod 755 /usr/local/bin/claude
 install -m 755 "$STAGE/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 install -m 750 -o root -g architect "$STAGE/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
+install -m 755 -o root -g root "$STAGE/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
 
 # Enforce claudeCode.claudeProcessWrapper for VS Code & Cursor Remote-SSH graphical Claude panels (runs unprivileged as claude)
 sudo -u claude -H python3 - <<'VSCODE_PY'
@@ -696,21 +697,18 @@ open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=Fals
 PY
 MANAGED_SHA=$(sha256sum "$TOOL_TMP/managed-settings.json" | awk '{print $1}')
 install -m 644 -o root -g root "$TOOL_TMP/managed-settings.json" /etc/claude-code/managed-settings.json
+printf '{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"'\''/usr/local/bin/bun'\'' '\''/opt/frontier/architect-linux/src/hook.ts'\''","timeout":15}]}]}}\n' > "$TOOL_TMP/worker-settings.json"
+install -m 644 -o root -g root "$TOOL_TMP/worker-settings.json" /etc/claude-code/worker-settings.json
 
 [[ ! -L /home/claude && ! -L /home/claude/.claude ]] || { echo "ERROR: symlink detected at /home/claude or /home/claude/.claude" >&2; exit 1; }
 install -d -m 750 -o claude -g claude /home/claude/.claude /home/claude/.claude/owner-words /home/claude/.claude/projects
 install -d -m 700 -o claude -g claude /home/claude/.architect/state /home/claude/.frontier
-chattr -i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
-[[ -L /home/claude/.claude/CLAUDE.md ]] && rm -f /home/claude/.claude/CLAUDE.md
 cp "$STAGE/iac/configs/CLAUDE-vps.md" "$TOOL_TMP/CLAUDE.md"
 if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
   printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$TOOL_TMP/CLAUDE.md"
 fi
-install -m 644 -o root -g claude "$TOOL_TMP/CLAUDE.md" /home/claude/.claude/CLAUDE.md
-chattr +i /home/claude/.claude/CLAUDE.md 2>/dev/null || true
+/usr/bin/python3 -I /usr/local/libexec/cc-safe-write "$TOOL_TMP/CLAUDE.md" /home/claude ".claude/CLAUDE.md" 644 root:claude --dir-uid-gid claude:claude --immutable
 
-chattr -i /home/claude/.claude/settings.json 2>/dev/null || true
-[[ -L /home/claude/.claude/settings.json ]] && rm -f /home/claude/.claude/settings.json
 python3 - "$SETTINGS_TMPL" "$TOOL_TMP/settings.json" "$EXPECTED_TZ" "$CLAUDE_LANGUAGE" <<'PY'
 import json, sys
 src, dst, tz, lang = sys.argv[1:5]
@@ -724,8 +722,7 @@ if d.get("language") == "__CLAUDE_LANGUAGE__":
 open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY
 SETTINGS_SHA=$(sha256sum "$TOOL_TMP/settings.json" | awk '{print $1}')
-install -m 644 -o root -g claude "$TOOL_TMP/settings.json" /home/claude/.claude/settings.json
-chattr +i /home/claude/.claude/settings.json 2>/dev/null || true
+/usr/bin/python3 -I /usr/local/libexec/cc-safe-write "$TOOL_TMP/settings.json" /home/claude ".claude/settings.json" 644 root:claude --dir-uid-gid claude:claude --immutable
 
 # Write /etc/cc-hygiene/config.env with detected IP, LOC, TZ, dynamic client non-clone hashes, and settings SHA-256
 sed \
