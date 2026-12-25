@@ -1697,16 +1697,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
         menu.addItem(NSMenuItem.separator())
 
-        // 6. Focused daily tools
+        // 6. Focused daily tools (diagnostics & bridge toggles stay invisible unless Option is held, like macOS Wi-Fi)
+        let showDiagnostics = NSEvent.modifierFlags.contains(.option)
         menu.addItem(makeItem(tr("Открыть claude.ai (через IP сервера)", "Open claude.ai (via Server IP)"), action: #selector(openAuthBrowser)))
 
-        if st?.cuaInstalled == true {
+        if st?.cuaInstalled == true && (showDiagnostics || st?.cuaBridgeEnabled == false) {
             let cuaItem = makeItem(tr("Computer Use на этом Mac", "Computer Use on This Mac"), action: #selector(toggleCuaBridge))
             cuaItem.state = (st?.cuaBridgeEnabled ?? true) ? .on : .off
             menu.addItem(cuaItem)
         }
 
-        menu.addItem(makeItem(tr("Переподключить туннель", "Reconnect Tunnel"), action: #selector(forceReconnect)))
+        if showDiagnostics {
+            menu.addItem(makeItem(tr("Переподключить туннель", "Reconnect Tunnel"), action: #selector(forceReconnect)))
+        }
 
         menu.addItem(NSMenuItem.separator())
 

@@ -524,24 +524,16 @@ def localize_bot(state_s: str) -> str:
     mapping = {"active": "активен", "inactive": "выключен", "offline": "не в сети", "unknown": "неизвестно"}
     return mapping.get((state_s or "").lower(), state_s or "—")
 
-cua_str = (
-    t("подключён к этому Mac + сервер :99", "bridged to this Mac + server :99")
-    if (st.get("cuaBridgeEnabled") and st.get("cuaBridgeLive"))
-    else (
-        t("только экран сервера :99 (мост выкл.)", "server :99 only (Mac bridge off)")
-        if not st.get("cuaBridgeEnabled", True)
-        else t("только экран сервера :99", "server :99 only")
-    )
-)
 rows = [
     (t("Сервер", "Server"), f"{ip} ({loc}) — {state}"),
     (t("Выход", "Egress"), localize_egress(st)),
     (t("Синхронизация", "Sync"), localize_sync(st.get("mutagenStatus") or "")),
-    (t("Computer Use", "Computer Use"), cua_str),
     (t("Порты", "Ports"), ports_str),
     (t("Окна", "Sessions"), f"{sess_str}{claude_part}  |  {t('Бот', 'Architect')}: {localize_bot(st.get('architectState') or '')}"),
     (t("Ресурсы", "Resources"), f"{disk} · {t('нагрузка', 'load')} {load1} · {age_str}"),
 ]
+if not st.get("cuaBridgeEnabled", True):
+    rows.insert(3, (t("Computer Use", "Computer Use"), t("мост к этому компьютеру на паузе (frontier cua on)", "local desktop bridge paused (frontier cua on)")))
 if st.get("localClaudeRunning") or not st.get("quarantineActive", True):
     rows.insert(3, (t("Лок. Claude", "Local Claude"), q_str))
 for label, val in rows:
