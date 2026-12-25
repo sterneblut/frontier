@@ -53,7 +53,7 @@ SHAREABLE_TOP_DIRS = ("Desktop", "Downloads", "Documents", "Pictures", "Movies")
 
 CONFIRM_PUSH_LOCK = threading.Lock()
 CONFIRM_COOLDOWN_SEC = 3.0
-_LAST_CONFIRM_DENY_TS = 0.0
+_LAST_CONFIRM_DENY_TS = -1e9
 
 # Strictly non-active document/media/text formats (no .html/.htm/.svg, no legacy macro .doc/.xls/.ppt)
 SAFE_OPEN_EXTS = {
@@ -482,8 +482,6 @@ def ensure_local_port_forward(port: int) -> bool:
 
 def handle_payload(req: dict) -> dict:
     global _LAST_CONFIRM_DENY_TS
-    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-        hydrate_linux_graphical_env()
     action = req.get("action")
     dry_run = bool(req.get("dry_run")) or os.environ.get("CC_BRIDGE_DRY_RUN") == "1"
     protected_ports = load_protected_ports()
@@ -855,6 +853,8 @@ def handle_connection(conn: socket.socket) -> None:
                     break
             raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
             req = json.loads(raw) if raw else {}
+            if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+                hydrate_linux_graphical_env()
             resp = handle_payload(req)
         except Exception as e:
             resp = {"ok": False, "error": str(e)}
@@ -865,11 +865,19 @@ def handle_connection(conn: socket.socket) -> None:
             pass
 
 
+_LAST_LINUX_ENV_HYDRATE_TS = -1e9
+
+
 def hydrate_linux_graphical_env() -> None:
+    global _LAST_LINUX_ENV_HYDRATE_TS
     if not sys.platform.startswith("linux"):
         return
     if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
         return
+    now = time.monotonic()
+    if now - _LAST_LINUX_ENV_HYDRATE_TS < 5.0:
+        return
+    _LAST_LINUX_ENV_HYDRATE_TS = now
     if not shutil.which("systemctl"):
         return
     try:

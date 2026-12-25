@@ -878,7 +878,7 @@ EXPECTED_SETTINGS_SHA256=""
             prev_deny_ts = bridge._LAST_CONFIRM_DENY_TS
             bridge.HOME = td_p
             bridge.PROJECTS_FILE = td_p / "projects.json"
-            bridge._LAST_CONFIRM_DENY_TS = 0.0
+            bridge._LAST_CONFIRM_DENY_TS = -1e9
             os.environ["CC_BRIDGE_DRY_RUN"] = "0"
             os.environ["FRONTIER_LANG"] = "en"
             bridge.shutil.which = lambda name: "/usr/bin/zenity" if name == "zenity" else prev_which(name)
