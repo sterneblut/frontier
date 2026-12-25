@@ -95,7 +95,16 @@ echo "=== [Deploy] Commit ${SHORT_SHA} verified by CI (${CI_URL}) ==="
 echo "=== [Deploy] Archive SHA-256: ${TREE_SHA256} -> ${ADMIN_USER}@${VPS_IP} ==="
 
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
-SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -o ConnectTimeout=15)
+SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=8 -o ServerAliveCountMax=2)
+# If direct port 22 is throttled/blackholed (e.g. mobile carrier DPI / split-VPN), fall back transparently
+# over the live `frontier-vps` ControlMaster (`127.0.0.1:22`, still verifying pinned host key + admin key).
+if ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
+  WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+  if ssh -o BatchMode=yes -O check "$WARM_ALIAS" >/dev/null 2>&1; then
+    echo "=== [Deploy] Direct :22 unreachable; tunneling admin SSH over warm ${WARM_ALIAS} ==="
+    SSH_OPTS+=(-o "ProxyCommand=ssh -o BatchMode=yes -W 127.0.0.1:22 ${WARM_ALIAS}" -o "HostKeyAlias=${VPS_IP}")
+  fi
+fi
 REMOTE_TAR=$(ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" 'umask 077 && mktemp "$HOME/.frontier-rel.XXXXXX.tar.gz"')
 REMOTE_TAR_Q=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$REMOTE_TAR")
 DEPLOY_ARGS_Q=$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' \

@@ -103,7 +103,7 @@ def _open_existing_reg_nonblock(dst_name: str, dir_fd: int) -> tuple[int | None,
     except FileNotFoundError:
         return None, "none"
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+        if exc.errno in (errno.ELOOP, errno.ENXIO, getattr(errno, "EOPNOTSUPP", -1), getattr(errno, "EMLINK", -1)):
             return None, "unlinkable"
         raise
     try:

@@ -21,7 +21,14 @@ if [[ -z "$VPS_IP" ]]; then
 fi
 [[ "$VPS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid IPv4: $VPS_IP" >&2; exit 2; }
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid admin user: $ADMIN_USER" >&2; exit 2; }
-SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$HOME/.frontier/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=15)
+SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$HOME/.frontier/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=8 -o ServerAliveCountMax=2)
+if ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
+  WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+  if ssh -o BatchMode=yes -O check "$WARM_ALIAS" >/dev/null 2>&1; then
+    echo "=== [Rollback] Direct :22 unreachable; tunneling admin SSH over warm ${WARM_ALIAS} ==="
+    SSH_OPTS+=(-o "ProxyCommand=ssh -o BatchMode=yes -W 127.0.0.1:22 ${WARM_ALIAS}" -o "HostKeyAlias=${VPS_IP}")
+  fi
+fi
 RB_ARGS_Q=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$ADMIN_USER")
 
 ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" \

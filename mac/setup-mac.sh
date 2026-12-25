@@ -290,7 +290,7 @@ new_text = block + ("\n" + rest if rest else "")
 open(cfg_path, "w", encoding="utf-8").write(new_text)
 PY
 
-CLAUDE_UID=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no frontier-vps 'id -u' 2>/dev/null || echo "1001")
+CLAUDE_UID=$(ssh -o BatchMode=yes -o ConnectTimeout=5 frontier-vps 'id -u' 2>/dev/null || echo "1001")
 SOCKS_PORT="${CC_AUTH_SOCKS_PORT:-10880}"
 LAUNCH_PATH="${HOME}/.frontier/bin:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 

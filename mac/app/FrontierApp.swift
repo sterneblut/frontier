@@ -1321,8 +1321,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
         var anyLive = false
         var matchedBundle = false
-        for name in entries where name.hasSuffix(".lease") {
+        for name in entries {
             let full = "\(dir)/\(name)"
+            if name.hasPrefix("conn-") && name.hasSuffix(".ok") {
+                let stem = String(name.dropFirst("conn-".count).dropLast(".ok".count))
+                if let pid = Int32(stem), pid > 0, kill(pid, 0) != 0 && errno == ESRCH {
+                    try? FileManager.default.removeItem(atPath: full)
+                }
+                continue
+            }
+            guard name.hasSuffix(".lease") else { continue }
             let stem = String(name.dropLast(".lease".count))
             guard let pid = Int32(stem), pid > 0 else { continue }
             if kill(pid, 0) != 0 && errno == ESRCH {

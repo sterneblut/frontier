@@ -47,6 +47,11 @@ SOCK_PATH = Path(os.environ.get("FRONTIER_CUA_LOCAL_SOCK") or (FRONTIER_DIR / "c
 TARGET_ENV_FILE = FRONTIER_DIR / "target.env"
 MAX_LINE_BYTES = 32 * 1024 * 1024  # 32 MiB JSON-RPC frame cap (screenshots are base64 PNGs)
 
+BLOCKED_ANTHROPIC_DOMAIN_RE = re.compile(
+    r"(com\.anthropic\.|claude\.app|claudefordesktop|claude\s+code\s+url\s+handler|"
+    r"(^|[^a-z0-9_.-])([a-z0-9-]+\.)*(claude\.ai|claude\.com|anthropic\.com|clau\.de|anthropic\.io|claude\.gg)($|[^a-z0-9_.-]))",
+    re.I,
+)
 BLOCKED_ANTHROPIC_RE = re.compile(
     r"(com\.anthropic\.|claude\.app|claudefordesktop|claude\s+code\s+url\s+handler|"
     r"(^|[^a-z0-9_.-])([a-z0-9-]+\.)*(claude\.ai|claude\.com|anthropic\.com|clau\.de|anthropic\.io|claude\.gg)($|[^a-z0-9_.-])|"
@@ -54,7 +59,7 @@ BLOCKED_ANTHROPIC_RE = re.compile(
     re.I,
 )
 BLOCKED_SECRET_APP_RE = re.compile(
-    r"(com\.1password|1password|com\.bitwarden|bitwarden|org\.keepassxc|keepassxc|"
+    r"(com\.1password|com\.agilebits\.onepassword\w*|1password|onepassword\d*|com\.bitwarden|bitwarden|org\.keepassxc|keepassxc|"
     r"keychainaccess|keychain\s+access|com\.apple\.passwords|passwords\.app|"
     r"(^|[^a-z0-9_.-])passwords($|[^a-z0-9_.-])|dashlane|lastpass|enpass|"
     r"com\.frontier\.menubar|frontier\.app|(^|[^a-z0-9_.-])frontier($|[^a-z0-9_.-])|"
@@ -74,6 +79,27 @@ ALWAYS_BLOCKED_TOOLS = {
     "clipboard_read",
     "replay_trajectory",
     "browser_set_input_files",
+    "start_recording",
+    "browser_download",
+}
+
+STRICT_TARGET_REQUIRED_TOOLS = {
+    "click",
+    "double_click",
+    "right_click",
+    "drag",
+    "scroll",
+    "move_cursor",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "set_value",
+    "invoke_menu",
+    "set_window_frame",
+    "get_window_state",
+    "get_accessibility_tree",
+    "zoom",
+    "page",
 }
 
 MUTATING_TOOLS = {
@@ -135,6 +161,10 @@ BLOCKED_OUTPUT_KEYS = {
     "debug_image_out",
     "output_path",
     "save_path",
+    "output_dir",
+    "destination_root",
+    "download_dir",
+    "trajectory_path",
 }
 
 APP_IDENTITY_KEYS = {
@@ -145,6 +175,8 @@ APP_IDENTITY_KEYS = {
     "target_app",
     "launch",
     "additional_arguments",
+    "url",
+    "urls",
 }
 
 BLOCKED_CDP_PREFIXES = (
@@ -435,9 +467,9 @@ def record_response_mappings(resp_obj: dict, session: CuaBridgeSession) -> None:
                     _scan_response_object(parsed, session, req_pid)
                 except Exception:
                     pass
-            # Also catch lightweight `s1:2` tokens or `pid=123` / `window=456` if text is non-JSON
+            # Also catch lightweight `s1:2` or 8-char hex `s0000002a:11` tokens if text is non-JSON
             if req_pid is not None:
-                for m in re.finditer(r"\b(s\d+):\d+\b", txt):
+                for m in re.finditer(r"\b(s[0-9a-fA-F]+):\d+\b", txt):
                     session.set_snapshot_pid(m.group(1), req_pid)
 
 
@@ -498,40 +530,52 @@ def _resolve_and_check_target_ownership(
     session: CuaBridgeSession | None,
     pid_lookup: Callable[[int], str | None] | None,
 ) -> tuple[str | None, int | None]:
-    """Verify pid / select / window_id / window / element_token ownership. Returns (error_or_None, resolved_pid)."""
+    """Verify ALL present pid / select / window_id / window / element_token specifiers independently."""
     resolved_pid: int | None = None
+
+    def _bind_pid(candidate: int, label: str) -> str | None:
+        nonlocal resolved_pid
+        err = classify_pid(candidate, allow_terminals=allow_terminals, pid_lookup=pid_lookup)
+        if err:
+            return err
+        if resolved_pid is not None and candidate != resolved_pid:
+            return (
+                f"Frontier CUA bridge refused mismatched target ownership ({label} PID {candidate} != {resolved_pid})."
+            )
+        resolved_pid = candidate
+        return None
 
     for key in ("pid", "owner_pid", "select"):
         if key in args and args[key] is not None:
             pid_val = _as_positive_int(args[key])
             if pid_val is None:
                 return f"Frontier CUA bridge refused invalid integer '{key}'.", None
-            err = classify_pid(pid_val, allow_terminals=allow_terminals, pid_lookup=pid_lookup)
+            err = _bind_pid(pid_val, key)
             if err:
                 return err, None
-            resolved_pid = pid_val
 
-    # Check window_id / window (int)
+    # Always validate window_id (strict int) and integer window (allow string title filter for `window` in run_steps)
     for wkey in ("window_id", "window"):
         if wkey in args and args[wkey] is not None:
-            win_val = _as_positive_int(args[wkey])
+            raw_w = args[wkey]
+            if wkey == "window" and isinstance(raw_w, str):
+                continue
+            win_val = _as_positive_int(raw_w)
             if win_val is None:
                 return f"Frontier CUA bridge refused invalid integer '{wkey}'.", None
-            if resolved_pid is None:
-                mapped = session.get_window_pid(win_val) if session is not None else None
-                if mapped is None:
-                    return (
-                        f"Frontier CUA bridge refused unverified {wkey}={win_val}. "
-                        "Pass pid or call list_windows/apps first so client app guardrails can verify ownership."
-                    ), None
-                err = classify_pid(mapped, allow_terminals=allow_terminals, pid_lookup=pid_lookup)
-                if err:
-                    return err, None
-                resolved_pid = mapped
+            mapped = session.get_window_pid(win_val) if session is not None else None
+            if mapped is None:
+                return (
+                    f"Frontier CUA bridge refused unverified {wkey}={win_val}. "
+                    "Call list_windows/apps first so client app guardrails can verify window ownership."
+                ), None
+            err = _bind_pid(mapped, f"{wkey}={win_val}")
+            if err:
+                return err, None
 
-    # Check element_token (`s1:4`)
+    # Always validate element_token (`s1:4`, `s0000002a:11`) even when pid or window_id is also passed
     tok = args.get("element_token")
-    if isinstance(tok, str) and tok.strip() and resolved_pid is None:
+    if isinstance(tok, str) and tok.strip():
         prefix = tok.split(":", 1)[0].strip() if ":" in tok else ""
         mapped = session.get_snapshot_pid(prefix) if (session is not None and prefix) else None
         if mapped is None:
@@ -539,12 +583,11 @@ def _resolve_and_check_target_ownership(
                 "Frontier CUA bridge refused unverified element_token without a tracked snapshot PID. "
                 "Call get_window_state/get_accessibility_tree with an allowed pid first."
             ), None
-        err = classify_pid(mapped, allow_terminals=allow_terminals, pid_lookup=pid_lookup)
+        err = _bind_pid(mapped, f"element_token={prefix}")
         if err:
             return err, None
-        resolved_pid = mapped
 
-    # Check nested target dict (`target: {pid, window_id, ...}`)
+    # Check nested target dict (`target: {pid, window_id, element_token, ...}`)
     target = args.get("target")
     if isinstance(target, dict):
         t_err, t_pid = _resolve_and_check_target_ownership(
@@ -556,10 +599,26 @@ def _resolve_and_check_target_ownership(
         )
         if t_err:
             return t_err, None
-        if resolved_pid is None:
-            resolved_pid = t_pid
+        if t_pid is not None:
+            err = _bind_pid(t_pid, "target")
+            if err:
+                return err, None
 
     return None, resolved_pid
+
+
+def _has_explicit_app_target(args: dict) -> bool:
+    for k in ("bundle_id", "app", "app_name", "target_app"):
+        v = args.get(k)
+        if isinstance(v, str) and v.strip():
+            return True
+    target = args.get("target")
+    if isinstance(target, dict):
+        for k in ("bundle_id", "app", "app_name", "target_app"):
+            v = target.get(k)
+            if isinstance(v, str) and v.strip():
+                return True
+    return False
 
 
 def inspect_tool_call(
@@ -607,13 +666,16 @@ def inspect_tool_call(
     if nested_err:
         return nested_err
 
-    # Check all strings across arguments against Anthropic domains/apps (catches additional_arguments, urls, eval, etc.)
+    # Check all strings across arguments against Anthropic domains/bundles & file:// URIs
+    # (standalone word "claude" is checked on identity/launch/URL keys below so benign prose in allowed apps works)
     for s_val in _iter_strings(args):
-        if BLOCKED_ANTHROPIC_RE.search(s_val):
+        if BLOCKED_ANTHROPIC_DOMAIN_RE.search(s_val):
             return (
                 "Frontier CUA bridge blocked targeting local Anthropic/Claude app or domain "
                 "(use cc-auth-browser for claude.ai to protect single-IPv4 hygiene)."
             )
+        if "file://" in s_val.lower():
+            return "Frontier CUA bridge blocked file:// URI access."
 
     # Check app identity fields across all nested dicts
     check_term = name in WINDOW_TARGETED_TOOLS
@@ -625,6 +687,35 @@ def inspect_tool_call(
                     if err:
                         return err
 
+    # Validate nested `observe`, `wait_for`, and `expect` blocks (including PID / window_id / element_token)
+    if isinstance(args.get("observe"), dict):
+        obs_err = inspect_tool_call(
+            "get_window_state",
+            args["observe"],
+            allow_foreground=allow_foreground,
+            allow_terminals=allow_terminals,
+            allow_scripts=allow_scripts,
+            session=session,
+            pid_lookup=pid_lookup,
+        )
+        if obs_err:
+            return obs_err
+    for sub_key in ("wait_for", "expect"):
+        raw_sub = args.get(sub_key)
+        sub_items = [raw_sub] if isinstance(raw_sub, dict) else (raw_sub if isinstance(raw_sub, list) else [])
+        for item in sub_items:
+            if not isinstance(item, dict):
+                continue
+            item_err, _ = _resolve_and_check_target_ownership(
+                sub_key,
+                item,
+                allow_terminals=allow_terminals,
+                session=session,
+                pid_lookup=pid_lookup,
+            )
+            if item_err:
+                return item_err
+
     # Check PID / window_id / element_token ownership
     own_err, resolved_pid = _resolve_and_check_target_ownership(
         name,
@@ -635,6 +726,14 @@ def inspect_tool_call(
     )
     if own_err:
         return own_err
+
+    # Refuse untargeted legacy window/input calls so they cannot hit whichever app is currently focused
+    if not allow_foreground and name in STRICT_TARGET_REQUIRED_TOOLS:
+        if resolved_pid is None and not _has_explicit_app_target(args):
+            return (
+                f"Frontier CUA bridge blocked untargeted '{name}'. "
+                "Specify an allowed target (pid, window_id, element_token, or app) to prevent hitting an unverified focused window."
+            )
 
     # Consolidated 0.86.0+ `apps` tool: {launch, select, focus}
     if name == "apps":
@@ -972,7 +1071,9 @@ def handle_connection(conn: socket.socket) -> None:
 
             try:
                 assert p_live.stdin is not None
-                p_live.stdin.write(raw_line if raw_line.endswith(b"\n") else raw_line + b"\n")
+                # Re-serialize parsed JSON canonically to eliminate duplicate-key parser differentials
+                canonical = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+                p_live.stdin.write(canonical)
                 p_live.stdin.flush()
             except OSError:
                 break
@@ -1083,16 +1184,18 @@ def self_test() -> int:
     sess.set_snapshot_pid("s1", 123)
     sess.set_snapshot_pid("s9", 901)
 
-    # Allowed background observation & window action on safe app
+    # Allowed background observation & window action on safe app (including benign prose mentioning Claude)
     assert inspect_tool_call("get_window_state", {"pid": 123, "window_id": 456}, session=sess, pid_lookup=lookup) is None
     assert inspect_tool_call("list_apps", {}, session=sess, pid_lookup=lookup) is None
     assert inspect_tool_call("click", {"pid": 123, "window_id": 456, "delivery_mode": "background"}, session=sess, pid_lookup=lookup) is None
     assert inspect_tool_call("click", {"window_id": 456, "element_token": "s1:2"}, session=sess, pid_lookup=lookup) is None
+    assert inspect_tool_call("type_text", {"pid": 123, "window_id": 456, "text": "Ask Claude about Q4"}, session=sess, pid_lookup=lookup) is None
     assert inspect_tool_call("launch_app", {"bundle_id": "com.microsoft.Excel"}, session=sess, pid_lookup=lookup) is None
     assert inspect_tool_call("apps", {"select": 200}, session=sess, pid_lookup=lookup) is None
     assert inspect_tool_call("computer", {"view": 1, "actions": [{"click": {"row": 0}}]}, session=sess, pid_lookup=lookup) is None
+    assert inspect_tool_call("run_steps", {"app": "TextEdit", "window": "Untitled", "steps": [{"click": {"pid": 123, "window_id": 456}}]}, session=sess, pid_lookup=lookup) is None
 
-    # PID / window_id / element_token bypasses MUST fail closed
+    # PID / window_id / element_token bypasses & mismatches MUST fail closed
     assert inspect_tool_call("type_text", {"pid": 901, "text": "ls"}, session=sess, pid_lookup=lookup) is not None
     assert inspect_tool_call("get_window_state", {"pid": 902}, session=sess, pid_lookup=lookup) is not None
     assert inspect_tool_call("get_window_state", {"pid": 903}, session=sess, pid_lookup=lookup) is not None
@@ -1102,6 +1205,15 @@ def self_test() -> int:
     assert inspect_tool_call("click", {"window_id": 77777}, session=sess, pid_lookup=lookup) is not None
     assert inspect_tool_call("click", {"element_token": "s9:1"}, session=sess, pid_lookup=lookup) is not None
     assert inspect_tool_call("click", {"element_token": "s404:1"}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("click", {"pid": 123, "element_token": "s9:1"}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("get_window_state", {"pid": 123, "window_id": 999}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("type_text", {"text": "untargeted"}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("get_window_state", {}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("run_steps", {"steps": [{"click": {"pid": 123, "window_id": 456}}], "observe": {"pid": 902, "include_screenshot": True}}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("start_recording", {"output_dir": "/tmp/rec"}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("browser_download", {"destination_root": "/tmp/dl"}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("launch_app", {"name": "Finder", "urls": ["/Applications/1Password.app"]}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("launch_app", {"bundle_id": "com.agilebits.onepassword7"}, session=sess, pid_lookup=lookup) is not None
 
     # 0.86.0 consolidated tools (`apps`, `computer`, `browser`)
     assert inspect_tool_call("apps", {"launch": "Terminal"}, session=sess, pid_lookup=lookup) is not None

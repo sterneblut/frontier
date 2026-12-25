@@ -330,8 +330,8 @@ export class Telegram {
     }
     // On production VPS, tg-proxy validates the 128-bit pairing token on the getUpdates response
     // and writes /etc/architect-secrets/owner.json before this handler sees the message. Never forward
-    // the raw /start <pair_token> or bare 32-hex pairing code into the LLM conversation; greet the owner instead.
-    if (IS_PROD_FRONTIER && /^(?:\/(?:start|pair)(?:@\w+)?\s+(?:\d{6}|[0-9a-fA-F]{16,64})|[0-9a-fA-F]{32,64})$/.test((msg.text ?? "").replace(/\s+/g, " ").trim())) {
+    // the raw /start <pair_token> or bare 32-hex pairing code (exact 128-bit token, preserving 40/64-hex Git SHAs).
+    if (IS_PROD_FRONTIER && /^(?:\/(?:start|pair)(?:@\w+)?\s+(?:\d{6}|[0-9a-fA-F]{16,64})|[0-9a-fA-F]{32})$/.test((msg.text ?? "").replace(/\s+/g, " ").trim())) {
       await this.send(tr("Связь есть. Пишите или говорите, что сделать. «Что у нас» — короткая сводка.", "Connected. Type or say what to do. Ask “what’s up?” for a short summary."));
       return;
     }

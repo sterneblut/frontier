@@ -2318,8 +2318,10 @@ EXPECTED_SETTINGS_SHA256=""
 
         self.assertIsNone(cua_mod.inspect_tool_call("click", {"pid": 101, "window_id": 500}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("click", {"element_token": "s1:3"}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("type_text", {"pid": 101, "window_id": 500, "text": "Ask Claude about Q4"}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("apps", {"select": 101}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("computer", {"view": 1, "actions": [{"click": {"row": 0}}]}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("run_steps", {"app": "TextEdit", "window": "Untitled", "steps": [{"click": {"pid": 101, "window_id": 500}}]}, session=sess, pid_lookup=fake_pids.get))
 
         for tool_bad, arg_bad in (
             ("type_text", {"pid": 201, "text": "id"}),
@@ -2331,6 +2333,16 @@ EXPECTED_SETTINGS_SHA256=""
             ("click", {"window_id": 99999}),
             ("click", {"element_token": "s2:1"}),
             ("click", {"element_token": "s99:1"}),
+            ("click", {"pid": 101, "element_token": "s2:1"}),
+            ("get_window_state", {"pid": 101, "window_id": 600}),
+            ("type_text", {"text": "untargeted focused window"}),
+            ("get_window_state", {}),
+            ("run_steps", {"steps": [{"click": {"pid": 101, "window_id": 500}}], "observe": {"pid": 202, "include_screenshot": True}}),
+            ("start_recording", {"output_dir": "/tmp/rec", "record_video": True}),
+            ("browser_download", {"destination_root": "/tmp/dl"}),
+            ("launch_app", {"name": "Finder", "urls": ["/Applications/1Password.app"]}),
+            ("launch_app", {"bundle_id": "com.agilebits.onepassword7"}),
+            ("launch_app", {"bundle_id": "com.apple.Safari", "urls": ["file:///etc/passwd"]}),
             ("clipboard_read", {"include_text": True}),
             ("run_script", {"script": 'cua.call("kill" + "_app", {pid: 1})'}),
             ("get_desktop_state", {}),
@@ -2355,6 +2367,30 @@ EXPECTED_SETTINGS_SHA256=""
                 cua_mod.inspect_tool_call(tool_bad, arg_bad, session=sess, pid_lookup=fake_pids.get),
                 f"Must refuse {tool_bad}: {arg_bad}",
             )
+
+        # 1b. cc-safe-write.py replaces user-planted Unix socket (S_ISSOCK -> ENXIO/EOPNOTSUPP) cleanly without DoS
+        safe_write = REPO / "iac" / "configs" / "cc-safe-write.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            src_f = td_p / "src.json"
+            src_f.write_text('{"wave": 66}\n', encoding="utf-8")
+            fake_home = td_p / "h"
+            (fake_home / ".claude").mkdir(parents=True)
+            sock_dst = fake_home / ".claude" / "settings.json"
+            usock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            try:
+                usock.bind(str(sock_dst))
+                p_sock = subprocess.run(
+                    [sys.executable, "-I", str(safe_write), str(src_f), str(fake_home), ".claude/settings.json", "644", f"{os.getuid()}:{os.getgid()}"],
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(p_sock.returncode, 0, p_sock.stderr)
+                self.assertTrue(sock_dst.is_file())
+                self.assertEqual(sock_dst.read_text(encoding="utf-8"), '{"wave": 66}\n')
+            finally:
+                usock.close()
 
         # 2. Live Unix socket test: fail-closed JSON-RPC batch/parse error + zero-spawn frontier/status + cc-cua-mcp fallback
         with tempfile.TemporaryDirectory() as td:

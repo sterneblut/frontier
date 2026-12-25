@@ -881,8 +881,8 @@ TGT="$(
   chmod 600 "$TAB_FILE" 2>/dev/null || true
   touch "$RDIR/frontier-claim-$PICKED" 2>/dev/null || true
   if ! tmux has-session -t "=$PICKED" 2>/dev/null; then
-    {cd_cmd}
-    tmux new-session -d -s "$PICKED"{tmux_inner}
+    {cd_cmd} >/dev/null
+    tmux new-session -d -s "$PICKED"{tmux_inner} >/dev/null 9>&-
   fi
   printf '%s' "$PICKED"
 )"
@@ -916,6 +916,9 @@ while true; do
   RC=$?
   set -e
   if [[ -f "$CLIENT_CONNECTED_FLAG" ]] || (( RC != 255 )); then
+    CONNECTED_ONCE=1
+    BACKOFF=1
+  elif [[ "${FRONTIER_NO_PTY_WRAP:-0}" == "1" ]] && ssh -n -o BatchMode=yes -o ConnectTimeout=3 "$SSH_ALIAS" "test -f \"/run/user/\$(id -u)/frontier-tab-${CLIENT_TAB_TOKEN}\" || test -f \"/tmp/frontier-u\$(id -u)/frontier-tab-${CLIENT_TAB_TOKEN}\"" >/dev/null 2>&1; then
     CONNECTED_ONCE=1
     BACKOFF=1
   fi
