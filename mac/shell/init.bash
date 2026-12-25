@@ -22,9 +22,17 @@ case "$-" in
       "$HOME/.frontier/bin/frontier-shell" "$@"
     }
 
+    if declare -F claude >/dev/null 2>&1 && ! declare -F __frontier_orig_claude >/dev/null 2>&1; then
+      eval "$(declare -f claude | sed '1s/^claude/__frontier_orig_claude/')"
+    fi
+
     claude() {
       if [[ "${FRONTIER_LOCAL:-0}" == "1" ]]; then
-        command claude "$@"
+        if declare -F __frontier_orig_claude >/dev/null 2>&1; then
+          __frontier_orig_claude "$@"
+        else
+          command claude "$@"
+        fi
         return $?
       fi
       local wrap="0"
@@ -39,7 +47,11 @@ case "$-" in
         "$HOME/.frontier/bin/frontier-shell" --claude "$@"
         return $?
       fi
-      command claude "$@"
+      if declare -F __frontier_orig_claude >/dev/null 2>&1; then
+        __frontier_orig_claude "$@"
+      else
+        command claude "$@"
+      fi
     }
     ;;
 esac

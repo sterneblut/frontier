@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""VPS-side unified Computer Use MCP stdio connector (`/usr/local/bin/cc-cua-mcp`).
+
+Supports two native planes:
+  - `--target auto` (default for MCP server `cua-driver`): connects over the reverse SSH
+    Unix socket `/run/user/<uid>/cua-mcp.sock` to the user's local Mac/Linux `cua-driver`
+    (background SkyLight/AX control of local apps with zero Anthropic traffic from the client).
+    When the client is offline/asleep (e.g. `claude --bg` or Telegram mode), transparently
+    falls back to the VPS's own 24/7 X11 (`DISPLAY=:99`, `2560x1440`, Openbox + AT-SPI)
+    `cua-driver mcp`.
+  - `--target client`: strictly connects to `/run/user/<uid>/cua-mcp.sock`.
+  - `--target vps` (MCP server `cua-linux`): always runs the VPS's own 24/7 X11 `cua-driver mcp`.
+  - `--status`: prints JSON diagnostics for both planes.
+"""
+from __future__ import annotations
+
+import json
+import os
+import select
+import shutil
+import socket
+import subprocess
+import sys
+
+UID = os.getuid()
+CLIENT_SOCK = os.environ.get("FRONTIER_CUA_CLIENT_SOCK") or f"/run/user/{UID}/cua-mcp.sock"
+VPS_CUA_BIN = os.environ.get("FRONTIER_VPS_CUA_BIN") or "/usr/local/bin/cua-driver"
+VPS_DISPLAY = os.environ.get("FRONTIER_VPS_DISPLAY") or ":99"
+
+
+def client_socket_connect(timeout_s: float = 0.8) -> socket.socket | None:
+    if not os.path.exists(CLIENT_SOCK):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout_s)
+        s.connect(CLIENT_SOCK)
+        s.settimeout(None)
+        return s
+    except OSError:
+        try:
+            s.close()
+        except OSError:
+            pass
+        return None
+
+
+def resolve_vps_cua_bin() -> str | None:
+    if os.path.isfile(VPS_CUA_BIN) and os.access(VPS_CUA_BIN, os.X_OK):
+        return VPS_CUA_BIN
+    return shutil.which("cua-driver")
+
+
+def exec_vps_cua_mcp() -> int:
+    cua_bin = resolve_vps_cua_bin()
+    if not cua_bin:
+        sys.stderr.write("cc-cua-mcp: cua-driver is not installed on this VPS\n")
+        return 1
+    env = dict(os.environ)
+    env["DISPLAY"] = VPS_DISPLAY
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{UID}")
+    bus = f"/run/user/{UID}/bus"
+    if os.path.exists(bus):
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus}")
+    env.setdefault("GTK_MODULES", "gail:atk-bridge")
+    env.setdefault("QT_ACCESSIBILITY", "1")
+    os.execve(cua_bin, [cua_bin, "mcp"], env)
+    return 1
+
+
+def bridge_stdio_socket(sock: socket.socket) -> int:
+    in_fd = sys.stdin.fileno()
+    out_fd = sys.stdout.fileno()
+    sock_fd = sock.fileno()
+    stdin_open = True
+    try:
+        while True:
+            rlist = [sock_fd] + ([in_fd] if stdin_open else [])
+            try:
+                ready, _, _ = select.select(rlist, [], [], 5.0)
+            except InterruptedError:
+                continue
+            if in_fd in ready:
+                data = os.read(in_fd, 65536)
+                if not data:
+                    stdin_open = False
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                else:
+                    sock.sendall(data)
+            if sock_fd in ready:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                view = memoryview(data)
+                while view:
+                    n = os.write(out_fd, view)
+                    view = view[n:]
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return 0
+
+
+def status_report() -> dict:
+    sock = client_socket_connect(timeout_s=0.4)
+    client_live = sock is not None
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    vps_bin = resolve_vps_cua_bin()
+    openbox_active = False
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "is-active", "cc-openbox.service"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        openbox_active = r.stdout.strip() == "active"
+    except Exception:
+        pass
+    return {
+        "clientSocket": CLIENT_SOCK,
+        "clientBridgeLive": client_live,
+        "vpsCuaInstalled": bool(vps_bin),
+        "vpsCuaBinary": vps_bin or "",
+        "vpsDisplay": VPS_DISPLAY,
+        "vpsOpenboxActive": openbox_active,
+    }
+
+
+def main() -> int:
+    target = "auto"
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--status":
+            print(json.dumps(status_report(), ensure_ascii=False, indent=2))
+            return 0
+        if args[i] == "--target" and i + 1 < len(args):
+            target = args[i + 1].strip().lower()
+            i += 2
+        else:
+            i += 1
+
+    if target == "vps":
+        return exec_vps_cua_mcp()
+
+    sock = client_socket_connect()
+    if sock is not None:
+        return bridge_stdio_socket(sock)
+
+    if target == "client":
+        sys.stderr.write(f"cc-cua-mcp: client Computer Use socket unavailable ({CLIENT_SOCK})\n")
+        return 1
+
+    # `--target auto`: seamless fallback to 24/7 VPS X11 desktop when client is disconnected
+    return exec_vps_cua_mcp()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -115,6 +115,53 @@ export function parseShell(src: string): Parsed {
       if (src[i + 1] !== "\n") tok += src[i + 1];
       has = true;
       i++;
+    } else if (c === "$" && src[i + 1] === "'") {
+      // ANSI-C quoting ($'...') — decode escapes so $'\x6e\x66\x74' or $'rm' cannot bypass policy rules
+      let j = i + 2;
+      while (j < src.length && src[j] !== "'") {
+        if (src[j] === "\\" && j + 1 < src.length) {
+          const e = src[j + 1];
+          if (e === "x") {
+            const m = src.slice(j + 2).match(/^[0-9a-fA-F]{1,2}/);
+            if (m) {
+              tok += String.fromCharCode(parseInt(m[0], 16));
+              j += 2 + m[0].length;
+              continue;
+            }
+          } else if (e === "u" || e === "U") {
+            const maxLen = e === "u" ? 4 : 8;
+            const m = src.slice(j + 2).match(new RegExp(`^[0-9a-fA-F]{1,${maxLen}}`));
+            if (m) {
+              const cp = parseInt(m[0], 16);
+              if (cp >= 0 && cp <= 0x10ffff) tok += String.fromCodePoint(cp);
+              j += 2 + m[0].length;
+              continue;
+            }
+          } else if (/[0-7]/.test(e)) {
+            const m = src.slice(j + 1).match(/^[0-7]{1,3}/);
+            if (m) {
+              tok += String.fromCharCode(parseInt(m[0], 8) & 0xff);
+              j += 1 + m[0].length;
+              continue;
+            }
+          } else if (e === "c" && j + 2 < src.length) {
+            tok += String.fromCharCode(src.charCodeAt(j + 2) & 0x1f);
+            j += 3;
+            continue;
+          } else {
+            const map: Record<string, string> = {
+              a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v",
+              "\\": "\\", "'": "'", '"': '"', "?": "?",
+            };
+            tok += map[e] ?? e;
+            j += 2;
+            continue;
+          }
+        }
+        tok += src[j++];
+      }
+      has = true;
+      i = j;
     } else if (c === "$" && src[i + 1] === "(") {
       const [inner, k] = readSub(i + 2);
       nested.push(inner);
@@ -661,16 +708,52 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
   if (ctx.spendPattern && new RegExp(ctx.spendPattern, "i").test(raw)) v = worst(v, ask("трата денег"));
 
   // other sessions and processes, the architect's service, the machine
+  if (/[*?[]/.test(t[0])) {
+    if (/\/usr\/local\/lib\/frontier|\/etc\/(cc-hygiene|architect-secrets|nftables)|claude-rea|cc-hygien|nft/.test(t[0]))
+      v = worst(v, deny("вызов защищённого системного бинарника через шаблон (glob) запрещён"));
+    else
+      v = worst(v, ask("команда задана через шаблон (glob) — не видно, какая программа запустится"));
+  }
   if (cmd === "claude-real" || t.some((x) => /\/usr\/local\/lib\/frontier(\/|$)/.test(x)))
     v = worst(v, deny("прямой вызов внутреннего бинарника claude-real в обход cc-hygiene запрещён"));
+  if (t.some((x) => /\/proc\/[^/\s]+\/environ(\b|$)/.test(x)))
+    v = worst(v, deny("чтение окружения процессов (/proc/*/environ) запрещено"));
+  if (
+    t.some(
+      (x) =>
+        /[*?[]/.test(x) &&
+        (/(^|\/)etc\/(architect|cc-hygiene|nftables|claude-code|shadow|sudoers|[^/]*[*?[])/.test(x) ||
+          /\/var\/lib\/architect/.test(x) ||
+          /\/usr\/local\/lib\/frontier/.test(x) ||
+          /(^|\/)\.architect\/(state|config|[^/]*[*?[])/.test(x) ||
+          /(^|\/)\.claude\/(\.[^/]*[*?[]|settings[^/]*[*?[]|[*?[])/.test(x) ||
+          /(^|\/)\.ssh\/id_[^/]*[*?[]/.test(x) ||
+          (ctx.archHome.startsWith("/opt/frontier/") && /(^|\/)\.ssh\/[^/]*[*?[]/.test(x))),
+    )
+  ) {
+    v = worst(v, deny("доступ по шаблону (glob) к защищённым каталогам и секретам VPS запрещён"));
+  }
+  if (t.some((x) => /(127\.(?:0\.0\.1|1)|localhost|0\.0\.0\.0|\[::1\]):(?:\$\{?[A-Za-z_]\w*\}?|\$\()/i.test(x)))
+    v = worst(v, ask("обращение к локальному порту через переменную — может задеть прокси архитектора"));
   if (cmd === "claude" && ["stop", "kill", "rm", "respawn", "purge"].includes(t[1] ?? "")) v = worst(v, ask(`claude ${t[1]} — вмешательство в сессии`));
   if (cmd === "claude" && t[1] === "daemon" && t[2] === "stop") v = worst(v, ask("остановка всех фоновых сессий"));
   if (cmd === "pkill" || cmd === "killall") v = worst(v, stopRule(cmd, t.slice(1), ctx));
   if (cmd === "kill" && t.slice(1).some((x) => x === "-1" || x === "0")) v = worst(v, ask("остановка всех процессов"));
   if (cmd === "launchctl" && /^(bootout|unload|remove|disable|kill|stop)$/.test(t[1] ?? "")) v = worst(v, ask("остановка служб macOS"));
   // Linux VPS perimeter & hygiene protection (systemd, nftables, sysctl, cc-hygiene, privilege changes)
-  if (cmd === "systemctl" && /^(stop|disable|mask|edit|revert|daemon-reload|reload|restart|kill|reset-failed)$/.test(t.find((x, k) => k > 0 && !x.startsWith("-")) ?? ""))
-    v = worst(v, ask("вмешательство в системные службы Linux (systemd)"));
+  if (cmd === "systemctl") {
+    let si = 1;
+    while (si < t.length && t[si].startsWith("-")) {
+      if (t[si] === "--") {
+        si++;
+        break;
+      }
+      if (/^(-H|-M|-p|-n|-t|-s|-o|--host|--machine|--property|--lines|--type|--signal|--output|--root|--unit|--kill-who|--kill-whom)$/.test(t[si])) si += 2;
+      else si++;
+    }
+    if (/^(stop|disable|mask|edit|revert|daemon-reload|reload|restart|kill|reset-failed)$/.test(t[si] ?? ""))
+      v = worst(v, ask("вмешательство в системные службы Linux (systemd)"));
+  }
   if (/^(nft|iptables|ip6tables|ufw)$/.test(cmd)) v = worst(v, deny("изменение межсетевого экрана VPS запрещено — периметр защищён root"));
   if (cmd === "sysctl" && (t.includes("-w") || t.includes("--system") || t.includes("-p") || t.some((x) => x.includes("="))))
     v = worst(v, deny("изменение сетевых параметров ядра (sysctl/IPv6) запрещено"));
@@ -697,7 +780,12 @@ function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): 
   // at the start (D="$CLAUDE_JOB_DIR/tmp/x"). "${S:?}" stops the shell when S is empty and stands for S.
   const vars = new Map<string, string>();
   commands.forEach((c, i) => {
-    const sets = c[0] === "export" ? c.slice(1) : c;
+    let sets = c;
+    if (c[0] === "export" || c[0] === "declare" || c[0] === "local" || c[0] === "typeset") {
+      let idx = 1;
+      while (idx < c.length && c[idx].startsWith("-")) idx++;
+      sets = c.slice(idx);
+    }
     if (sets.length && sets.every((w) => /^[A-Za-z_]\w*=/.test(w)))
       for (const w of sets) {
         const k = w.slice(0, w.indexOf("="));
@@ -753,7 +841,7 @@ export function classifyTool(tool: string, input: Record<string, unknown>, ctx: 
 }
 
 const PROTECTED_TOOL_PATHS =
-  /\/etc\/architect-secrets|\/etc\/cc-hygiene|\/etc\/nftables|\/etc\/claude-code|\/usr\/local\/bin\/cc-hygiene|\/var\/lib\/architect|\/\.architect\/state|\/\.claude\/(settings[\w.-]*\.json$|\.credentials\.json$)|\/\.ssh\/id_(rsa|ed25519|ecdsa)|(^|\/)(\.credentials\.json|telegram-bot\.token|hook\.secret)$/;
+  /\/etc\/architect-secrets|\/etc\/cc-hygiene|\/etc\/nftables|\/etc\/claude-code|\/usr\/local\/bin\/cc-hygiene|\/var\/lib\/architect|\/\.architect\/state|\/\.claude\/(settings[\w.-]*\.json$|\.credentials\.json$)|\/home\/claude\/\.claude\.json$|\/proc\/[^/]+\/environ$|\/\.ssh\/id_(rsa|ed25519|ecdsa)|(^|\/)(\.credentials\.json|telegram-bot\.token|hook\.secret)$/;
 
 const PROTECTED_SEARCH_ROOTS =
   /^\/etc(\/|$)|\/\.ssh(\/|$)|\/\.claude(\/|$)|\/\.architect(\/|$)|\/var\/lib\/architect(\/|$)/;
@@ -815,6 +903,22 @@ function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: Poli
   }
   if (!tool.startsWith("mcp__")) return OK;
   const t = tool.toLowerCase();
+  if (/^mcp__cua/.test(t)) {
+    const serialized = JSON.stringify(input ?? {});
+    if (/(claude\.app|com\.anthropic\.|claude\.ai|claude\.com|console\.anthropic\.com)/i.test(serialized)) {
+      return deny("управление локальным Claude/Anthropic через Computer Use запрещено цифровой гигиеной");
+    }
+    if (/(1password|com\.1password|bitwarden|keepassxc|keychain access|com\.apple\.keychainaccess|com\.apple\.passwords)/i.test(serialized)) {
+      return deny("доступ Computer Use к менеджерам паролей и связке ключей запрещён");
+    }
+    if (/(^|__)(bring_to_front|kill_app|run_script)$/.test(t) || /"delivery_mode"\s*:\s*"foreground"/i.test(serialized)) {
+      return ask("вмешательство Computer Use в передний план или закрытие приложения");
+    }
+    if (/(com\.apple\.terminal|com\.mitchellh\.ghostty|com\.github\.wez\.wezterm|com\.googlecode\.iterm2|"(?:app|target|name)"\s*:\s*"(?:Terminal|iTerm2?|Ghostty|WezTerm|Alacritty|kitty)")/i.test(serialized)) {
+      return ask("управление локальным терминалом через Computer Use");
+    }
+    return OK;
+  }
   if (/(send|reply|forward|post)(_|$)|_(send|reply|forward|post)/.test(t) && /(mail|gmail|message|slack|telegram|whatsapp|sms|email|chat)/.test(t)) return ask("письмо или сообщение людям");
   if (/gmail/.test(t) && /(send|reply|forward)/.test(t)) return ask("письмо людям");
   if (/(delete|remove|drop|destroy|purge|trash)/.test(t)) return ask("удаление через инструмент");

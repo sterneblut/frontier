@@ -297,8 +297,15 @@ PY
     echo "HOOK_SESSION_START_OK"
   fi
 
-  P1_OUT=$(printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"nft flush ruleset"},"cwd":"/home/claude","session_id":"qa-live-1"}' | /usr/local/bin/bun /opt/frontier/architect-linux/src/hook.ts || true)
-  echo "HOOK_PRETOOL_INVOKED_OK (${#P1_OUT} bytes)"
+  P1_OUT=$(printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"nft flush ruleset"},"cwd":"/home/claude","session_id":"qa-live-1"}' | /usr/local/bin/bun /opt/frontier/architect-linux/src/hook.ts)
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["hookSpecificOutput"]["permissionDecision"] == "deny", d' "$P1_OUT"
+  echo "HOOK_PRETOOL_DENY_OK (${#P1_OUT} bytes)"
+
+  if [[ -x /usr/local/bin/cc-cua-mcp ]]; then
+    CUA_ST=$(/usr/local/bin/cc-cua-mcp --status)
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d.get("vpsCuaInstalled"), d' "$CUA_ST"
+    echo "COMPUTER_USE_STATUS_OK $CUA_ST"
+  fi
 REMOTE_QA
 
 echo "================================================================="

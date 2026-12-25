@@ -7,7 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from
 import { basename, join } from "node:path";
 import { Bot, GrammyError, HttpError, InputFile, type Context } from "grammy";
 import type { InlineKeyboardButton, Message } from "grammy/types";
-import { INBOX, LOGS, STATE, config, tr } from "./config";
+import { INBOX, IS_PROD_FRONTIER, LOGS, STATE, config, tr } from "./config";
 import { mdToHtml, richSafe, splitMd, stripMd } from "./md";
 import { clip, hhmm, log, readJson, scrub, sleep, writeJson } from "./util";
 import { pageTitle } from "./links";
@@ -61,7 +61,13 @@ function tooBig(m: Message): string | undefined {
   return hit ? tr(`${hit[1]} (${Math.round(hit[0]!.file_size! / 1048576)} МБ)`, `${hit[2]} (${Math.round(hit[0]!.file_size! / 1048576)} MB)`) : undefined;
 }
 
+const PROD_OWNER_FILE = "/etc/architect-secrets/owner.json";
+
 export function ownerId(): number | undefined {
+  if (IS_PROD_FRONTIER && existsSync(PROD_OWNER_FILE)) {
+    const locked = readJson<{ id?: number }>(PROD_OWNER_FILE, {}).id;
+    if (typeof locked === "number") return locked;
+  }
   return readJson<{ id?: number }>(OWNER_FILE, {}).id;
 }
 
@@ -72,8 +78,8 @@ export function createPairCode(minutes = 30): string {
   return code;
 }
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
-// A pairing code in a private chat while an archi pair code is open: "123456" or "/start 123456"
-const pairCodeMessage = (ctx: Context) => existsSync(PAIR_FILE) && ctx.chat?.type === "private" && /^(\/(start|pair)(@\w+)?\s*)?\d{6}$/.test((ctx.message?.text ?? "").replace(/\s+/g, " ").trim());
+// A pairing code in a private chat while an archi pair code is open: "123456" or "/start <token>"
+const pairCodeMessage = (ctx: Context) => existsSync(PAIR_FILE) && ctx.chat?.type === "private" && /^(\/(start|pair)(@\w+)?\s*)?(\d{6}|[0-9a-fA-F]{16,64})$/.test((ctx.message?.text ?? "").replace(/\s+/g, " ").trim());
 
 function keyboard(rows: Button[][] | null | undefined): { inline_keyboard: InlineKeyboardButton[][] } | undefined {
   if (rows === undefined) return undefined;
@@ -322,6 +328,13 @@ export class Telegram {
       log("tg", "сообщение с чужого аккаунта отброшено", { from: ctx.from?.id, chat: ctx.chat?.type });
       return;
     }
+    // On production VPS, tg-proxy validates the 128-bit pairing token on the getUpdates response
+    // and writes /etc/architect-secrets/owner.json before this handler sees the message. Never forward
+    // the raw /start <pair_token> command into the LLM conversation; greet the newly paired owner instead.
+    if (IS_PROD_FRONTIER && /^\/(?:start|pair)(?:@\w+)?\s+(?:\d{6}|[0-9a-fA-F]{16,64})$/.test((msg.text ?? "").replace(/\s+/g, " ").trim())) {
+      await this.send(tr("Связь есть. Пишите или говорите, что сделать. «Что у нас» — короткая сводка.", "Connected. Type or say what to do. Ask “what’s up?” for a short summary."));
+      return;
+    }
     if (msg.media_group_id) {
       const a = this.albums.get(msg.media_group_id);
       if (a) {
@@ -346,7 +359,7 @@ export class Telegram {
     if (ctx.chat?.type !== "private" || !existsSync(PAIR_FILE)) return;
     const p = readJson<{ hash: string; expires: number; attempts: number }>(PAIR_FILE, { hash: "", expires: 0, attempts: 99 });
     const code = text.replace(/^\/(start|pair)(@\w+)?\s*/, "").replace(/\s+/g, "").trim();
-    if (!/^\d{6}$/.test(code)) {
+    if (!/^(\d{6}|[0-9a-fA-F]{16,64})$/.test(code)) {
       if (again) return;
       // pairing is open but there is no code: give a hint rather than silence
       await ctx.reply(tr("Пришлите сюда шесть цифр кода привязки — его показывает команда archi pair на Mac.", "Send the six-digit pairing code here — archi pair shows it on the Mac.")).catch(() => {});

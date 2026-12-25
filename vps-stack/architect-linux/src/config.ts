@@ -75,8 +75,9 @@ export function mergeConfig(template: Record<string, unknown>, local?: Record<st
   return { ...rest, ...local };
 }
 const local = existsSync(CONFIG_FILE) ? JSON.parse(readFileSync(CONFIG_FILE, "utf8")) : undefined;
-const template = process.env.ARCH_CONFIG ? {} : JSON.parse(readFileSync(join(ARCH_HOME, "config.json"), "utf8"));
-const fresh = !existsSync(join(STATE, "owner.json"));
+// Always load config.json defaults in production Frontier even though systemd sets ARCH_CONFIG=/etc/architect-secrets/config.local.json
+const template = process.env.ARCH_CONFIG && !IS_PROD_FRONTIER ? {} : JSON.parse(readFileSync(join(ARCH_HOME, "config.json"), "utf8"));
+const fresh = !(existsSync(join(STATE, "owner.json")) || (IS_PROD_FRONTIER && existsSync("/etc/architect-secrets/owner.json")));
 export const config: Config = { roots: ["~"], sites: [], repos: [], githubOwner: "", hostingPattern: "", label: "app.archi.host", ...(mergeConfig(template, local, fresh) as Partial<Config>) } as Config;
 if (!config.hostingPattern) config.hostingPattern = "(?!)"; // matches nothing
 config.roots = config.roots.map((r) => r.replace(/^~(?=\/|$)/, HOME));

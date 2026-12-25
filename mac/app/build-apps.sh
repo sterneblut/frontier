@@ -55,7 +55,7 @@ STAGE_BUNDLE="$APPS_DIR/.Frontier.app.new.$$"
 
 echo "=== Compiling ${BUNDLE} (LSUIElement Menu Bar app) ==="
 mkdir -p "$STAGE_BUNDLE/Contents/MacOS" "$STAGE_BUNDLE/Contents/Resources"
-swiftc -O -framework AppKit -framework Foundation -framework AVFoundation -framework Network -framework Carbon -framework CoreImage \
+swiftc -O -framework AppKit -framework Foundation -framework Network -framework Carbon -framework CoreImage \
   "$APP_SRC/FrontierApp.swift" -o "$STAGE_BUNDLE/Contents/MacOS/Frontier"
 chmod 755 "$STAGE_BUNDLE/Contents/MacOS/Frontier"
 
@@ -84,7 +84,6 @@ cat > "$STAGE_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Frontier opens your remote Claude Code session in Terminal, Ghostty, iTerm, or WezTerm when you click Open Claude Code.</string>
-  <key>NSMicrophoneUsageDescription</key><string>Frontier uses the microphone only when you start voice dictation to your remote Claude Code session.</string>
 </dict>
 </plist>
 PLIST

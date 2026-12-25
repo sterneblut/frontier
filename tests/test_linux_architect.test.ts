@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyBash, classifyTool } from "../vps-stack/architect-linux/src/policy";
@@ -99,6 +99,37 @@ describe("Linux VPS policy.ts perimeter barrier", () => {
     expect(classifyBash("systemctl status sapfir-architect.service", baseCtx).decision).toBe("ok");
     expect(classifyBash("git status && bun test", baseCtx).decision).toBe("ok");
     expect(classifyTool("Bash", { command: "ls -la /home/claude/frontier" }, baseCtx).decision).toBe("ok");
+  });
+
+  test("Wave-6: blocks ANSI-C $'...' bypasses, globs, declare vars, systemctl flags, /proc/environ, .claude.json, and unsafe mcp__cua* calls", () => {
+    // ANSI-C quoting decoding
+    expect(classifyBash("$'\\x6e\\x66\\x74' flush ruleset", baseCtx).decision).toBe("deny");
+    expect(classifyBash("$'\\162\\155' -rf /home/claude/frontier/src", baseCtx).decision).toBe("ask");
+    // Glob wildcards in command position or protected prefixes
+    expect(classifyBash("/usr/local/lib/frontier/claude-rea* --version", baseCtx).decision).toBe("deny");
+    expect(classifyBash("/bin/r[m] -rf /home/claude/frontier/src", baseCtx).decision).toBe("ask");
+    expect(classifyBash("cat /etc/architect-s*/hook.secret", baseCtx).decision).toBe("deny");
+    expect(classifyBash("cat ~/.claude/.cred*", baseCtx).decision).toBe("deny");
+    expect(classifyBash("cat /proc/*/environ", baseCtx).decision).toBe("deny");
+    expect(classifyBash("rm ~/.claude/jobs/abc/tmp/*", baseCtx).decision).toBe("ok");
+    // declare/local variable tracking & unexpanded loopback port variables
+    expect(classifyBash("declare P=47301; curl -s http://127.0.0.1:$P/botx/getMe", baseCtx).decision).toBe("deny");
+    expect(classifyBash("curl -s http://127.0.0.1:$UNKNOWN_PORT/hook/pre", baseCtx).decision).toBe("ask");
+    // systemctl argument-taking flags before mutating subcommand
+    expect(classifyBash("systemctl -H localhost stop sapfir-architect.service", baseCtx).decision).toBe("ask");
+    expect(classifyBash("systemctl --lines 5 disable cc-xvfb.service", baseCtx).decision).toBe("ask");
+    // Read/Edit on /home/claude/.claude.json and /proc/*/environ
+    expect(classifyTool("Read", { file_path: "/home/claude/.claude.json" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("Read", { file_path: "/proc/1/environ" }, baseCtx).decision).toBe("deny");
+    // mcp__cua* defense-in-depth rules
+    expect(classifyTool("mcp__cua-driver__click", { app: "Claude.app", x: 10, y: 10 }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "https://claude.ai/login" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__type_text", { app: "1Password", text: "pw" }, baseCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__bring_to_front", { app: "Safari" }, baseCtx).decision).toBe("ask");
+    expect(classifyTool("mcp__cua-driver__click", { app: "Safari", delivery_mode: "foreground" }, baseCtx).decision).toBe("ask");
+    expect(classifyTool("mcp__cua-driver__type_text", { app: "Terminal", text: "ls" }, baseCtx).decision).toBe("ask");
+    expect(classifyTool("mcp__cua-driver__get_screen_size", {}, baseCtx).decision).toBe("ok");
+    expect(classifyTool("mcp__cua-driver__click", { app: "Safari", delivery_mode: "background" }, baseCtx).decision).toBe("ok");
   });
 });
 
@@ -547,6 +578,127 @@ describe("Linux tg-proxy.ts token isolation & response scrubbing", () => {
       const sixth = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/getUpdates`);
       expect(sixth.status).toBe(200);
       expect(existsSync(ownerFile)).toBe(false);
+    } finally {
+      proc.kill();
+      await proc.exited;
+      upstream.stop(true);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave-6: supports 128-bit hex pairing token, deduplicates repeated update_id batches, writes 0644 owner.json, and reloads on unlink", async () => {
+    const realToken = "999888777:AAABBBCCCDDDEEEFFFGGGHHHIIIJJJKKK555";
+    const tmp = mkdtempSync(join(tmpdir(), "frontier-tghex-"));
+    const tokenFile = join(tmp, "telegram-bot.token");
+    const ownerFile = join(tmp, "owner.json");
+    const pairFile = join(tmp, "pair.json");
+    const hexToken = "0123456789abcdef0123456789abcdef";
+    writeFileSync(tokenFile, realToken + "\n", { mode: 0o600 });
+    writeFileSync(
+      pairFile,
+      JSON.stringify({
+        hash: createHash("sha256").update(hexToken).digest("hex"),
+        expires: Date.now() + 60_000,
+        attempts: 0,
+        lastUpdateId: 0,
+      }),
+      { mode: 0o640 },
+    );
+
+    let phase = 1;
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p.endsWith("/getUpdates")) {
+          if (phase === 1) {
+            // Same wrong update_id=42 resent repeatedly must only count ONCE (no duplicate lockout DoS!)
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                result: [
+                  {
+                    update_id: 42,
+                    message: { chat: { id: 888999000, type: "private" }, from: { id: 888999000 }, text: "/start ffffffffffffffff0000000000000000" },
+                  },
+                ],
+              }),
+              { headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: [
+                {
+                  update_id: 43,
+                  message: { chat: { id: 888999000, type: "private" }, from: { id: 888999000 }, text: `/start ${hexToken}` },
+                },
+              ],
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const proxyPort = 47395;
+    const proc = Bun.spawn(
+      ["bun", join(import.meta.dir, "..", "vps-stack", "architect-linux", "src", "tg-proxy.ts")],
+      {
+        env: {
+          ...process.env,
+          TG_PROXY_PORT: String(proxyPort),
+          TG_PROXY_TOKEN_FILE: tokenFile,
+          TG_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.port}`,
+          ARCH_LOCKED_OWNER_FILE: ownerFile,
+          ARCH_LOCKED_PAIR_FILE: pairFile,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+
+    try {
+      // Poll the exact same bad update_id=42 six times: attempts must stay 1, pair.json must survive
+      for (let i = 0; i < 6; i++) {
+        let r: Response | null = null;
+        for (let w = 0; w < 30; w++) {
+          try {
+            r = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/getUpdates`);
+            break;
+          } catch {
+            await Bun.sleep(100);
+          }
+        }
+        expect(r?.status).toBe(200);
+      }
+      expect(existsSync(pairFile)).toBe(true);
+      const pairState = JSON.parse(readFileSync(pairFile, "utf8")) as { attempts: number; lastUpdateId: number };
+      expect(pairState.attempts).toBe(1);
+      expect(pairState.lastUpdateId).toBe(42);
+
+      // Now deliver matching 128-bit hex token on update_id=43
+      phase = 2;
+      const okUpd = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/getUpdates`);
+      expect(okUpd.status).toBe(200);
+      expect(existsSync(pairFile)).toBe(false);
+      expect(existsSync(ownerFile)).toBe(true);
+      expect(statSync(ownerFile).mode & 0o777).toBe(0o644);
+      expect((JSON.parse(readFileSync(ownerFile, "utf8")) as { id: number }).id).toBe(888999000);
+
+      // Removing owner.json (archi forget) dynamically clears cached owner without restarting tg-proxy
+      rmSync(ownerFile, { force: true });
+      const afterForget = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: 888999000, text: "should block after forget" }),
+      });
+      expect(afterForget.status).toBe(403);
     } finally {
       proc.kill();
       await proc.exited;

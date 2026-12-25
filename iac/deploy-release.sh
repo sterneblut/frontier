@@ -114,12 +114,22 @@ TREE_SHA256="$4"
 REMOTE_TAR="$5"
 ADMIN_USER="$6"
 SWAPPED=0
+exec 9>/run/frontier-release.lock
+flock -w 60 9 || { echo "DEPLOY ERROR: another release/settings operation is in progress" >&2; exit 1; }
 STAGE_DIR="$(mktemp -d /run/frontier-deploy.XXXXXX)"
 chmod 700 "$STAGE_DIR"
 cleanup_deploy() {
   local rc=$?
   rm -rf "$REMOTE_TAR" "$STAGE_DIR"
   if (( rc != 0 && SWAPPED == 1 )) && [[ -L /opt/frontier/previous ]]; then
+    # Server-side atomic pointer restore even if SSH disconnects mid-deploy
+    local prev_t
+    prev_t=$(readlink -f /opt/frontier/previous 2>/dev/null || true)
+    if [[ -n "$prev_t" && -d "$prev_t" ]]; then
+      ln -sfnT "$prev_t" /opt/frontier/current 2>/dev/null || true
+      ln -sfnT /opt/frontier/current/vps-stack/owner-mechanisms /opt/frontier/owner-mechanisms 2>/dev/null || true
+      ln -sfnT /opt/frontier/current/vps-stack/architect-linux /opt/frontier/architect-linux 2>/dev/null || true
+    fi
     exit 86
   fi
   exit "$rc"
@@ -157,11 +167,14 @@ if [[ -L /opt/frontier/current ]]; then
   fi
 fi
 
-ln -sfn "$REL_DIR" /opt/frontier/current
+ln -sfnT "$REL_DIR" /opt/frontier/current
 SWAPPED=1
-rm -rf /opt/frontier/owner-mechanisms /opt/frontier/architect-linux
-ln -sfn /opt/frontier/current/vps-stack/owner-mechanisms /opt/frontier/owner-mechanisms
-ln -sfn /opt/frontier/current/vps-stack/architect-linux /opt/frontier/architect-linux
+for _link_pair in "owner-mechanisms:vps-stack/owner-mechanisms" "architect-linux:vps-stack/architect-linux"; do
+  _lname="${_link_pair%%:*}"
+  _lrel="${_link_pair#*:}"
+  [[ -e "/opt/frontier/${_lname}" && ! -L "/opt/frontier/${_lname}" ]] && rm -rf "/opt/frontier/${_lname}"
+  ln -sfnT "/opt/frontier/current/${_lrel}" "/opt/frontier/${_lname}"
+done
 ln -sfn /opt/frontier/architect-linux/bin/arch /usr/local/bin/archi
 
 chown root:root /usr/local/bin /usr/local/lib 2>/dev/null || true
@@ -179,8 +192,88 @@ install -m 755 "$REL_DIR/vps/bin/cc-prompt-guard.py" /usr/local/bin/cc-prompt-gu
 install -m 755 "$REL_DIR/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-inspect
 install -m 755 "$REL_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$REL_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
+[[ -f "$REL_DIR/vps/bin/cc-cua-mcp" ]] && install -m 755 "$REL_DIR/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
 install -m 755 "$REL_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 [[ -f "$REL_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$REL_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
+[[ -f "$REL_DIR/iac/configs/cc-safe-write.py" ]] && install -m 755 -o root -g root "$REL_DIR/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
+
+# Ensure 24/7 VPS Computer Use desktop packages (openbox + AT-SPI + cua-driver) & user units
+if ! command -v openbox >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openbox at-spi2-core libatk-adaptor >/dev/null 2>&1 || true
+fi
+if [[ ! -x /usr/local/bin/cua-driver ]]; then
+  install -d -m 755 -o root -g root /opt/frontier/cua-driver
+  CUA_DRIVER_RS_HOME=/opt/frontier/cua-driver \
+  CUA_DRIVER_RS_INSTALL_DIR=/usr/local/bin \
+  CUA_DRIVER_NO_MODIFY_PATH=1 \
+  CUA_DRIVER_NO_CONNECT=1 \
+  CUA_DRIVER_NO_TEST=1 \
+    bash -c "$(curl -fsSL --max-time 30 https://cua.ai/driver/install.sh)" -- \
+      --bin-dir /usr/local/bin --no-modify-path --no-connect --no-test >/dev/null 2>&1 || true
+  chmod -R a+rX /opt/frontier/cua-driver 2>/dev/null || true
+fi
+CLAUDE_UID=$(id -u claude)
+if [[ -f "$REL_DIR/iac/configs/cc-xvfb.service" ]]; then
+  sudo -u claude -H bash -lc '
+set -euo pipefail
+mkdir -p "$HOME/.config/systemd/user/default.target.wants"
+cat > "$HOME/.config/systemd/user/cc-xvfb.service"
+chmod 644 "$HOME/.config/systemd/user/cc-xvfb.service"
+ln -sf "$HOME/.config/systemd/user/cc-xvfb.service" "$HOME/.config/systemd/user/default.target.wants/cc-xvfb.service"
+' < "$REL_DIR/iac/configs/cc-xvfb.service"
+fi
+if [[ -f "$REL_DIR/iac/configs/cc-openbox.service" ]]; then
+  sudo -u claude -H bash -lc '
+set -euo pipefail
+mkdir -p "$HOME/.config/systemd/user/default.target.wants"
+cat > "$HOME/.config/systemd/user/cc-openbox.service"
+chmod 644 "$HOME/.config/systemd/user/cc-openbox.service"
+ln -sf "$HOME/.config/systemd/user/cc-openbox.service" "$HOME/.config/systemd/user/default.target.wants/cc-openbox.service"
+' < "$REL_DIR/iac/configs/cc-openbox.service"
+fi
+sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload 2>/dev/null || true
+sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now cc-xvfb.service cc-openbox.service 2>/dev/null || true
+# Upgrade running Xvfb resolution to 2560x1440x24 if still on old 1280x720x24
+if pgrep -u claude -a Xvfb 2>/dev/null | grep -q '1280x720x24'; then
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user restart cc-xvfb.service cc-openbox.service 2>/dev/null || true
+fi
+# Merge Dual-Plane Computer Use MCP servers into /home/claude/.claude.json safely as claude
+sudo -u claude -H python3 -I - <<'MCP_PY'
+import json, os, tempfile
+from pathlib import Path
+
+p = Path.home() / ".claude.json"
+if p.is_symlink():
+    raise SystemExit(0)
+data = {}
+if p.is_file():
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+mcps = data.setdefault("mcpServers", {})
+if not isinstance(mcps, dict):
+    mcps = {}
+    data["mcpServers"] = mcps
+mcps["cua-driver"] = {"type": "stdio", "command": "/usr/local/bin/cc-cua-mcp", "args": ["--target", "auto"]}
+mcps["cua-linux"] = {"type": "stdio", "command": "/usr/local/bin/cc-cua-mcp", "args": ["--target", "vps"]}
+fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".claude.json.")
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, p)
+except Exception:
+    os.unlink(tmp)
+    raise
+MCP_PY
+if [[ -x /usr/local/bin/cua-driver && ! -d /home/claude/.claude/skills/cua-driver ]]; then
+  sudo -u claude -H /usr/local/bin/cua-driver mcp-config --client claude >/dev/null 2>&1 || true
+fi
 
 CUR_TZ="UTC"
 CUR_LOC=""
@@ -245,16 +338,24 @@ chmod 644 "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now systemd-tmpfiles-clean.timer 2>/dev/null || true
 fi
 
-# Migrate Architect config into root/architect-owned /etc/architect-secrets/config.local.json
+# Migrate Architect config & legacy owner-voice into root-owned /etc directories safely
 if [[ ! -f /etc/architect-secrets/config.local.json ]]; then
-  if [[ -f /home/claude/.architect/config.local.json && ! -L /home/claude/.architect/config.local.json && "$(stat -c %u /home/claude/.architect/config.local.json 2>/dev/null || echo 9999)" == "0" ]]; then
+  if [[ -f /home/claude/.architect/config.local.json && ! -L /home/claude/.architect && ! -L /home/claude/.architect/config.local.json && "$(stat -c %u /home/claude/.architect/config.local.json 2>/dev/null || echo 9999)" == "0" ]]; then
     install -m 640 -o root -g claude /home/claude/.architect/config.local.json /etc/architect-secrets/config.local.json
   elif [[ -f "$REL_DIR/iac/configs/architect-vps.config.json" ]]; then
     install -m 640 -o root -g claude "$REL_DIR/iac/configs/architect-vps.config.json" /etc/architect-secrets/config.local.json
   fi
 fi
-chattr -i /home/claude/.architect/config.local.json 2>/dev/null || true
-rm -f /home/claude/.architect/config.local.json
+if [[ -x /usr/local/libexec/cc-safe-write ]]; then
+  /usr/bin/python3 -I /usr/local/libexec/cc-safe-write --unlink /home/claude ".architect/config.local.json" || true
+fi
+install -d -m 755 -o root -g root /etc/claude-code /etc/claude-code/owner-voice
+if [[ ! -f /etc/claude-code/owner-voice/APPROACH.md && -f /home/claude/owner-voice/APPROACH.md && ! -L /home/claude && ! -L /home/claude/owner-voice && ! -L /home/claude/owner-voice/APPROACH.md && "$(stat -c %u /home/claude/owner-voice/APPROACH.md 2>/dev/null || echo 9999)" == "0" ]]; then
+  install -m 644 -o root -g claude /home/claude/owner-voice/APPROACH.md /etc/claude-code/owner-voice/APPROACH.md
+  if [[ -f /home/claude/owner-voice/PYRAMID.md && ! -L /home/claude/owner-voice/PYRAMID.md && "$(stat -c %u /home/claude/owner-voice/PYRAMID.md 2>/dev/null || echo 9999)" == "0" ]]; then
+    install -m 644 -o root -g claude /home/claude/owner-voice/PYRAMID.md /etc/claude-code/owner-voice/PYRAMID.md
+  fi
+fi
 
 if [[ -f "$REL_DIR/iac/configs/nftables.conf" ]] && nft -c -f "$REL_DIR/iac/configs/nftables.conf" >/dev/null 2>&1; then
   install -m 644 "$REL_DIR/iac/configs/nftables.conf" /etc/nftables.conf
@@ -322,7 +423,7 @@ PY
 install -d -m 755 /etc/claude-code
 MANAGED_TMPL="$REL_DIR/iac/configs/managed-settings-vps.json"
 SETTINGS_TMPL="$REL_DIR/iac/configs/claude-settings-vps.json"
-if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
+if [[ -f /etc/claude-code/owner-voice/APPROACH.md ]]; then
   [[ -f "$REL_DIR/iac/configs/managed-settings-owner.json" ]] && MANAGED_TMPL="$REL_DIR/iac/configs/managed-settings-owner.json"
   [[ -f "$REL_DIR/iac/configs/claude-settings-owner.json" ]] && SETTINGS_TMPL="$REL_DIR/iac/configs/claude-settings-owner.json"
 fi
@@ -342,10 +443,9 @@ PY
   install -m 644 -o root -g root "$STAGE_DIR/worker-settings.json" /etc/claude-code/worker-settings.json
 fi
 
-[[ -f "$REL_DIR/iac/configs/cc-safe-write.py" ]] && install -m 755 -o root -g root "$REL_DIR/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
 cp "$REL_DIR/iac/configs/CLAUDE-vps.md" "$STAGE_DIR/CLAUDE.md"
-if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
-  printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$STAGE_DIR/CLAUDE.md"
+if [[ -f /etc/claude-code/owner-voice/APPROACH.md ]]; then
+  printf '\n- Follow `/etc/claude-code/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$STAGE_DIR/CLAUDE.md"
 fi
 /usr/bin/python3 -I /usr/local/libexec/cc-safe-write "$STAGE_DIR/CLAUDE.md" /home/claude ".claude/CLAUDE.md" 644 root:claude --dir-uid-gid claude:claude --immutable
 
@@ -438,8 +538,8 @@ PY
   NEW_SHA=$(sha256sum "$STAGE_DIR/settings.json" | awk '{print $1}')
   /usr/bin/python3 -I /usr/local/libexec/cc-safe-write "$STAGE_DIR/settings.json" /home/claude ".claude/settings.json" 644 root:claude --dir-uid-gid claude:claude --immutable
 
-  python3 - "/etc/cc-hygiene/config.env" "$NEW_SHA" "$NEW_MANAGED_SHA" <<'PY'
-import os, sys
+  python3 -I - "/etc/cc-hygiene/config.env" "$NEW_SHA" "$NEW_MANAGED_SHA" <<'PY'
+import grp, os, sys, tempfile
 cfg_p, s_sha, m_sha = sys.argv[1:4]
 lines = open(cfg_p, encoding="utf-8").readlines()
 out = []
@@ -462,13 +562,18 @@ if not seen_mp:
     out.append('EXPECTED_MANAGED_SETTINGS_PATH="/etc/claude-code/managed-settings.json"\n')
 if not seen_ms:
     out.append(f'EXPECTED_MANAGED_SETTINGS_SHA256="{m_sha}"\n')
-tmp = cfg_p + ".tmp"
-with open(tmp, "w", encoding="utf-8") as f:
-    f.writelines(out)
-os.chmod(tmp, 0o640)
-os.replace(tmp, cfg_p)
+claude_gid = grp.getgrnam("claude").gr_gid
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cfg_p), prefix=".config.env.")
+try:
+    os.fchmod(fd, 0o640)
+    os.fchown(fd, 0, claude_gid)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(out)
+    os.replace(tmp, cfg_p)
+except Exception:
+    os.unlink(tmp)
+    raise
 PY
-  chown root:claude /etc/cc-hygiene/config.env
 fi
 
 # Prune old releases (keep newest 5, never deleting current or previous)

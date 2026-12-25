@@ -3,7 +3,7 @@
 # Usage: ./linux/setup-linux-client.sh [--dry-run] [--no-shell-rc] <vps_ip> [cf_country_code] [iana_timezone]
 set -euo pipefail
 
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH:/usr/local/bin:/usr/bin:/bin"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -35,6 +35,12 @@ case "$REPO_ROOT" in
     INSTALL_ROOT="$HOME/.frontier/app"
     ;;
 esac
+REPO_FOR_ENV="$INSTALL_ROOT"
+if [[ -n "${FRONTIER_SOURCE_GIT_REPO:-}" && -d "${FRONTIER_SOURCE_GIT_REPO}/.git" ]]; then
+  REPO_FOR_ENV="$FRONTIER_SOURCE_GIT_REPO"
+elif [[ -d "$REPO_ROOT/.git" ]]; then
+  REPO_FOR_ENV="$REPO_ROOT"
+fi
 
 CLI_ADMIN_USER="${FRONTIER_ADMIN_USER:-}"
 CLI_SSH_KEY="${FRONTIER_SSH_KEY:-}"
@@ -77,7 +83,7 @@ install -m 755 "$INSTALL_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
 "$INSTALL_ROOT/bin/frontier" completion bash > "$HOME/.frontier/completions/frontier.bash" 2>/dev/null || true
 install -m 644 "$INSTALL_ROOT/mac/shell/init.zsh" "$HOME/.frontier/shell/init.zsh"
 install -m 644 "$INSTALL_ROOT/mac/shell/init.bash" "$HOME/.frontier/shell/init.bash"
-for f in frontier-shell cc-pty-wrap.py cc-auth-browser cc-dictate cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
+for f in frontier-shell cc-pty-wrap.py cc-auth-browser cc-dictate cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
 done
@@ -122,7 +128,7 @@ if os.path.isfile(p):
 print("1")
 PY
 )
-python3 - "$TARGET_ENV" "$VPS_IP" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$INSTALL_ROOT" "$ADMIN_USER" "$SSH_KEY" "$DEFAULT_WRAP_CLAUDE" <<'PY'
+python3 - "$TARGET_ENV" "$VPS_IP" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$REPO_FOR_ENV" "$ADMIN_USER" "$SSH_KEY" "$DEFAULT_WRAP_CLAUDE" <<'PY'
 import os, shlex, sys, tempfile
 path, ip, loc, tz, repo, admin, key, default_wrap = sys.argv[1:9]
 updates = {
@@ -199,7 +205,15 @@ if " " in shell_cmd:
     shell_cmd = f'"{shell_cmd}"'
 txt = open(src, encoding="utf-8").read()
 txt = txt.replace("__FRONTIER_SHELL__", shell_cmd).replace("__HOME__", home_dir).replace("__CF_LOC__", loc)
-open(dst, "w", encoding="utf-8").write(txt)
+# Strip macOS-only keys & font when rendering Ghostty config on Linux
+linux_lines = []
+for ln in txt.splitlines():
+    s = ln.strip()
+    if s.startswith(("macos-", "font-family = Menlo", "keybind = super+")):
+        continue
+    linux_lines.append(ln)
+linux_lines.append("keybind = ctrl+shift+t=new_tab")
+open(dst, "w", encoding="utf-8").write("\n".join(linux_lines) + "\n")
 PY
 GHOSTTY_DST="$HOME/.config/ghostty/config"
 if [[ -f "$HOME/.frontier/configs/ghostty.config" ]] && ([[ ! -f "$GHOSTTY_DST" ]] || grep -q 'managed-by: frontier' "$GHOSTTY_DST" 2>/dev/null); then
@@ -290,16 +304,33 @@ RestartSec=2
 WantedBy=graphical-session.target default.target
 UNIT
 
-cat > "$UNIT_DIR/frontier-vps-link.service" <<UNIT
+cat > "$UNIT_DIR/frontier-cua-bridge.service" <<UNIT
 [Unit]
-Description=Frontier VPS Reverse Bridge & SOCKS5 Tunnel
-After=network-online.target frontier-mac-bridge.service
-Wants=frontier-mac-bridge.service
+Description=Frontier Filtered Local Computer Use MCP Bridge
+After=graphical-session.target
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
 Environment=PATH=${LAUNCH_PATH}
-ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o LogLevel=ERROR -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -R /run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock -D 127.0.0.1:${SOCKS_PORT} frontier-vps
+ExecStart=/usr/bin/python3 ${HOME}/.frontier/bin/cc-cua-bridge.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target default.target
+UNIT
+
+cat > "$UNIT_DIR/frontier-vps-link.service" <<UNIT
+[Unit]
+Description=Frontier VPS Reverse Bridges & SOCKS5 Tunnel
+After=network-online.target frontier-mac-bridge.service frontier-cua-bridge.service
+Wants=frontier-mac-bridge.service frontier-cua-bridge.service
+
+[Service]
+Type=simple
+Environment=PATH=${LAUNCH_PATH}
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o LogLevel=ERROR -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -R /run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock -R /run/user/${CLAUDE_UID}/cua-mcp.sock:${HOME}/.frontier/cua-mcp.sock -D 127.0.0.1:${SOCKS_PORT} frontier-vps
 Restart=always
 RestartSec=3
 
@@ -326,8 +357,8 @@ UNIT
 VPS_REACHABLE=0
 if (( DRY_RUN == 0 )) && command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
   systemctl --user daemon-reload
-  systemctl --user enable frontier-mac-bridge.service
-  systemctl --user restart frontier-mac-bridge.service
+  systemctl --user enable frontier-mac-bridge.service frontier-cua-bridge.service
+  systemctl --user restart frontier-mac-bridge.service frontier-cua-bridge.service
   if ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no frontier-vps true 2>/dev/null; then
     VPS_REACHABLE=1
     systemctl --user enable frontier-vps-link.service frontier-port-watcher.service
@@ -389,9 +420,11 @@ def strip_jsonc(text: str) -> str:
     return "".join(res)
 
 d = {}
+had_existing = False
 if os.path.exists(p):
     raw = open(p, encoding="utf-8").read()
     if raw.strip():
+        had_existing = True
         try:
             d = json.loads(raw)
         except Exception:
@@ -399,12 +432,16 @@ if os.path.exists(p):
                 d = json.loads(strip_jsonc(raw))
                 stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
                 shutil.copy2(p, f"{p}.bak.{stamp}")
+                had_existing = False
             except Exception:
                 print(f"WARNING: skipping non-JSON settings file {p} (left untouched)", file=sys.stderr)
                 sys.exit(0)
         if not isinstance(d, dict):
             print(f"WARNING: skipping non-object settings file {p} (left untouched)", file=sys.stderr)
             sys.exit(0)
+
+if had_existing and not os.path.exists(f"{p}.frontier-orig.bak"):
+    shutil.copy2(p, f"{p}.frontier-orig.bak")
 
 if not isinstance(d.get("remote.SSH.remotePlatform"), dict):
     d["remote.SSH.remotePlatform"] = {}

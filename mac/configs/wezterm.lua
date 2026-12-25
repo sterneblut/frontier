@@ -4,6 +4,8 @@ local wezterm = require("wezterm")
 local act = wezterm.action
 local config = wezterm.config_builder()
 local home = os.getenv("HOME") or ""
+local is_macos = (wezterm.target_triple or ""):find("apple%-darwin") ~= nil
+local mod_key = is_macos and "SUPER" or "CTRL|SHIFT"
 
 config.default_prog = { home .. "/.frontier/bin/frontier-shell" }
 
@@ -73,7 +75,7 @@ config.launch_menu = {
 }
 
 local function smart_paste(window, pane)
-  if is_vps_pane(pane) then
+  if is_macos and is_vps_pane(pane) then
     local ok, out, _ = wezterm.run_child_process({
       home .. "/.frontier/bin/cc-pasteboard",
       "--mode",
@@ -95,11 +97,11 @@ local function smart_paste(window, pane)
 end
 
 config.keys = {
-  { key = "v", mods = "SUPER", action = wezterm.action_callback(smart_paste) },
-  { key = "c", mods = "SUPER", action = act.CopyTo("Clipboard") },
-  { key = "t", mods = "SUPER", action = act.SpawnCommandInNewTab({ args = { home .. "/.frontier/bin/frontier-shell" } }) },
-  { key = "m", mods = "SUPER|SHIFT", action = act.SpawnCommandInNewTab({ args = { home .. "/.frontier/bin/frontier-shell", "--mosh" } }) },
-  { key = "t", mods = "SUPER|SHIFT", action = act.SpawnCommandInNewTab({ args = { os.getenv("SHELL") or "/bin/zsh", "-l" } }) },
+  { key = "v", mods = mod_key, action = wezterm.action_callback(smart_paste) },
+  { key = "c", mods = mod_key, action = act.CopyTo("Clipboard") },
+  { key = "t", mods = mod_key, action = act.SpawnCommandInNewTab({ args = { home .. "/.frontier/bin/frontier-shell" } }) },
+  { key = "m", mods = mod_key .. "|ALT", action = act.SpawnCommandInNewTab({ args = { home .. "/.frontier/bin/frontier-shell", "--mosh" } }) },
+  { key = "n", mods = mod_key, action = act.SpawnCommandInNewTab({ args = { os.getenv("SHELL") or (is_macos and "/bin/zsh" or "/bin/bash"), "-l" } }) },
   { key = "Enter", mods = "SHIFT", action = act.SendString("\x1b\r") },
 }
 

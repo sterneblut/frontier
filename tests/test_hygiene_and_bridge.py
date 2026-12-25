@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -1014,11 +1015,16 @@ EXPECTED_SETTINGS_SHA256=""
             (fdir / "bin" / "frontier-shell").chmod(0o755)
             (fdir / "shell" / "init.bash").write_text((REPO / "mac" / "shell" / "init.bash").read_text(encoding="utf-8"), encoding="utf-8")
 
+            fake_mut = fake_bin / "mutagen"
+            fake_mut.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_mut.chmod(0o755)
+
             env = {
                 **os.environ,
                 "HOME": str(td_p),
                 "PATH": f"{fake_bin}:{td_p / '.local' / 'bin'}:/usr/bin:/bin",
                 "FAKE_SSH_LOG": str(ssh_log),
+                "FRONTIER_NO_AUTOSYNC": "1",
             }
             # 1. Piped claude -p streams stdin to remote /usr/local/bin/claude
             p_pipe = subprocess.run(
@@ -1710,12 +1716,25 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertNotIn("SF Mono", (REPO / "mac" / "configs" / "wezterm.lua").read_text(encoding="utf-8"))
         self.assertNotIn("SF Mono", (REPO / "mac" / "configs" / "ghostty.config").read_text(encoding="utf-8"))
 
-        # 3. Frontier.app native contracts: HUD panel + ui.sock + dynamic Cmd+V + quarantine check, zero UserNotifications / osascript toast
+        # 3. Frontier.app Wave-6 native contracts: zero HUD pill, zero AVFoundation voice bloat, dynamic image Cmd+V,
+        #    self-explanatory menu (toggleCuaBridge, closeTmuxSession, nonBlockingTCPProbe), zero UserNotifications / osascript toast
         swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
         self.assertNotIn("import UserNotifications", swift_src)
+        self.assertNotIn("import AVFoundation", swift_src)
+        self.assertNotIn("FrontierHUDPanel", swift_src)
         self.assertNotIn("display notification", swift_src)
         self.assertNotIn("pollPasteboardForScreenshot", swift_src)
-        for required_sym in ("FrontierHUDPanel", "ui.sock", "isQuarantinedUnapproved", "openRemoteIDE", "menuNeedsUpdate", "handleDynamicCmdV"):
+        for required_sym in (
+            "ui.sock",
+            "isQuarantinedUnapproved",
+            "openRemoteIDE",
+            "menuNeedsUpdate",
+            "handleDynamicCmdV",
+            "isTargetTerminalFrontmost",
+            "toggleCuaBridge",
+            "closeTmuxSession",
+            "nonBlockingTCPProbe",
+        ):
             self.assertIn(required_sym, swift_src)
 
         # 3b. OpenSSH 10.2+ reverse Unix socket (-R mac-bridge.sock) requires both AllowTcpForwarding yes & AllowStreamLocalForwarding yes
@@ -1869,13 +1888,12 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIn("cmp -s", ipv6_lock)
         self.assertNotIn("$(cat \"$dropin_file\")", ipv6_lock)
 
-        # FrontierApp.swift Wave-4 visual & UX contracts: .image-only dynamic Cmd+V, 2-layer SF Symbol palette, HUD generation
+        # FrontierApp.swift Wave-6 visual & UX contracts: .image-only dynamic Cmd+V, zero HUD pill/AVFoundation, native menu bar
         swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
         self.assertIn("&& kind == .image", swift_src)
         self.assertNotIn("kind == .image || kind == .files", swift_src)
-        self.assertIn("private var generation: UInt64 = 0", swift_src)
-        self.assertIn("[.white, tint]", swift_src)
-        self.assertIn("[.white, color]", swift_src)
+        self.assertNotIn("FrontierHUDPanel", swift_src)
+        self.assertNotIn("import AVFoundation", swift_src)
 
     def test_audit_wave4_pty_wrap_split_passthrough_and_autosync_exclusions(self):
         import pty as _pty
@@ -2078,7 +2096,7 @@ EXPECTED_SETTINGS_SHA256=""
         swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
         self.assertIn("func isValidSessionName(", swift_src)
         self.assertIn("sc.value < 0x20 || sc.value == 0x7F", swift_src)
-        self.assertIn('args: ["--prewarm"]', swift_src)
+        self.assertNotIn('args: ["--prewarm"]', swift_src)
 
         watcher_src = (REPO / "mac" / "bin" / "cc-port-watcher.py").read_text(encoding="utf-8")
         self.assertIn(r're.fullmatch(r"[A-Za-z0-9_.-]{1,64}", s)', watcher_src)
@@ -2099,6 +2117,152 @@ EXPECTED_SETTINGS_SHA256=""
         prod_block = alert_src.split("else", 1)[0]
         self.assertIn('OWNER_FILE="/etc/architect-secrets/owner.json"', prod_block)
         self.assertNotIn("/home/claude/.architect/state/owner.json", prod_block)
+
+    def test_wave6_cua_bridge_port_attribution_safe_write_and_pinned_reconnect(self):
+        # 1. Dual-plane Computer Use client guardrail bridge self-test & policy assertions
+        p_cua = subprocess.run(
+            [sys.executable, str(REPO / "mac" / "bin" / "cc-cua-bridge.py"), "--self-test"],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(p_cua.returncode, 0, p_cua.stderr)
+        self.assertIn("CUA_BRIDGE_SELF_TEST_OK", p_cua.stdout)
+
+        cua_mod = load_mod("mac_cua_bridge_wave6", REPO / "mac" / "bin" / "cc-cua-bridge.py")
+        prev_en = os.environ.get("FRONTIER_CUA_ENABLED")
+        try:
+            os.environ["FRONTIER_CUA_ENABLED"] = "1"
+            self.assertIsNotNone(cua_mod.inspect_tool_call("click", {"app": "Claude.app", "x": 10, "y": 10}))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("browser_navigate", {"url": "https://claude.ai/login"}))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("type_text", {"app": "1Password", "text": "x"}))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("type_text", {"app": "Terminal", "text": "ls"}))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("bring_to_front", {"app": "Safari"}))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("click", {"app": "Safari", "delivery_mode": "foreground"}))
+            self.assertIsNone(cua_mod.inspect_tool_call("get_screen_size", {}))
+            self.assertIsNone(cua_mod.inspect_tool_call("click", {"app": "Safari", "delivery_mode": "background"}))
+            # Instant kill-switch blocks even read-only tools via cua_policy_flags + inspect_jsonrpc_message
+            os.environ["FRONTIER_CUA_ENABLED"] = "0"
+            enabled_flag, _, _ = cua_mod.cua_policy_flags(env_map={})
+            self.assertFalse(enabled_flag)
+            blocked_rpc = cua_mod.inspect_jsonrpc_message(
+                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "get_screen_size", "arguments": {}}},
+                enabled=enabled_flag,
+            )
+            self.assertIsNotNone(blocked_rpc)
+            self.assertTrue(blocked_rpc["result"]["isError"])
+        finally:
+            if prev_en is None:
+                os.environ.pop("FRONTIER_CUA_ENABLED", None)
+            else:
+                os.environ["FRONTIER_CUA_ENABLED"] = prev_en
+
+        # 2. cc-port-watcher.py /proc inode-to-comm filtering evicts internal claude-real/IDE/cua/probe sockets
+        watcher = load_mod("mac_port_watcher_wave6", REPO / "mac" / "bin" / "cc-port-watcher.py")
+        def _tcp_row(idx: int, port: int, uid: int, inode: str) -> str:
+            return f"  {idx}: 0100007F:{port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  {uid}        0 {inode} 1 00000000"
+
+        tcp_sample = "\n".join([
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+            _tcp_row(0, 39321, 1001, "10001"),  # claude-real OAuth callback
+            _tcp_row(1, 40111, 1001, "10002"),  # claude internal listener
+            _tcp_row(2, 45001, 1001, "10003"),  # IDE lockfile port
+            _tcp_row(3, 45002, 1001, "10004"),  # cua-driver
+            _tcp_row(4, 45003, 1001, "10005"),  # .vscode-server
+            _tcp_row(5, 45004, 1001, "10006"),  # frontier-auth-probe
+            _tcp_row(6, 45005, 1001, "10007"),  # Chromium CDP --remote-debugging-port
+            _tcp_row(7, 3000, 1001, "20001"),   # Real user dev server (node)
+            _tcp_row(8, 8000, 1001, "20002"),   # Real user dev server (python3)
+        ])
+        owners = {
+            "10001": ("claude-real", "/usr/local/lib/frontier/claude-real", "claude-real"),
+            "10002": ("claude", "/usr/local/bin/claude", "claude"),
+            "10003": ("node", "/usr/bin/node", "node ide-helper"),
+            "10004": ("cua-driver", "/opt/frontier/cua-driver/cua-driver", "cua-driver mcp"),
+            "10005": ("node", "/home/claude/.vscode-server/bin/node", "node server"),
+            "10006": ("python3", "/usr/bin/python3", "python3 - 45004 frontier-auth-probe"),
+            "10007": ("python3", "/usr/bin/python3", "chrome --remote-debugging-port=45005"),
+            "20001": ("node", "/usr/bin/node", "node vite --port 3000"),
+            "20002": ("python3", "/usr/bin/python3", "python3 -m http.server 8000"),
+        }
+        filtered = watcher.filter_proc_ports_with_owners(tcp_sample, "", 1001, owners, ide_ports={45001})
+        self.assertEqual(filtered, {3000: "node", 8000: "python3"})
+
+        # 3. cc-safe-write.py FIFO non-blocking replacement & --unlink mode with O_NOFOLLOW
+        safe_write = REPO / "iac" / "configs" / "cc-safe-write.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            src_f = td_p / "src.json"
+            src_f.write_text('{"wave": 6}\n', encoding="utf-8")
+            fake_home = td_p / "fake-home"
+            (fake_home / ".claude").mkdir(parents=True)
+            fifo_path = fake_home / ".claude" / "settings.json"
+            os.mkfifo(str(fifo_path))
+            uid_gid = f"{os.getuid()}:{os.getgid()}"
+            # 3. cc-safe-write.py FIFO non-blocking fail-closed refusal + regular write & --unlink with O_NOFOLLOW
+            p_fifo = subprocess.run(
+                [sys.executable, "-I", str(safe_write), str(src_f), str(fake_home), ".claude/settings.json", "644", uid_gid],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertNotEqual(p_fifo.returncode, 0)
+            self.assertIn("non-regular entry", p_fifo.stderr)
+            fifo_path.unlink()
+
+            # Regular file install + --unlink
+            p_reg = subprocess.run(
+                [sys.executable, "-I", str(safe_write), str(src_f), str(fake_home), ".claude/settings.json", "644", uid_gid],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(p_reg.returncode, 0, p_reg.stderr)
+            self.assertEqual(fifo_path.read_text(encoding="utf-8"), '{"wave": 6}\n')
+
+            # --unlink removes regular file safely
+            p_un = subprocess.run(
+                [sys.executable, "-I", str(safe_write), "--unlink", str(fake_home), ".claude/settings.json"],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(p_un.returncode, 0, p_un.stderr)
+            self.assertFalse(fifo_path.exists())
+
+            # --unlink refuses symlinked parent directory
+            victim = td_p / "victim"
+            victim.mkdir()
+            (victim / "keep.json").write_text("safe", encoding="utf-8")
+            sym_home = td_p / "sym-home"
+            sym_home.mkdir()
+            (sym_home / ".architect").symlink_to(victim)
+            p_sym_un = subprocess.run(
+                [sys.executable, "-I", str(safe_write), "--unlink", str(sym_home), ".architect/keep.json"],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertNotEqual(p_sym_un.returncode, 0)
+            self.assertTrue((victim / "keep.json").exists())
+
+        # 4. frontier-shell pinned reconnect, flock serialization, and bin/frontier off order
+        fshell_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        for needle in ("PINNED_TGT", "FIRST_REMOTE_CMD", "REATTACH_REMOTE_CMD", "attach-session -d", "reconnect.lock", "mutagen_daemon_live", "stdin=subprocess.DEVNULL"):
+            self.assertIn(needle, fshell_src)
+
+        fcli_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
+        self.assertIn("com.frontier.cua-bridge", fcli_src)
+        off_section = fcli_src.split("\n  off)\n", 1)[1].split("\n    ;;", 1)[0]
+        off_loop = next(ln for ln in off_section.splitlines() if "for label in" in ln)
+        self.assertLess(off_loop.index("com.frontier.vps-link"), off_loop.index("com.frontier.menubar"))
+        self.assertLess(off_loop.index("com.frontier.cua-bridge"), off_loop.index("com.frontier.menubar"))
+
+        # 5. cc-mac-bridge.py blocks RFC1918/private wildcard DNS tricks
+        os.environ["CC_BRIDGE_DRY_RUN"] = "1"
+        self.assertTrue(bridge.resolves_to_local_or_private("10.0.0.1.nip.io", 80))
+        self.assertTrue(bridge.resolves_to_local_or_private("192.168.1.1.sslip.io", 443))
+        self.assertFalse(bridge.handle_payload({"action": "open_url", "url": "http://10.0.0.1.nip.io/admin"})["ok"])
 
 
 if __name__ == "__main__":

@@ -68,11 +68,14 @@ main() {
   chmod 700 "$DIR"
 
   # 1. Stage runtime copy in ~/.frontier/app (atomic swap preserving state in ~/.frontier/)
+  SOURCE_GIT_REPO=""
   if [ -n "$SOURCE_DIR" ]; then
     [ -d "$SOURCE_DIR" ] || die "Install source directory not found: $SOURCE_DIR"
+    [ -d "$SOURCE_DIR/.git" ] && SOURCE_GIT_REPO="$SOURCE_DIR"
     stage_from_dir "$SOURCE_DIR" "$APP"
   elif [ -f "$(dirname "$0")/frontier" ] && [ -f "$(dirname "$0")/../iac/bootstrap-vps.sh" ]; then
     LOCAL_REPO="$(cd "$(dirname "$0")/.." && pwd)"
+    [ -d "$LOCAL_REPO/.git" ] && SOURCE_GIT_REPO="$LOCAL_REPO"
     stage_from_dir "$LOCAL_REPO" "$APP"
   else
     command -v git >/dev/null 2>&1 || die "git is required to download Frontier"
@@ -117,15 +120,15 @@ main() {
   if [ "$CLIENT_ONLY" -eq 1 ]; then
     if [ "$OS" = "Darwin" ]; then
       if [ "$NO_SHELL_RC" -eq 1 ]; then
-        "$APP/mac/setup-mac.sh" --no-shell-rc "$@"
+        FRONTIER_SOURCE_GIT_REPO="$SOURCE_GIT_REPO" "$APP/mac/setup-mac.sh" --no-shell-rc "$@"
       else
-        "$APP/mac/setup-mac.sh" "$@"
+        FRONTIER_SOURCE_GIT_REPO="$SOURCE_GIT_REPO" "$APP/mac/setup-mac.sh" "$@"
       fi
     else
       if [ "$NO_SHELL_RC" -eq 1 ]; then
-        "$APP/linux/setup-linux-client.sh" --no-shell-rc "$@"
+        FRONTIER_SOURCE_GIT_REPO="$SOURCE_GIT_REPO" "$APP/linux/setup-linux-client.sh" --no-shell-rc "$@"
       else
-        "$APP/linux/setup-linux-client.sh" "$@"
+        FRONTIER_SOURCE_GIT_REPO="$SOURCE_GIT_REPO" "$APP/linux/setup-linux-client.sh" "$@"
       fi
     fi
     return 0
@@ -140,12 +143,12 @@ main() {
 
   if [ "$CONNECT_ARGS" = "yes" ]; then
     if [ -r /dev/tty ] && (: </dev/tty) 2>/dev/null && [ ! -t 0 ]; then
-      FRONTIER_NO_SHELL_RC="$NO_SHELL_RC" "$APP/bin/frontier" connect "$@" </dev/tty
+      FRONTIER_SOURCE_GIT_REPO="$SOURCE_GIT_REPO" FRONTIER_NO_SHELL_RC="$NO_SHELL_RC" "$APP/bin/frontier" connect "$@" </dev/tty
     else
-      FRONTIER_NO_SHELL_RC="$NO_SHELL_RC" "$APP/bin/frontier" connect "$@"
+      FRONTIER_SOURCE_GIT_REPO="$SOURCE_GIT_REPO" FRONTIER_NO_SHELL_RC="$NO_SHELL_RC" "$APP/bin/frontier" connect "$@"
     fi
   elif [ "$CONNECT_ARGS" = "tty" ]; then
-    FRONTIER_NO_SHELL_RC="$NO_SHELL_RC" "$APP/bin/frontier" connect </dev/tty
+    FRONTIER_SOURCE_GIT_REPO="$SOURCE_GIT_REPO" FRONTIER_NO_SHELL_RC="$NO_SHELL_RC" "$APP/bin/frontier" connect </dev/tty
   else
     printf 'Frontier installed to %s. Run: frontier connect <vps_ip>\n' "$APP"
   fi

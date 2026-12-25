@@ -285,7 +285,13 @@ def write_all(fd: int, data: bytes) -> None:
             n = os.write(fd, view)
             view = view[n:]
         except OSError as exc:
-            if exc.errno in (errno.EINTR, errno.EAGAIN):
+            if exc.errno == errno.EINTR:
+                continue
+            if exc.errno == errno.EAGAIN:
+                try:
+                    select.select([], [fd], [], 0.1)
+                except OSError:
+                    pass
                 continue
             return
 
@@ -345,15 +351,19 @@ def handle_ctrl_v(enqueue: Callable[[bytes], None], master_fd: int | None = None
         except Exception:
             uri_raw = ""
         from urllib.parse import unquote, urlparse
-        cands: list[Path] = []
+        raw_paths: list[str] = []
         for ln in uri_raw.splitlines():
             s = ln.strip()
             if s.startswith("file://"):
-                p = Path(unquote(urlparse(s).path))
-                if p.is_file() and not p.is_symlink():
-                    cands.append(p)
-        if cands:
-            pushed = push_dropped_files(cands)
+                parsed = urlparse(s)
+                if parsed.hostname not in (None, "", "localhost"):
+                    continue
+                p_str = unquote(parsed.path)
+                if p_str:
+                    raw_paths.append(shlex.quote(p_str))
+        valid_files = classify_dropped_files(" ".join(raw_paths[:20])) if raw_paths else None
+        if valid_files:
+            pushed = push_dropped_files(valid_files, master_fd=master_fd)
             if pushed:
                 enqueue(BRACKET_START + (" ".join(pushed) + " ").encode("utf-8") + BRACKET_END)
                 return
@@ -363,10 +373,7 @@ def handle_ctrl_v(enqueue: Callable[[bytes], None], master_fd: int | None = None
     if img_idx is not None and (text_idx is None or img_idx < text_idx):
         clip_bin = resolve_helper("cc-push-clip-image")
         if clip_bin:
-            try:
-                subprocess.run([clip_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            except Exception:
-                pass
+            run_helper_draining_pty([clip_bin], timeout_s=15.0, master_fd=master_fd)
     enqueue(b"\x16")
 
 
@@ -612,6 +619,18 @@ def run_pty(cmd: list[str]) -> int:
                         except OSError:
                             pass
                     elif os.WIFEXITED(wstatus) or os.WIFSIGNALED(wstatus):
+                        # Drain any remaining buffered child output before leaving the PTY loop
+                        for _ in range(32):
+                            try:
+                                rr, _, _ = select.select([master_fd], [], [], 0.02)
+                                if not rr:
+                                    break
+                                tail_data = os.read(master_fd, 65536)
+                                if not tail_data:
+                                    break
+                                write_all(1, tail_data)
+                            except OSError:
+                                break
                         child_status = wstatus
                         break
             except ChildProcessError:

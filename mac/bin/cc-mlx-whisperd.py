@@ -12,9 +12,11 @@ import glob
 import json
 import os
 import queue
+import select
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -22,7 +24,7 @@ from pathlib import Path
 
 FRONTIER_DIR = Path.home() / ".frontier"
 SOCK_PATH = Path(os.environ.get("FRONTIER_MLX_SOCK") or (FRONTIER_DIR / "whisper.sock"))
-LOCK_PATH = FRONTIER_DIR / "whisper.lock"
+LOCK_PATH = SOCK_PATH.with_suffix(".lock")
 IDLE_TTL_S = max(30, int(os.environ.get("FRONTIER_MLX_IDLE_TTL") or "600"))
 
 
@@ -55,6 +57,13 @@ def find_mlx_python() -> str | None:
     return None
 
 
+def _has_valid_snapshot(model_dir: Path) -> bool:
+    snaps = model_dir / "snapshots"
+    if not snaps.is_dir():
+        return False
+    return any((p / "config.json").is_file() for p in snaps.iterdir() if p.is_dir())
+
+
 def discover_cached_model() -> str | None:
     explicit = (os.environ.get("FRONTIER_MLX_MODEL") or "").strip()
     if explicit:
@@ -66,12 +75,53 @@ def discover_cached_model() -> str | None:
         "models--mlx-community--whisper-large-v3-turbo",
         "models--mlx-community--whisper-large-v3-mlx",
     ):
-        if (hf_hub / preferred).is_dir():
+        cand = hf_hub / preferred
+        if cand.is_dir() and _has_valid_snapshot(cand):
             return preferred[len("models--") :].replace("--", "/", 1)
     for d in sorted(hf_hub.glob("models--mlx-community--whisper-*")):
-        if d.is_dir():
+        if d.is_dir() and _has_valid_snapshot(d):
             return d.name[len("models--") :].replace("--", "/", 1)
     return None
+
+
+def decode_local_audio(audio_path: str):
+    """Safely decode a verified local audio file via ffmpeg -protocol_whitelist file into 16kHz float32 PCM."""
+    real_path = os.path.realpath(audio_path)
+    if not os.path.isabs(real_path) or not os.path.isfile(real_path) or os.path.getsize(real_path) == 0:
+        raise ValueError("missing or empty audio file")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        import numpy as np
+
+        res = subprocess.run(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                real_path,
+                "-f",
+                "s16le",
+                "-ac",
+                "1",
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                "16000",
+                "-",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        )
+        if res.returncode != 0:
+            raise ValueError("failed to decode local audio file")
+        return np.frombuffer(res.stdout, np.int16).flatten().astype(np.float32) / 32768.0
+    if Path(real_path).suffix.lower() not in (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac", ".opus"):
+        raise ValueError("unsupported audio extension without ffmpeg")
+    return real_path
 
 
 def ensure_mlx_runtime() -> None:
@@ -96,8 +146,9 @@ def run_daemon() -> int:
     if not model_repo:
         return 1
 
-    FRONTIER_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(FRONTIER_DIR, 0o700)
+    SOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if SOCK_PATH.parent.resolve() == FRONTIER_DIR.resolve():
+        os.chmod(SOCK_PATH.parent, 0o700)
     lock_fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -105,9 +156,21 @@ def run_daemon() -> int:
         os.close(lock_fd)
         return 0
 
-    import mlx.core as mx
-    import mlx_whisper
-    transcribe_mod = sys.modules["mlx_whisper.transcribe"]
+    # Bind whisper.sock BEFORE heavy mlx_whisper import & weight load so callers see --ping immediately
+    # and never spawn a second 6 GB instance while weights are warming up.
+    try:
+        SOCK_PATH.unlink()
+    except FileNotFoundError:
+        pass
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(str(SOCK_PATH))
+    finally:
+        os.umask(old_umask)
+    os.chmod(SOCK_PATH, 0o600)
+    srv.listen(8)
 
     # MLX binds Metal streams per thread: run BOTH model prewarm AND all transcribe() calls
     # on ONE dedicated GPU worker thread so Stream(gpu, N) stays consistent.
@@ -116,10 +179,16 @@ def run_daemon() -> int:
 
     def mlx_worker() -> None:
         try:
+            import mlx.core as mx
+            import mlx_whisper
+            transcribe_mod = sys.modules["mlx_whisper.transcribe"]
             transcribe_mod.ModelHolder.get_model(model_repo, mx.float16)
             state["loaded"] = True
         except Exception as exc:
             state["error"] = str(exc)
+            mx = None
+            mlx_whisper = None
+            transcribe_mod = None
 
         while True:
             job = work_q.get()
@@ -128,11 +197,16 @@ def run_daemon() -> int:
             audio, lang, result_box, done_ev = job
             t0 = time.monotonic()
             try:
+                if mlx_whisper is None:
+                    import mlx.core as mx
+                    import mlx_whisper
+                    transcribe_mod = sys.modules["mlx_whisper.transcribe"]
                 if not state["loaded"]:
                     transcribe_mod.ModelHolder.get_model(model_repo, mx.float16)
                     state["loaded"] = True
+                audio_input = decode_local_audio(audio)
                 out = mlx_whisper.transcribe(
-                    audio,
+                    audio_input,
                     path_or_hf_repo=model_repo,
                     language=lang,
                     verbose=False,
@@ -152,21 +226,6 @@ def run_daemon() -> int:
     worker = threading.Thread(target=mlx_worker, daemon=True)
     worker.start()
 
-    try:
-        SOCK_PATH.unlink()
-    except FileNotFoundError:
-        pass
-
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    old_umask = os.umask(0o177)
-    try:
-        srv.bind(str(SOCK_PATH))
-    finally:
-        os.umask(old_umask)
-    os.chmod(SOCK_PATH, 0o600)
-    srv.listen(8)
-    srv.settimeout(15.0)
-
     stop_flag = False
     last_active = time.monotonic()
 
@@ -180,11 +239,15 @@ def run_daemon() -> int:
     try:
         while not stop_flag:
             try:
-                conn, _ = srv.accept()
-            except socket.timeout:
+                ready, _, _ = select.select([srv], [], [], 0.5)
+            except OSError:
+                break
+            if not ready:
                 if time.monotonic() - last_active >= IDLE_TTL_S:
                     break
                 continue
+            try:
+                conn, _ = srv.accept()
             except OSError:
                 break
 

@@ -96,12 +96,21 @@ export function fireReturn() {
 }
 
 export function startPresenceWatch() {
+  let inFlight = false;
   setInterval(async () => {
-    const idle = await idleSeconds();
-    if (idle >= AWAY_AFTER_S) wasAway = true;
-    else if (wasAway && idle < 20) {
-      wasAway = false;
-      fireReturn();
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      const idle = await idleSeconds();
+      if (idle >= AWAY_AFTER_S) wasAway = true;
+      else if (wasAway && idle < 20) {
+        wasAway = false;
+        fireReturn();
+      }
+    } catch {
+      // transient tmux probe failure; retry on next tick
+    } finally {
+      inFlight = false;
     }
   }, 5000);
 }

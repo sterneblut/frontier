@@ -16,6 +16,7 @@ AUDIO_FILE=""
 PASTE_TMUX=1
 PREWARM_ONLY=0
 TMP_DIR=""
+MLX_OUT_DIR=""
 REC_PID=""
 
 find_mlx_helper() {
@@ -50,6 +51,9 @@ cleanup() {
   fi
   if [[ -n "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR"
+  fi
+  if [[ -n "$MLX_OUT_DIR" ]]; then
+    rm -rf "$MLX_OUT_DIR"
   fi
 }
 trap cleanup EXIT
@@ -121,11 +125,28 @@ transcribe_local_mlx() {
   [[ "$(uname -s)" == "Darwin" ]] || return 1
   local helper
   helper="$(find_mlx_helper || true)"
-  if [[ -n "$helper" ]] && python3 "$helper" --ping >/dev/null 2>&1; then
-    local warm_out=""
-    if warm_out="$(python3 "$helper" --transcribe "$AUDIO_FILE" "$LANG_CODE" 2>/dev/null)" && [[ -n "$warm_out" ]]; then
-      printf '%s\n' "$warm_out"
-      return 0
+  if [[ -n "$helper" ]]; then
+    # If the warm daemon is already starting up (whisper.lock held), wait briefly instead of
+    # double-loading 6 GB of weights in a separate cold CLI process.
+    local daemon_ready=0
+    if python3 "$helper" --ping >/dev/null 2>&1; then
+      daemon_ready=1
+    elif [[ -f "$HOME/.frontier/whisper.lock" ]]; then
+      for _ in 1 2 3 4 5 6 7 8; do
+        sleep 0.4
+        if python3 "$helper" --ping >/dev/null 2>&1; then
+          daemon_ready=1
+          break
+        fi
+      done
+    fi
+    if (( daemon_ready == 1 )); then
+      local warm_out="" warm_rc=0
+      warm_out="$(python3 "$helper" --transcribe "$AUDIO_FILE" "$LANG_CODE" 2>/dev/null)" || warm_rc=$?
+      if (( warm_rc == 0 )); then
+        printf '%s\n' "$warm_out"
+        return 0
+      fi
     fi
   fi
   local mlx_bin=""
@@ -167,28 +188,29 @@ transcribe_local_mlx() {
   fi
   [[ -n "$mlx_repo" ]] || return 1
 
-  local out_dir
-  out_dir="$(mktemp -d "${TMPDIR:-/tmp}/frontier-mlx.XXXXXX")"
+  MLX_OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frontier-mlx.XXXXXX")"
   local lang_args=()
   [[ -n "$LANG_CODE" ]] && lang_args=(--language "$LANG_CODE")
   local rc=0
   HF_HUB_OFFLINE=1 "$mlx_bin" "$AUDIO_FILE" \
     --model "$mlx_repo" \
-    --output-dir "$out_dir" \
+    --output-dir "$MLX_OUT_DIR" \
     --output-format txt \
     "${lang_args[@]+"${lang_args[@]}"}" >/dev/null 2>&1 || rc=$?
   local txt_file=""
   if (( rc == 0 )); then
-    for f in "$out_dir"/*.txt; do
+    for f in "$MLX_OUT_DIR"/*.txt; do
       [[ -f "$f" ]] && { txt_file="$f"; break; }
     done
   fi
   if [[ -n "$txt_file" ]]; then
     cat "$txt_file"
-    rm -rf "$out_dir"
+    rm -rf "$MLX_OUT_DIR"
+    MLX_OUT_DIR=""
     return 0
   fi
-  rm -rf "$out_dir"
+  rm -rf "$MLX_OUT_DIR"
+  MLX_OUT_DIR=""
   return 1
 }
 
@@ -199,7 +221,7 @@ if ! RAW_TEXT="$(transcribe_local_mlx)"; then
     REMOTE_ARGS="--language ${LANG_CODE} --stdout -"
   fi
   RAW_TEXT=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" \
-    "HF_HUB_OFFLINE=1 /usr/local/bin/cc-whisper ${REMOTE_ARGS}" < "$AUDIO_FILE")
+    "timeout 60 env HF_HUB_OFFLINE=1 /usr/local/bin/cc-whisper ${REMOTE_ARGS}" < "$AUDIO_FILE")
 fi
 
 # Convert line breaks/tabs to spaces before stripping remaining control / ESC bytes (`\x1b[201~`)

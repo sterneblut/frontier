@@ -3,13 +3,15 @@
 # Usage: ./mac/setup-mac.sh [--no-shell-rc] <vps_ip> [cf_country_code] [iana_timezone]
 set -euo pipefail
 
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+DRY_RUN=0
 NO_SHELL_RC="${FRONTIER_NO_SHELL_RC:-0}"
 while (( $# > 0 )); do
   case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
     --no-shell-rc) NO_SHELL_RC=1; shift ;;
     *) break ;;
   esac
@@ -19,21 +21,25 @@ done
 # (Desktop/Documents/Downloads), stage a durable copy in ~/.frontier/app while keeping
 # FRONTIER_REPO_PATH pointing at the source git checkout if one exists.
 INSTALL_ROOT="$REPO_ROOT"
-case "$REPO_ROOT" in
-  "$HOME/.claude/plugins/cache/"*|"$HOME/Desktop/"*|"$HOME/Documents/"*|"$HOME/Downloads/"*)
-    mkdir -p "$HOME/.frontier" && chmod 700 "$HOME/.frontier"
-    TMP_APP="$(mktemp -d "$HOME/.frontier/.app-stage.XXXXXX")"
-    rsync -a --delete --exclude '.git' --exclude 'node_modules' --exclude '__pycache__' --exclude '.DS_Store' --exclude 'mac/bin/cc-pasteboard' \
-      "$REPO_ROOT/" "$TMP_APP/"
-    rm -rf "$HOME/.frontier/app.old"
-    [[ -d "$HOME/.frontier/app" ]] && mv "$HOME/.frontier/app" "$HOME/.frontier/app.old"
-    mv "$TMP_APP" "$HOME/.frontier/app"
-    rm -rf "$HOME/.frontier/app.old"
-    INSTALL_ROOT="$HOME/.frontier/app"
-    ;;
-esac
+if (( DRY_RUN == 0 )); then
+  case "$REPO_ROOT" in
+    "$HOME/.claude/plugins/cache/"*|"$HOME/Desktop/"*|"$HOME/Documents/"*|"$HOME/Downloads/"*)
+      mkdir -p "$HOME/.frontier" && chmod 700 "$HOME/.frontier"
+      TMP_APP="$(mktemp -d "$HOME/.frontier/.app-stage.XXXXXX")"
+      rsync -a --delete --exclude '.git' --exclude 'node_modules' --exclude '__pycache__' --exclude '.DS_Store' --exclude 'mac/bin/cc-pasteboard' \
+        "$REPO_ROOT/" "$TMP_APP/"
+      rm -rf "$HOME/.frontier/app.old"
+      [[ -d "$HOME/.frontier/app" ]] && mv "$HOME/.frontier/app" "$HOME/.frontier/app.old"
+      mv "$TMP_APP" "$HOME/.frontier/app"
+      rm -rf "$HOME/.frontier/app.old"
+      INSTALL_ROOT="$HOME/.frontier/app"
+      ;;
+  esac
+fi
 REPO_FOR_ENV="$INSTALL_ROOT"
-if [[ -d "$REPO_ROOT/.git" ]]; then
+if [[ -n "${FRONTIER_SOURCE_GIT_REPO:-}" && -d "${FRONTIER_SOURCE_GIT_REPO}/.git" ]]; then
+  REPO_FOR_ENV="$FRONTIER_SOURCE_GIT_REPO"
+elif [[ -d "$REPO_ROOT/.git" ]]; then
   REPO_FOR_ENV="$REPO_ROOT"
 fi
 
@@ -52,11 +58,16 @@ ADMIN_USER="${CLI_ADMIN_USER:-${FRONTIER_ADMIN_USER:-ubuntu}}"
 SSH_KEY="${CLI_SSH_KEY:-${FRONTIER_SSH_KEY:-$HOME/.ssh/id_ed25519_frontier_vps}}"
 
 if [[ -z "$VPS_IP" ]]; then
-  echo "Usage: $0 <vps_ip> [cf_country_code] [iana_timezone]" >&2
+  echo "Usage: $0 [--dry-run] [--no-shell-rc] <vps_ip> [cf_country_code] [iana_timezone]" >&2
   exit 2
 fi
 [[ "$VPS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid IPv4: $VPS_IP" >&2; exit 2; }
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid admin user: $ADMIN_USER" >&2; exit 2; }
+
+if (( DRY_RUN == 1 )); then
+  echo "MAC_SETUP_DRY_RUN_OK (TARGET=${VPS_IP}/${EXPECTED_CF_LOC}/${EXPECTED_TZ}, ADMIN=${ADMIN_USER}, REPO=${REPO_FOR_ENV})"
+  exit 0
+fi
 
 command -v swiftc >/dev/null 2>&1 || {
   echo "ERROR: Xcode Command Line Tools (swiftc) not found. Install with: xcode-select --install" >&2
@@ -83,7 +94,7 @@ install -m 755 "$INSTALL_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
 "$INSTALL_ROOT/bin/frontier" completion bash > "$HOME/.frontier/completions/frontier.bash" 2>/dev/null || true
 install -m 644 "$INSTALL_ROOT/mac/shell/init.zsh" "$HOME/.frontier/shell/init.zsh"
 install -m 644 "$INSTALL_ROOT/mac/shell/init.bash" "$HOME/.frontier/shell/init.bash"
-for f in frontier-shell cc-pty-wrap.py cc-auth-browser cc-dictate cc-mlx-whisperd.py cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
+for f in frontier-shell cc-pty-wrap.py cc-auth-browser cc-dictate cc-mlx-whisperd.py cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
 done
@@ -305,7 +316,30 @@ cat > "$BRIDGE_PLIST" <<PLIST
 </dict></plist>
 PLIST
 
-# 6. LaunchAgent 2: Direct-SSH reverse bridge + SOCKS5 127.0.0.1:10880
+# 5b. LaunchAgent 1b: Filtered local Computer Use MCP bridge (`~/.frontier/cua-mcp.sock`)
+CUA_BRIDGE_PLIST="$HOME/Library/LaunchAgents/com.frontier.cua-bridge.plist"
+cat > "$CUA_BRIDGE_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.frontier.cua-bridge</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string>
+    <string>${HOME}/.frontier/bin/cc-cua-bridge.py</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>${LAUNCH_PATH}</string>
+    <key>HOME</key><string>${HOME}</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>3</integer>
+  <key>StandardOutPath</key><string>${HOME}/.frontier/cua-bridge.out.log</string>
+  <key>StandardErrorPath</key><string>${HOME}/.frontier/cua-bridge.err.log</string>
+</dict></plist>
+PLIST
+
+# 6. LaunchAgent 2: Direct-SSH reverse bridges (mac-bridge + cua-mcp) + SOCKS5 127.0.0.1:10880
 LINK_PLIST="$HOME/Library/LaunchAgents/com.frontier.vps-link.plist"
 cat > "$LINK_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -324,6 +358,7 @@ cat > "$LINK_PLIST" <<PLIST
     <string>-o</string><string>ServerAliveCountMax=3</string>
     <string>-o</string><string>ExitOnForwardFailure=yes</string>
     <string>-R</string><string>/run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock</string>
+    <string>-R</string><string>/run/user/${CLAUDE_UID}/cua-mcp.sock:${HOME}/.frontier/cua-mcp.sock</string>
     <string>-D</string><string>127.0.0.1:${SOCKS_PORT}</string>
     <string>frontier-vps</string>
   </array>
@@ -386,6 +421,8 @@ PLIST
 
 launchctl bootout "$DOMAIN/com.frontier.mac-bridge" 2>/dev/null || true
 launchctl bootstrap "$DOMAIN" "$BRIDGE_PLIST"
+launchctl bootout "$DOMAIN/com.frontier.cua-bridge" 2>/dev/null || true
+launchctl bootstrap "$DOMAIN" "$CUA_BRIDGE_PLIST"
 
 VPS_REACHABLE=0
 if ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no frontier-vps true 2>/dev/null; then
@@ -463,9 +500,11 @@ def strip_jsonc(text: str) -> str:
     return "".join(res)
 
 d = {}
+had_existing = False
 if os.path.exists(p):
     raw = open(p, encoding="utf-8").read()
     if raw.strip():
+        had_existing = True
         try:
             d = json.loads(raw)
         except Exception:
@@ -473,12 +512,16 @@ if os.path.exists(p):
                 d = json.loads(strip_jsonc(raw))
                 stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
                 shutil.copy2(p, f"{p}.bak.{stamp}")
+                had_existing = False
             except Exception:
                 print(f"WARNING: skipping non-JSON settings file {p} (left untouched)", file=sys.stderr)
                 sys.exit(0)
         if not isinstance(d, dict):
             print(f"WARNING: skipping non-object settings file {p} (left untouched)", file=sys.stderr)
             sys.exit(0)
+
+if had_existing and not os.path.exists(f"{p}.frontier-orig.bak"):
+    shutil.copy2(p, f"{p}.frontier-orig.bak")
 
 if not isinstance(d.get("remote.SSH.remotePlatform"), dict):
     d["remote.SSH.remotePlatform"] = {}

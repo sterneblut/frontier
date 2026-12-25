@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """VPS status probe and automatic localhost dev-port forwarder (`cc-port-watcher.py`).
 
-Runs one lightweight SSH probe every 4 seconds over the warm ControlMaster to:
-  1) discover TCP dev ports listening on IPv4 (127.0.0.1/0.0.0.0) or dual-stack IPv6
-     (:: / ::ffff:127.0.0.1 when bindv6only=0) under `claude` on the VPS and forward them
-     to client `127.0.0.1:<port>` via `ssh -O forward` / `ssh -O cancel`
-     (evicting phantom forwards if ControlMaster restarted and skipping protected/busy ports);
-  2) collect root-verified `/run/cc-hygiene/preflight.ok` state, active `tmux` sessions,
-     Architect/tg-proxy systemd states, VPS disk free GiB, load, Mutagen status/conflicts, and RTT;
+Runs one lightweight SSH probe every 2 seconds over the warm ControlMaster to:
+  1) discover real user TCP dev servers listening on IPv4 (127.0.0.1/0.0.0.0) or dual-stack IPv6
+     under `claude` on the VPS, attributing each listening socket inode via `/proc/<pid>/fd/*`
+     so internal Claude Code sockets (OAuth callback `:39321`, `--ide` lockfile servers,
+     `cua-driver`, VS Code/Cursor server, Chromium CDP, `sshd`, `mutagen-agent`) are NEVER
+     mirrored onto the client or exposed to LAN QR previews;
+  2) collect root-verified `/run/cc-hygiene/preflight.ok` state, rich `tmux` session metadata
+     (name, attached state, cwd, active command), Architect/tg-proxy systemd states, VPS disk/load,
+     Mutagen status/conflicts (without ever auto-spawning a Mutagen daemon), CUA bridge state, and RTT;
   3) atomically write `~/.frontier/runtime-status.json` (`0600`) so `Frontier.app` and
      `frontier status` open immediately without spawning SSH on every click.
 """
@@ -18,6 +20,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -30,45 +33,141 @@ FRONTIER_DIR = Path.home() / ".frontier"
 PORTS_STATE_FILE = FRONTIER_DIR / "mirrored-ports.json"
 RUNTIME_STATUS_FILE = FRONTIER_DIR / "runtime-status.json"
 TARGET_ENV_FILE = FRONTIER_DIR / "target.env"
+CUA_SOCK_FILE = FRONTIER_DIR / "cua-mcp.sock"
 POLL_SEC = float(os.environ.get("CC_PORT_POLL_SEC") or "2.0")
 
 DEFAULT_PROTECTED_PORTS = {9222, 9229, 10880, 47300, 47301}
 IPV4_BIND_HEX = ("0100007F", "00000000")
-# Only :: (dual-stack when bindv6only=0) and ::ffff:127.0.0.1 accept IPv4 127.0.0.1 connections
 IPV6_DUAL_BIND_HEX = (
     "00000000000000000000000000000000",
     "0000000000000000FFFF00000100007F",
 )
 
+INTERNAL_PORT_COMMS = {
+    "claude",
+    "claude-real",
+    "cua-driver",
+    "cc-cua-mcp",
+    "sshd",
+    "sshd-session",
+    "mutagen-agent",
+    "xvfb",
+    "openbox",
+    "dbus-daemon",
+    "at-spi-bus-laun",
+    "at-spi2-registr",
+    "chrome",
+    "chromium",
+    "headless_shell",
+    "lightpanda",
+}
+
 REMOTE_PROBE_PY = r"""
-import json, os, shutil, subprocess, time
+import glob, json, os, shutil, subprocess, time
 
 uid = os.getuid()
-v4_ports = set()
-v6_ports = set()
+INTERNAL_COMMS = {
+    "claude", "claude-real", "cua-driver", "cc-cua-mcp",
+    "sshd", "sshd-session", "mutagen-agent",
+    "xvfb", "openbox", "dbus-daemon", "at-spi-bus-laun", "at-spi2-registr",
+    "chrome", "chromium", "headless_shell", "lightpanda",
+}
 
-def scan_proc(path, allowed_hex, dest):
+# Collect IDE lockfile ports (~/.claude/ide/<port>.lock)
+ide_ports = set()
+for lf in glob.glob(os.path.expanduser("~/.claude/ide/*.lock")):
+    base = os.path.basename(lf)[:-5]
+    if base.isdigit():
+        ide_ports.add(int(base))
+
+# Map listening socket inodes -> (comm, exe, cmdline) & count claude processes in one /proc pass
+inode_owners = {}
+claude_procs = 0
+try:
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pdir = f"/proc/{entry}"
+        try:
+            st = os.stat(pdir)
+            if st.st_uid != uid:
+                continue
+            comm = open(f"{pdir}/comm", encoding="utf-8", errors="ignore").read().strip()
+            if comm in ("claude", "claude-real"):
+                claude_procs += 1
+            try:
+                exe = os.readlink(f"{pdir}/exe")
+            except OSError:
+                exe = ""
+            try:
+                cmdline = open(f"{pdir}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "ignore")
+            except OSError:
+                cmdline = ""
+            fd_dir = f"{pdir}/fd"
+            try:
+                for fd_name in os.listdir(fd_dir):
+                    try:
+                        link = os.readlink(f"{fd_dir}/{fd_name}")
+                    except OSError:
+                        continue
+                    if link.startswith("socket:[") and link.endswith("]"):
+                        inode = link[8:-1]
+                        if inode not in inode_owners:
+                            inode_owners[inode] = (comm, exe, cmdline)
+            except OSError:
+                pass
+        except OSError:
+            continue
+except OSError:
+    pass
+
+def is_internal_owner(port, inode):
+    if port in ide_ports:
+        return True
+    info = inode_owners.get(inode)
+    if not info:
+        return False
+    comm, exe, cmdline = info
+    cl = comm.lower()
+    if cl in INTERNAL_COMMS:
+        return True
+    if "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/opt/frontier/" in exe:
+        return True
+    if "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "frontier-auth-probe" in cmdline:
+        return True
+    if "--remote-debugging-port" in cmdline:
+        return True
+    return False
+
+port_owners = {}
+
+def scan_proc(path, allowed_hex):
     try:
         with open(path, 'r') as f:
             next(f, None)
             for line in f:
                 parts = line.split()
-                if len(parts) < 8:
+                if len(parts) < 10:
                     continue
                 try:
-                    local_addr, state, sock_uid = parts[1], parts[3], int(parts[7])
+                    local_addr, state, sock_uid, inode = parts[1], parts[3], int(parts[7]), parts[9]
                     if state != '0A' or sock_uid != uid:
                         continue
                     ip_hex, port_hex = local_addr.split(':')
                     port = int(port_hex, 16)
                     if ip_hex.upper() in allowed_hex and 1024 <= port <= 65535:
-                        dest.add(port)
+                        if is_internal_owner(port, inode):
+                            continue
+                        info = inode_owners.get(inode)
+                        owner = info[0] if info else ""
+                        if port not in port_owners or not port_owners[port]:
+                            port_owners[port] = owner
                 except (ValueError, IndexError):
                     continue
     except OSError:
         pass
 
-scan_proc('/proc/net/tcp', ('0100007F', '00000000'), v4_ports)
+scan_proc('/proc/net/tcp', ('0100007F', '00000000'))
 bindv6only = "1"
 try:
     bindv6only = open('/proc/sys/net/ipv6/bindv6only').read().strip()
@@ -78,11 +177,9 @@ if bindv6only == "0":
     scan_proc('/proc/net/tcp6', (
         '00000000000000000000000000000000',
         '0000000000000000FFFF00000100007F',
-    ), v6_ports)
+    ))
 else:
-    scan_proc('/proc/net/tcp6', ('0000000000000000FFFF00000100007F',), v6_ports)
-
-ports = v4_ports | v6_ports
+    scan_proc('/proc/net/tcp6', ('0000000000000000FFFF00000100007F',))
 
 hyg_ok = False
 hyg_line = "preflight.ok missing"
@@ -98,11 +195,26 @@ if os.path.isfile(pf):
         pass
 
 tmux_sessions = []
+tmux_details = []
 tmux_clients = 0
 try:
-    r = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True, timeout=2)
+    r = subprocess.run(
+        ["tmux", "list-sessions", "-F", "#{session_name}\t#{session_attached}\t#{pane_current_path}\t#{pane_current_command}"],
+        capture_output=True, text=True, timeout=2,
+    )
     if r.returncode == 0:
-        tmux_sessions = [s.strip() for s in r.stdout.splitlines() if s.strip()]
+        for line in r.stdout.splitlines():
+            if not line.strip():
+                continue
+            cols = line.split("\t")
+            sname = cols[0].strip()
+            if not sname:
+                continue
+            tmux_sessions.append(sname)
+            att = int(cols[1]) if len(cols) > 1 and cols[1].isdigit() else 0
+            cwd = cols[2].strip() if len(cols) > 2 else ""
+            cmd = cols[3].strip() if len(cols) > 3 else ""
+            tmux_details.append({"name": sname, "attached": att, "cwd": cwd, "command": cmd})
     rc = subprocess.run(["tmux", "list-clients", "-F", "#{client_tty}"], capture_output=True, text=True, timeout=2)
     if rc.returncode == 0:
         tmux_clients = len([c for c in rc.stdout.splitlines() if c.strip()])
@@ -119,23 +231,6 @@ def unit_state(name):
 usage = shutil.disk_usage("/")
 load1 = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
 
-claude_procs = 0
-try:
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            st = os.stat(f"/proc/{entry}")
-            if st.st_uid != uid:
-                continue
-            comm = open(f"/proc/{entry}/comm", encoding="utf-8", errors="ignore").read().strip()
-            if comm in ("claude", "claude-real"):
-                claude_procs += 1
-        except OSError:
-            continue
-except OSError:
-    pass
-
 cred_path = "/home/claude/.claude/.credentials.json"
 claude_logged_in = False
 try:
@@ -144,11 +239,13 @@ except OSError:
     claude_logged_in = False
 
 print(json.dumps({
-    "ports": sorted(ports),
+    "ports": sorted(port_owners.keys()),
+    "portOwners": {str(k): v for k, v in sorted(port_owners.items()) if v},
     "hygieneOk": hyg_ok,
     "hygieneLine": hyg_line,
     "hygieneAgeSec": hyg_age,
     "tmuxSessions": tmux_sessions,
+    "tmuxSessionDetails": tmux_details,
     "tmuxClientsCount": tmux_clients,
     "claudeProcesses": claude_procs,
     "claudeLoggedIn": claude_logged_in,
@@ -158,6 +255,55 @@ print(json.dumps({
     "load1": round(load1, 2),
 }))
 """.strip()
+
+
+def filter_proc_ports_with_owners(
+    tcp_text: str,
+    tcp6_text: str,
+    uid: int,
+    inode_owners: dict[str, tuple[str, str, str]],
+    ide_ports: set[int] | None = None,
+) -> dict[int, str]:
+    """Pure-Python testable port-attribution filter excluding internal Claude/IDE/daemon listeners."""
+    blocked_ide = ide_ports or set()
+
+    def _is_internal(port: int, inode: str) -> bool:
+        if port in blocked_ide:
+            return True
+        info = inode_owners.get(inode)
+        if not info:
+            return False
+        comm, exe, cmdline = info
+        if comm.lower() in INTERNAL_PORT_COMMS:
+            return True
+        if "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/opt/frontier/" in exe:
+            return True
+        if "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "frontier-auth-probe" in cmdline:
+            return True
+        if "--remote-debugging-port" in cmdline:
+            return True
+        return False
+
+    out: dict[int, str] = {}
+    for text, allowed_hex in ((tcp_text, IPV4_BIND_HEX), (tcp6_text, IPV6_DUAL_BIND_HEX)):
+        for line in text.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 10:
+                continue
+            try:
+                local_addr, state, sock_uid, inode = parts[1], parts[3], int(parts[7]), parts[9]
+                if state != "0A" or sock_uid != uid:
+                    continue
+                ip_hex, port_hex = local_addr.split(":")
+                port = int(port_hex, 16)
+                if ip_hex.upper() in allowed_hex and 1024 <= port <= 65535:
+                    if _is_internal(port, inode):
+                        continue
+                    info = inode_owners.get(inode)
+                    out[port] = info[0] if info else ""
+            except (ValueError, IndexError):
+                continue
+    return out
 
 
 def parse_proc_net_ports(tcp_text: str, tcp6_text: str, uid: int) -> tuple[set[int], set[int]]:
@@ -212,11 +358,7 @@ def load_protected_ports(target_env: dict[str, str] | None = None) -> set[int]:
 
 
 def is_local_port_bound(port: int) -> bool:
-    """Detect whether ANY local IPv4/IPv6 listener (including 0.0.0.0 / ::) occupies <port>.
-
-    Deliberately omits SO_REUSEADDR so macOS/BSD wildcard listeners (0.0.0.0:<port> / :::<port>)
-    are detected and never silently shadowed by SSH -L 127.0.0.1:<port> forwards.
-    """
+    """Detect whether ANY local IPv4/IPv6 listener (including 0.0.0.0 / ::) occupies <port>."""
     for family, host in (
         (socket.AF_INET, "0.0.0.0"),
         (socket.AF_INET, "127.0.0.1"),
@@ -253,7 +395,6 @@ def is_local_port_bound(port: int) -> bool:
 
 
 def is_loopback_listening(port: int) -> bool:
-    """Check specifically whether 127.0.0.1:<port> is actively accepting connections (phantom-forward eviction)."""
     s = None
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -267,16 +408,6 @@ def is_loopback_listening(port: int) -> bool:
                 s.close()
             except OSError:
                 pass
-
-
-def is_tcp_reachable(host: str, port: int = 22, timeout: float = 1.5) -> bool:
-    if not host:
-        return False
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
 
 
 def resolve_shell_helper() -> Path | None:
@@ -343,11 +474,48 @@ def parse_mutagen_status(output: str) -> str:
 
 
 def local_mutagen_status() -> str:
+    mut_dir = Path(os.environ.get("MUTAGEN_DATA_DIRECTORY") or (Path.home() / ".mutagen"))
+    if not (mut_dir / "daemon" / "daemon.sock").exists():
+        return "Stopped"
     try:
         r = subprocess.run(["mutagen", "sync", "list"], capture_output=True, text=True, timeout=3)
         return parse_mutagen_status(r.stdout)
     except Exception:
         return "Stopped"
+
+
+def local_claude_process_running() -> bool:
+    try:
+        r = subprocess.run(["ps", "auxww"], capture_output=True, text=True, timeout=2)
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                if "ssh" in line:
+                    continue
+                if (
+                    "Claude.app/Contents/Helpers/chrome-native-host" in line
+                    or ".claude/chrome/chrome-native-host" in line
+                    or "/Applications/Claude.app/Contents/MacOS/Claude" in line
+                ):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def local_cua_state(target_env: dict[str, str]) -> tuple[bool, bool, bool]:
+    installed = any(
+        os.path.isfile(p) and os.access(p, os.X_OK)
+        for p in (
+            str(Path.home() / ".local" / "bin" / "cua-driver"),
+            "/opt/homebrew/bin/cua-driver",
+            "/usr/local/bin/cua-driver",
+            "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
+        )
+    ) or bool(shutil.which("cua-driver"))
+    raw_en = target_env.get("FRONTIER_CUA_ENABLED", "1").strip().lower()
+    enabled = raw_en not in ("0", "false", "off", "no")
+    sock_live = CUA_SOCK_FILE.exists()
+    return installed, enabled, sock_live
 
 
 def local_quarantine_active(home_dir: Path | None = None, platform_name: str | None = None) -> bool:
@@ -406,21 +574,8 @@ def local_quarantine_active(home_dir: Path | None = None, platform_name: str | N
                         return False
         except OSError:
             pass
-    if home_dir is None:
-        try:
-            r = subprocess.run(["ps", "auxww"], capture_output=True, text=True, timeout=2)
-            if r.returncode == 0:
-                for line in r.stdout.splitlines():
-                    if "ssh" in line:
-                        continue
-                    if (
-                        "Claude.app/Contents/Helpers/chrome-native-host" in line
-                        or ".claude/chrome/chrome-native-host" in line
-                        or "/Applications/Claude.app/Contents/MacOS/Claude" in line
-                    ):
-                        return False
-        except Exception:
-            pass
+    if home_dir is None and local_claude_process_running():
+        return False
     return True
 
 
@@ -460,6 +615,10 @@ def main() -> None:
     local_tick = 0
     mut_status = "Checking..."
     q_active = False
+    claude_local_running = False
+    cua_installed = False
+    cua_enabled = True
+    cua_live = False
     consecutive_failures = 0
     last_heal_ts = 0.0
 
@@ -475,25 +634,25 @@ def main() -> None:
         else:
             consecutive_failures += 1
             now_mono = time.monotonic()
-            # Headless stale-ControlMaster recovery (works on Linux & when Frontier.app is closed)
-            if not once and consecutive_failures >= 2 and target_ip and (now_mono - last_heal_ts) >= 15.0:
-                if is_tcp_reachable(target_ip, 22, timeout=1.5):
-                    last_heal_ts = now_mono
-                    shell_bin = resolve_shell_helper()
-                    if shell_bin is not None:
-                        try:
-                            subprocess.run(
-                                [str(shell_bin), "--reconnect", "--force", "--no-restart-watcher"],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=12,
-                            )
-                        except (subprocess.TimeoutExpired, OSError):
-                            pass
-                    online, rtt_ms, data = run_remote_probe()
-                    if online:
-                        consecutive_failures = 0
+            # Serialized, non-forced heal (never spams raw TCP [preauth] probes to sshd or kills healthy vps-link)
+            if not once and consecutive_failures >= 2 and target_ip and (now_mono - last_heal_ts) >= 20.0:
+                last_heal_ts = now_mono
+                shell_bin = resolve_shell_helper()
+                if shell_bin is not None:
+                    try:
+                        subprocess.run(
+                            [str(shell_bin), "--reconnect", "--no-restart-watcher"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=14,
+                        )
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+                online, rtt_ms, data = run_remote_probe()
+                if online:
+                    consecutive_failures = 0
         vps_ports = filter_allowed_ports(data.get("ports", []), protected) if online else set()
+        raw_owners = data.get("portOwners") if online and isinstance(data.get("portOwners"), dict) else {}
 
         # Evict phantom forwards (e.g., ControlMaster restarted or Mac rebooted) before diffing
         for p in list(forwarded):
@@ -529,8 +688,9 @@ def main() -> None:
 
         if once or local_tick % 5 == 0:
             mut_status = local_mutagen_status()
+            claude_local_running = local_claude_process_running()
             q_active = local_quarantine_active()
-            # Keep background tunnel error log bounded in-place so launchd's open O_APPEND fd keeps writing
+            cua_installed, cua_enabled, cua_live = local_cua_state(tenv)
             err_log = FRONTIER_DIR / "vps-link.err.log"
             try:
                 if err_log.is_file() and err_log.stat().st_size > 262_144:
@@ -555,6 +715,25 @@ def main() -> None:
             s for s in raw_sessions
             if isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", s)
         ]
+        raw_details = data.get("tmuxSessionDetails", []) if online else []
+        tmux_details = []
+        for item in raw_details:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
+                continue
+            tmux_details.append({
+                "name": name,
+                "attached": int(item.get("attached") or 0),
+                "cwd": str(item.get("cwd") or "")[:240],
+                "command": str(item.get("command") or "")[:64],
+            })
+        port_owners = {
+            str(p): str(raw_owners.get(str(p), ""))[:32]
+            for p in sorted(forwarded)
+            if raw_owners.get(str(p))
+        }
         now_ts = int(time.time())
 
         atomic_write_json(PORTS_STATE_FILE, {"ports": sorted(forwarded), "ts": now_ts})
@@ -569,11 +748,17 @@ def main() -> None:
                 "hygieneSummary": hyg_summary,
                 "mutagenStatus": mut_status,
                 "quarantineActive": q_active,
+                "localClaudeRunning": claude_local_running,
+                "cuaInstalled": cua_installed,
+                "cuaBridgeEnabled": cua_enabled,
+                "cuaBridgeLive": cua_live,
                 "mirroredPorts": sorted(forwarded),
+                "portOwners": port_owners,
                 "vpsAgentsCount": len(tmux_sessions),
                 "claudeProcesses": data.get("claudeProcesses") if online else 0,
                 "claudeLoggedIn": bool(data.get("claudeLoggedIn", False)) if online else None,
                 "tmuxSessions": tmux_sessions,
+                "tmuxSessionDetails": tmux_details,
                 "tmuxClientsCount": int(data.get("tmuxClientsCount", 0)) if online else 0,
                 "architectState": data.get("architectState", "unknown") if online else "offline",
                 "tgProxyState": data.get("tgProxyState", "unknown") if online else "offline",

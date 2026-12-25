@@ -3,7 +3,12 @@
 # Usage: frontier <command> [args...]
 set -euo pipefail
 
-export PATH="$HOME/.frontier/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.frontier/bin:$HOME/.local/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
+
+mutagen_daemon_live() {
+  local mdir="${MUTAGEN_DATA_DIRECTORY:-$HOME/.mutagen}"
+  [[ -S "$mdir/daemon/daemon.sock" ]]
+}
 
 SELF="${BASH_SOURCE[0]}"
 while [[ -L "$SELF" ]]; do
@@ -131,7 +136,7 @@ if not projs:
 for p in projs:
     print(f"{p['name']}\t{p['local']} <-> {p['remote']}")
 PY
-      if command -v mutagen >/dev/null 2>&1; then
+      if command -v mutagen >/dev/null 2>&1 && mutagen_daemon_live; then
         mutagen sync list 2>/dev/null | python3 -c '
 import sys
 in_conflict = False
@@ -152,6 +157,7 @@ for line in sys.stdin:
       ;;
     conflicts)
       command -v mutagen >/dev/null 2>&1 || { echo "Mutagen is not installed." >&2; exit 1; }
+      mutagen_daemon_live || { echo "No sync conflicts (Mutagen daemon not running)."; exit 0; }
       mutagen sync list 2>/dev/null | python3 -c '
 import sys
 cur_name = ""
@@ -360,6 +366,7 @@ PY
         --ignore=".git/*.lock" \
         --ignore=".git/refs/**/*.lock" \
         --ignore=".git/modules/**/*.lock" \
+        --ignore=".git/worktrees/**/*.lock" \
         --ignore=".git/gc.pid" \
         --ignore=".git/fsmonitor--daemon*" \
         --ignore="node_modules" \
@@ -408,7 +415,7 @@ PY
       }
       mut_name="$(printf '%s\n' "$removed_meta" | sed -n '1p')"
       removed_local="$(printf '%s\n' "$removed_meta" | sed -n '2p')"
-      command -v mutagen >/dev/null 2>&1 && mutagen sync terminate "$mut_name" 2>/dev/null || true
+      command -v mutagen >/dev/null 2>&1 && mutagen_daemon_live && mutagen sync terminate "$mut_name" 2>/dev/null || true
       if [[ -n "$removed_local" ]] && ([[ "$removed_local" == /Users/* ]] || [[ "$removed_local" == /home/* && "$removed_local" != /home/claude && "$removed_local" != /home/claude/* ]]); then
         local rm_link_q
         rm_link_q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$removed_local")"
@@ -442,7 +449,7 @@ PY
       fi
       ;;
     *)
-      echo "Usage: frontier sync [list | add [dir] [--name alias] [--remote path] | rm <name> | flush [name]]" >&2
+      echo "Usage: frontier sync [list | conflicts | add [dir] [--name alias] [--remote path] | rm <name> | flush [name]]" >&2
       exit 2
       ;;
   esac
@@ -474,6 +481,7 @@ _frontier() {
     'ssh-key:Copy the server GitHub SSH key'
     'reconnect:Reconnect tunnel, bridge and folder sync'
     'quarantine:Audit or pause local Anthropic channels'
+    'cua:Manage Dual-Plane Computer Use bridge (local desktop + VPS :99)'
     'wrap:Toggle transparent remote claude shell wrapper'
     'telegram:Connect or manage the optional Telegram Architect bot'
     'settings:Update locked server Claude Code preferences'
@@ -491,8 +499,9 @@ _frontier() {
     _describe 'command' cmds
   else
     case "${words[2]}" in
-      sync) _values 'sync' list add rm flush ;;
+      sync) _values 'sync' list conflicts add rm flush ;;
       quarantine) _values 'quarantine' status on off ;;
+      cua) _values 'cua' status on off ;;
       wrap) _values 'wrap' status on off ;;
       telegram) _values 'telegram' setup status pair logs off ;;
       completion) _values 'shell' zsh bash ;;
@@ -510,13 +519,14 @@ _frontier_completions() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   if [[ "$COMP_CWORD" -eq 1 ]]; then
-    words="connect up on off shell status hygiene login browser sync preview push paste dictate ssh-key reconnect quarantine wrap telegram settings update deploy rollback backup migrate doctor completion uninstall help"
+    words="connect up on off shell status hygiene login browser sync preview push paste dictate ssh-key reconnect quarantine cua wrap telegram settings update deploy rollback backup migrate doctor completion uninstall help"
     # shellcheck disable=SC2207
     COMPREPLY=($(compgen -W "$words" -- "$cur"))
   else
     case "$prev" in
-      sync) COMPREPLY=($(compgen -W "list add rm flush" -- "$cur")) ;;
+      sync) COMPREPLY=($(compgen -W "list conflicts add rm flush" -- "$cur")) ;;
       quarantine) COMPREPLY=($(compgen -W "status on off" -- "$cur")) ;;
+      cua) COMPREPLY=($(compgen -W "status on off" -- "$cur")) ;;
       wrap) COMPREPLY=($(compgen -W "status on off" -- "$cur")) ;;
       telegram) COMPREPLY=($(compgen -W "setup status pair logs off" -- "$cur")) ;;
       completion) COMPREPLY=($(compgen -W "zsh bash" -- "$cur")) ;;
@@ -797,7 +807,7 @@ case "$cmd" in
   on)
     if [[ "$(uname -s)" == "Darwin" ]]; then
       DOMAIN="gui/$(id -u)"
-      for label in com.frontier.mac-bridge com.frontier.vps-link com.frontier.port-watcher com.frontier.menubar; do
+      for label in com.frontier.mac-bridge com.frontier.cua-bridge com.frontier.vps-link com.frontier.port-watcher com.frontier.menubar; do
         plist="$HOME/Library/LaunchAgents/${label}.plist"
         if [[ -f "$plist" ]]; then
           launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
@@ -805,7 +815,7 @@ case "$cmd" in
         fi
       done
     elif command -v systemctl >/dev/null 2>&1; then
-      systemctl --user start frontier-mac-bridge.service frontier-vps-link.service frontier-port-watcher.service 2>/dev/null || true
+      systemctl --user start frontier-mac-bridge.service frontier-cua-bridge.service frontier-vps-link.service frontier-port-watcher.service 2>/dev/null || true
     fi
     if command -v mutagen >/dev/null 2>&1; then
       mutagen daemon start >/dev/null 2>&1 || true
@@ -816,7 +826,10 @@ case "$cmd" in
     echo "$(t "Frontier включён." "Frontier started.")"
     ;;
   off)
-    if command -v mutagen >/dev/null 2>&1; then
+    if [[ -S "$HOME/.frontier/whisper.sock" ]]; then
+      python3 "$(helper_bin cc-mlx-whisperd.py)" --shutdown 2>/dev/null || true
+    fi
+    if command -v mutagen >/dev/null 2>&1 && mutagen_daemon_live; then
       for s in $(mutagen sync list 2>/dev/null | awk '/^Name: frontier-/{print $2}'); do
         mutagen sync pause "$s" >/dev/null 2>&1 || true
       done
@@ -825,11 +838,12 @@ case "$cmd" in
     rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" 2>/dev/null || true
     if [[ "$(uname -s)" == "Darwin" ]]; then
       DOMAIN="gui/$(id -u)"
-      for label in com.frontier.menubar com.frontier.port-watcher com.frontier.vps-link com.frontier.mac-bridge; do
+      # Boot out com.frontier.menubar LAST so Frontier.app's "Stop Services & Quit" never kills itself mid-teardown
+      for label in com.frontier.port-watcher com.frontier.vps-link com.frontier.cua-bridge com.frontier.mac-bridge com.frontier.menubar; do
         launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
       done
     elif command -v systemctl >/dev/null 2>&1; then
-      systemctl --user stop frontier-port-watcher.service frontier-vps-link.service frontier-mac-bridge.service 2>/dev/null || true
+      systemctl --user stop frontier-port-watcher.service frontier-vps-link.service frontier-cua-bridge.service frontier-mac-bridge.service 2>/dev/null || true
     fi
     echo "$(t "Локальные службы Frontier остановлены. Сессии на сервере продолжают работать." "Local Frontier services stopped. Sessions on the server keep running.")"
     ;;
@@ -898,6 +912,27 @@ case "$cmd" in
   quarantine)
     exec "$(helper_bin cc-mac-quarantine.sh)" "${1:-status}"
     ;;
+  cua)
+    sub_cua="${1:-status}"
+    case "$sub_cua" in
+      status)
+        python3 "$(helper_bin cc-cua-bridge.py)" --status
+        ssh -o BatchMode=yes -o ConnectTimeout=5 frontier-vps '/usr/local/bin/cc-cua-mcp --status' 2>/dev/null || true
+        ;;
+      on|1|true)
+        update_target_env "FRONTIER_CUA_ENABLED" "1"
+        echo "$(t "Доступ к приложениям этого компьютера (Computer Use, фоновый режим) включён." "Local desktop Computer Use bridge enabled (non-intrusive background mode).")"
+        ;;
+      off|0|false)
+        update_target_env "FRONTIER_CUA_ENABLED" "0"
+        echo "$(t "Доступ к приложениям этого компьютера поставлен на паузу (серверный экран :99 остаётся доступен)." "Local desktop Computer Use bridge paused (server :99 desktop remains available).")"
+        ;;
+      *)
+        echo "Usage: frontier cua [status|on|off]" >&2
+        exit 2
+        ;;
+    esac
+    ;;
   wrap)
     sub_wrap="${1:-status}"
     case "$sub_wrap" in
@@ -959,6 +994,8 @@ case "$cmd" in
       "SUDO=''; [ \$(id -u) -eq 0 ] || SUDO=sudo; exec \$SUDO bash -s -- ${SET_ARGS_Q}" <<'REMOTE_SETTINGS'
 set -euo pipefail
 THEME="$1"; EFFORT="$2"; MODE="$3"; TUI="$4"
+exec 9>/run/frontier-release.lock
+flock -w 60 9 || { echo "Refused: another release/settings operation is in progress" >&2; exit 1; }
 SP="/home/claude/.claude/settings.json"
 [[ ! -L /home/claude && ! -L /home/claude/.claude && ! -L "$SP" && -f "$SP" ]] || { echo "Refused: missing or symlinked $SP" >&2; exit 1; }
 [[ "$(stat -c %u "$SP" 2>/dev/null || echo 9999)" == "0" ]] || { echo "Refused: $SP is not owned by root" >&2; exit 1; }
@@ -998,7 +1035,32 @@ else
   install -m 644 -o root -g claude "$TMP_SP" "$SP"
   chattr +i "$SP" 2>/dev/null || true
 fi
-sed -i "s|^EXPECTED_SETTINGS_SHA256=.*|EXPECTED_SETTINGS_SHA256=\"${NEW_SHA}\"|" /etc/cc-hygiene/config.env
+python3 -I - "/etc/cc-hygiene/config.env" "$NEW_SHA" <<'PY'
+import grp, os, sys, tempfile
+cfg_p, s_sha = sys.argv[1:3]
+lines = open(cfg_p, encoding="utf-8").readlines()
+out = []
+seen = False
+for line in lines:
+    if line.startswith("EXPECTED_SETTINGS_SHA256="):
+        out.append(f'EXPECTED_SETTINGS_SHA256="{s_sha}"\n')
+        seen = True
+    else:
+        out.append(line)
+if not seen:
+    out.append(f'EXPECTED_SETTINGS_SHA256="{s_sha}"\n')
+claude_gid = grp.getgrnam("claude").gr_gid
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cfg_p), prefix=".config.env.")
+try:
+    os.fchmod(fd, 0o640)
+    os.fchown(fd, 0, claude_gid)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(out)
+    os.replace(tmp, cfg_p)
+except Exception:
+    os.unlink(tmp)
+    raise
+PY
 /usr/local/bin/cc-hygiene verify
 echo "SETTINGS_UPDATED_OK (sha256=${NEW_SHA:0:12})"
 REMOTE_SETTINGS
@@ -1022,10 +1084,13 @@ REMOTE_SETTINGS
     print_completion "${1:-zsh}"
     ;;
   uninstall)
+    if [[ -S "$HOME/.frontier/whisper.sock" ]]; then
+      python3 "$(helper_bin cc-mlx-whisperd.py)" --shutdown 2>/dev/null || true
+    fi
     ssh -O exit frontier-vps 2>/dev/null || true
     if [[ "$(uname -s)" == "Darwin" ]]; then
       DOMAIN="gui/$(id -u)"
-      for label in com.frontier.menubar com.frontier.port-watcher com.frontier.vps-link com.frontier.mac-bridge; do
+      for label in com.frontier.port-watcher com.frontier.vps-link com.frontier.cua-bridge com.frontier.mac-bridge com.frontier.menubar; do
         launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
         rm -f "$HOME/Library/LaunchAgents/${label}.plist"
       done
@@ -1033,7 +1098,7 @@ REMOTE_SETTINGS
       rm -rf "$HOME/Applications/Frontier.app" "$HOME/.local/bin/cc-pasteboard"
     else
       if command -v systemctl >/dev/null 2>&1; then
-        for unit in frontier-port-watcher.service frontier-vps-link.service frontier-mac-bridge.service; do
+        for unit in frontier-port-watcher.service frontier-vps-link.service frontier-cua-bridge.service frontier-mac-bridge.service; do
           systemctl --user disable --now "$unit" 2>/dev/null || true
           rm -f "$HOME/.config/systemd/user/$unit"
         done
@@ -1043,7 +1108,8 @@ REMOTE_SETTINGS
     fi
     rm -rf "$HOME/.frontier/app" "$HOME/.frontier/bin" "$HOME/.frontier/configs" "$HOME/.frontier/docs" \
       "$HOME/.frontier/completions" "$HOME/.frontier/shell" "$HOME/.frontier/remote-open-cache" \
-      "$HOME/.frontier/runtime-status.json" "$HOME/.frontier/cm-"* "$HOME/.frontier/mirrored-ports.json" "$HOME/.frontier"/*.log
+      "$HOME/.frontier/runtime-status.json" "$HOME/.frontier/cm-"* "$HOME/.frontier/mirrored-ports.json" \
+      "$HOME/.frontier"/*.log "$HOME/.frontier"/*.sock "$HOME/.frontier"/*.lock
     for rc_file in "$HOME/.zshrc" "$HOME/.bashrc"; do
       if [[ -f "$rc_file" ]] && grep -Fq "# >>> frontier >>>" "$rc_file" 2>/dev/null; then
         python3 - "$rc_file" <<'PY'
@@ -1151,7 +1217,7 @@ if new != text:
     open(p, "w", encoding="utf-8").write(new.lstrip("\n"))
 PY
     fi
-    if command -v mutagen >/dev/null 2>&1; then
+    if command -v mutagen >/dev/null 2>&1 && mutagen_daemon_live; then
       for s in $(mutagen sync list 2>/dev/null | awk '/^Name: frontier-/{print $2}'); do
         mutagen sync terminate "$s" 2>/dev/null || true
       done
@@ -1162,7 +1228,7 @@ PY
         *frontier*|*mac/bin/cc) rm -f "$HOME/.local/bin/cc" ;;
       esac
     fi
-    for f in frontier frontier-shell cc-auth-browser cc-dictate cc-smart-paste cc-pty-wrap.py cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-mac-quarantine.sh cc-mac-quarantine cc-port-watcher.py; do
+    for f in frontier frontier-shell cc-auth-browser cc-dictate cc-mlx-whisperd.py cc-smart-paste cc-pty-wrap.py cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-mac-quarantine.sh cc-mac-quarantine cc-port-watcher.py; do
       rm -f "$HOME/.local/bin/$f"
     done
     echo "$(t "Клиент Frontier удалён. Проекты и бэкапы не тронуты." "Frontier client removed. Projects and backups were left untouched.")"
@@ -1182,8 +1248,9 @@ $(t "Команды:" "Commands:")
       $(t "Открыть Claude Code на сервере в текущей папке проекта" "Open Claude Code on the server in the current project folder")
   frontier login                      $(t "Войти в Claude Code на сервере через изолированный браузер" "Sign in to Claude Code on the server via isolated browser")
   frontier browser [url]              $(t "Открыть claude.ai через IP сервера" "Open claude.ai through the server IP")
-  frontier sync [list|add [dir]|rm <name>|flush]
-      $(t "Синхронизация папок проектов с сервером" "Sync project folders with the server")
+  frontier sync [list|conflicts|add [dir]|rm <name>|flush]
+      $(t "Синхронизация папок проектов и проверка конфликтов" "Sync project folders and inspect conflicts")
+  frontier cua [status|on|off]        $(t "Computer Use (фоновый мост на компьютер + сервер :99)" "Computer Use (background client bridge + VPS :99)")
   frontier status [--json]            $(t "Состояние туннеля, гигиены, портов и сессий" "Connection, hygiene, ports and sessions")
   frontier hygiene                    $(t "Проверить IP, DNS, IPv6 и настройки сервера" "Check server IP, DNS, IPv6 and settings")
   frontier preview <port>             $(t "Открыть порт сервера на телефоне по Wi-Fi (QR-код)" "Open a server dev port on your phone over Wi-Fi (QR)")
@@ -1192,7 +1259,7 @@ $(t "Команды:" "Commands:")
   frontier dictate [--lang <code>]    $(t "Голосовой ввод с микрофона в удалённую сессию" "Dictate from your mic into the server session")
   frontier ssh-key                    $(t "Показать и скопировать GitHub SSH-ключ сервера" "Print and copy the server GitHub SSH key")
   frontier reconnect [--force]        $(t "Переподнять туннель, мост и синхронизацию" "Reconnect tunnel, bridge and folder sync")
-  frontier quarantine [status|on|off] $(t "Поставить на паузу или вернуть локальные плагины Claude" "Pause or restore local browser Claude channels")
+  frontier quarantine [status|on|off] $(t "Поставить на паузу или вернуть локальные расширения браузера Claude" "Pause or restore local browser Claude extensions")
   frontier wrap [status|on|off]       $(t "Включить/выключить прозрачный запуск claude на сервере" "Toggle transparent remote 'claude' shell wrapper")
   frontier telegram [setup|status|pair|logs|off]
       $(t "Подключить или проверить Telegram-бота Архитектор" "Set up or manage the optional Telegram Architect bot")

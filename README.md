@@ -4,7 +4,7 @@
 
 **Run Claude Code on a Linux server as if it were local.**
 
-Sessions stay alive on one static IPv4 server while your computer keeps native clipboard, screenshots, local files, `open`, `code .`, `localhost` ports and voice input.
+Sessions stay alive on one static IPv4 server while your computer keeps native clipboard, screenshots, local files, `open`, `code .`, `localhost` ports and dual-plane Computer Use.
 
 [![CI](https://github.com/sterneblut/frontier/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sterneblut/frontier/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-555?labelColor=333)](LICENSE)
@@ -24,10 +24,11 @@ Frontier wires the server and your computer together using the official native C
 - **One static IP for Anthropic.** All Anthropic traffic leaves from your server's IPv4 address. Before `claude` starts, the server checks its egress IP, IPv6 lock, DNS, timezone, environment and settings file. If anything drifted, `claude` refuses to start.
 - **Sign in without touching your main browser.** `frontier login` and `frontier browser` open a separate Chromium profile routed through the server's SSH tunnel. If the tunnel drops, the browser refuses to open. Your everyday browser and VPN stay as they are.
 - **Pause local Claude extensions in one command.** `frontier quarantine on` finds Claude browser extensions and URL handlers across installed browsers and puts them aside reversibly (`frontier quarantine off` brings them back), so your computer does not mix a second IP into the account.
-- **Type `claude` as usual.** `cd` into any project folder and run `claude` (or `cc`). Frontier wires interactive shell integration automatically without touching `/usr/bin/cc`. Your flags, `-c`, `-r`, `claude agents` and stdin pipes (`git diff | claude -p "review"`) run on the server in the synced folder — with `.git` intact and platform build folders skipped. When you wake your laptop or switch Wi-Fi, the tunnel heals on its own.
-- **Screenshots, local files and voice work natively in any terminal.** Take a screenshot and press `Cmd+V` or `Ctrl+V` directly in `Terminal.app`, Ghostty, iTerm2 or WezTerm — uploads happen strictly on demand (no background clipboard mirroring). Drag 1–20 files from Finder straight into the terminal (or copy in Finder and press `Ctrl+V`) and their paths rewrite to server files automatically (dotfiles and secret directories are refused). Press `Ctrl+Option+D` to dictate using local offline `mlx-whisper` on Apple Silicon (or offline Whisper on the server). Server `pbcopy` and `tmux` selection copy UTF-8 back to your computer even in Apple `Terminal.app`.
-- **`open`, `code .` and `localhost` feel local.** Running `open report.pdf`, `open .`, `code src/app.ts:42` or `cursor .` on the server opens the synced file, folder or editor locally (flushing sync first so you always edit the real file). Any dev port opened by Claude appears on `localhost:<port>` automatically, and a QR popover lets you open it on your phone over local Wi-Fi.
-- **Menu bar app on macOS.** `Frontier.app` shows truthful server and quarantine status, launches Claude Code in your active terminal, connects project folders, opens live dev ports as QR codes, pauses local extensions in one click, shows non-activating HUD feedback and accepts dropped files or folders on its icon.
+- **Type `claude` as usual.** `cd` into any project folder and run `claude` (or `cc`). Frontier wires interactive shell integration automatically without touching `/usr/bin/cc`. Your flags, `-c`, `-r`, `claude agents` and stdin pipes (`git diff | claude -p "review"`) run on the server in the synced folder — with `.git` intact and platform build folders skipped. When you wake your laptop or switch Wi-Fi, the tunnel heals on its own and reattaches the exact same session without re-running your prompt.
+- **Dual-plane native Computer Use.** Remote Claude Code ships with two `cua-driver` MCP servers out of the box: `cua-driver` tunnels over a `0600` reverse Unix socket to your local Mac/Linux `cua-driver` in background mode (no cursor or focus theft) so Claude can operate local desktop apps while mechanically blocking `Claude.app` / `claude.ai`, password managers / Keychain, foreground focus steals and local terminals (toggle instantly in `Frontier.app` or via `frontier cua on|off`); `cua-linux` drives the server's 24/7 `2560×1440` Openbox + AT-SPI desktop on `:99` even when your laptop lid is closed.
+- **Screenshots, local files and dictation work natively in any terminal.** Take a screenshot and press `Cmd+V` or `Ctrl+V` directly in `Terminal.app`, Ghostty, iTerm2 or WezTerm — uploads happen strictly on demand (no background clipboard mirroring). Drag 1–20 files from Finder straight into the terminal (or copy in Finder and press `Ctrl+V`) and their paths rewrite to server files automatically (dotfiles and secret directories are refused). Standard OS Dictation (`Fn Fn` on macOS) works right inside the terminal, or run `frontier dictate` for offline local `mlx-whisper` / server Whisper. Server `pbcopy` and `tmux` selection copy UTF-8 back to your computer even in Apple `Terminal.app`.
+- **`open`, `code .` and `localhost` feel local.** Running `open report.pdf`, `open .`, `code src/app.ts:42` or `cursor .` on the server opens the synced file, folder or editor locally (flushing sync first so you always edit the real file). Real user dev servers opened by Claude appear on `localhost:<port>` automatically (internal Claude/IDE sockets are filtered out by `/proc` owner), and a QR popover lets you open them on your phone over local Wi-Fi.
+- **Native menu bar app on macOS.** `Frontier.app` keeps the menu bar clean and self-explanatory: live server status, open windows (`Открытые окна` / `Open Windows`, click to attach or `Option`-click to close), synced folders (`Folders: Mac ↔ Server`), live dev sites with process names and QR preview, one-click `claude.ai` through the server IP, and the `Computer Use on This Mac` toggle — plus drag-and-drop onto the menu bar icon.
 - **Optional 24/7 Telegram control.** Includes a Linux port of [Architect](https://github.com/sternblut/architect) with the bot token isolated under a separate system user behind a local proxy.
 - **Safe updates, rollback and server moves.** `frontier update` deploys only commits that passed GitHub Actions CI, `frontier rollback` returns to the previous version, and `frontier migrate <new-ip>` backs up transcripts with `age`, signs out cleanly on the old host and rebuilds on the new server.
 
@@ -76,22 +77,22 @@ frontier telegram setup
 flowchart LR
     subgraph laptop ["Your computer (macOS / Linux)"]
         cli["cc · frontier CLI<br>Terminal / WezTerm / Ghostty"]
-        app["Frontier.app (macOS)<br>menu bar, QR, hotkeys"]
-        bridge["Local bridge<br>reverse Unix socket"]
+        app["Frontier.app (macOS)<br>menu bar, QR, Cmd+V"]
+        bridge["Local bridges (0600)<br>mac-bridge + cua-bridge"]
         browser["Isolated browser<br>SSH SOCKS5 :10880"]
     end
 
     subgraph vps ["Your Linux server (IPv4 only)"]
         hyg["cc-hygiene (root)<br>pre-flight check"]
-        cc["Official Claude Code<br>tmux + hooks"]
-        tools["Playwright · LibreOffice<br>Typst · DuckDB · Whisper"]
+        cc["Official Claude Code<br>tmux + hooks + CUA MCP"]
+        tools["Playwright · LibreOffice<br>Xvfb :99 Openbox · DuckDB"]
         arch["Architect (optional)<br>isolated bot proxy"]
     end
 
     anthropic(["Anthropic<br>single static IPv4"])
 
     cli <-->|"SSH / Mosh"| cc
-    cc -->|"open · code · pbcopy"| bridge
+    cc <-->|"open · code · pbcopy · CUA"| bridge
     browser -->|"SOCKS5 tunnel"| vps
     hyg --> cc
     cc --> anthropic
@@ -113,7 +114,8 @@ flowchart LR
 | `frontier login` | Sign in to Claude Code through the isolated server browser |
 | `frontier browser [url]` | Open `claude.ai` or billing through the server IP |
 | `frontier sync add [dir]` | Add a project folder to two-way sync (`list`, `flush`, `rm <name>`) |
-| `frontier status [--json]` | Show latency, egress check, sync, mirrored ports and sessions |
+| `frontier status [--json]` | Show latency, egress check, sync, Computer Use, mirrored ports and open windows |
+| `frontier cua [status\|on\|off]` | Check, enable or disable Computer Use bridge to this computer's desktop |
 | `frontier quarantine [status\|on\|off]` | Check, pause or restore local browser Claude extensions |
 | `frontier wrap [status\|on\|off]` | Toggle transparent remote `claude` shell integration |
 | `frontier telegram [setup\|status\|pair\|off]` | Set up or manage the optional Telegram Architect bot |

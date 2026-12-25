@@ -8,7 +8,7 @@
 #   * Fail-closed on server disconnect when invoked via `claude` wrapper (never falls back to local IP)
 set -euo pipefail
 
-export PATH="$HOME/.frontier/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.frontier/bin:$HOME/.local/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
 # Preserve caller OS language strictly for local CLI UI messages, then normalize SSH/Mosh transport locale to en_US.UTF-8
 USER_OS_LANG="${FRONTIER_LANG:-${LC_ALL:-${LANG:-en_US.UTF-8}}}"
 unset LANGUAGE
@@ -179,14 +179,26 @@ print(f"attach {base}")
 ' "$1"
 }
 
+mutagen_daemon_live() {
+  local mut_dir="${MUTAGEN_DATA_DIRECTORY:-$HOME/.mutagen}"
+  [[ -S "$mut_dir/daemon/daemon.sock" ]]
+}
+
 flush_mutagen_soft() {
   local mut_name="${1:-}"
   [[ -n "$mut_name" ]] || return 0
   command -v mutagen >/dev/null 2>&1 || return 0
+  mutagen_daemon_live || return 0
   python3 - "$mut_name" <<'PY' 2>/dev/null || true
 import subprocess, sys
 try:
-    subprocess.run(["mutagen", "sync", "flush", sys.argv[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+    subprocess.run(
+        ["mutagen", "sync", "flush", sys.argv[1]],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=4,
+    )
 except Exception:
     pass
 PY
@@ -196,7 +208,8 @@ flush_mutagen_bg() {
   local mut_name="${1:-}"
   [[ -n "$mut_name" ]] || return 0
   command -v mutagen >/dev/null 2>&1 || return 0
-  (mutagen sync flush "$mut_name" >/dev/null 2>&1 &) || true
+  mutagen_daemon_live || return 0
+  (mutagen sync flush "$mut_name" </dev/null >/dev/null 2>&1 &) || true
 }
 
 resolve_pty_wrapper() {
@@ -239,7 +252,7 @@ ensure_dir_synced() {
 
   # Silent zero-prompt auto-sync for workspace subfolders & directories with project markers
   if [[ "${FRONTIER_NO_AUTOSYNC:-0}" != "1" ]] && should_auto_sync_dir "$sync_root"; then
-    "$frontier_bin" sync add "$sync_root" >/dev/null && return 0
+    "$frontier_bin" sync add "$sync_root" </dev/null >/dev/null && return 0
     return 1
   fi
 
@@ -261,7 +274,7 @@ ensure_dir_synced() {
   IFS= read -r ans || ans="n"
   case "$ans" in
     ""|[Yy]*|Д*|д*)
-      "$frontier_bin" sync add "$sync_root" && return 0
+      "$frontier_bin" sync add "$sync_root" </dev/null && return 0
       ;;
   esac
   return 1
@@ -308,52 +321,112 @@ HELP
       esac
     done
     SOCKS_PORT="${CC_AUTH_SOCKS_PORT:-10880}"
-    if (( FORCE == 0 )) \
-      && python3 - "$SSH_ALIAS" "$SOCKS_PORT" <<'PY' >/dev/null 2>&1
-import socket, subprocess, sys
-alias, port = sys.argv[1], int(sys.argv[2])
-try:
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", alias, "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.5)
-    if r.returncode != 0:
-        sys.exit(1)
-    with socket.create_connection(("127.0.0.1", port), timeout=0.6):
+    WATCHER_PY="$HOME/.frontier/bin/cc-port-watcher.py"
+    [[ -r "$WATCHER_PY" ]] || WATCHER_PY="$HOME/.local/bin/cc-port-watcher.py"
+    [[ -r "$WATCHER_PY" ]] || WATCHER_PY="$SCRIPT_DIR/cc-port-watcher.py"
+    python3 - "$SSH_ALIAS" "$SOCKS_PORT" "$FORCE" "$NO_RESTART_WATCHER" "$WATCHER_PY" <<'PY'
+import fcntl, glob, os, platform, shutil, socket, subprocess, sys
+from pathlib import Path
+
+alias, port_s, force_s, no_watcher_s, watcher_py = sys.argv[1:6]
+port = int(port_s)
+force = (force_s == "1")
+no_watcher = (no_watcher_s == "1")
+home = Path.home()
+fdir = home / ".frontier"
+fdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+lock_path = fdir / "reconnect.lock"
+
+def check_cm() -> bool:
+    try:
+        r = subprocess.run(
+            ["ssh", "-O", "check", alias],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5,
+        )
+        if r.returncode != 0:
+            return False
+        r2 = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", alias, "true"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.5,
+        )
+        return r2.returncode == 0
+    except Exception:
+        return False
+
+def check_socks() -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.6):
+            return True
+    except OSError:
+        return False
+
+def run_quiet(cmd: list[str], timeout: float = 5.0) -> None:
+    try:
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    except Exception:
         pass
-except Exception:
-    sys.exit(1)
+
+lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    os.fchmod(lock_fd, 0o600)
+except OSError:
+    pass
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    cm_ok = False if force else check_cm()
+    socks_ok = False if force else check_socks()
+    if cm_ok and socks_ok:
+        print("TUNNEL_HEALTHY")
+        sys.exit(0)
+
+    if force or not cm_ok:
+        run_quiet(["ssh", "-O", "exit", alias], timeout=2.0)
+        for p in glob.glob(str(fdir / "cm-*")):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        try:
+            (fdir / "mirrored-ports.json").unlink()
+        except OSError:
+            pass
+
+    if force or not socks_ok:
+        if platform.system() == "Darwin":
+            dom = f"gui/{os.getuid()}"
+            run_quiet(["launchctl", "kickstart", "-k", f"{dom}/com.frontier.vps-link"], timeout=4.0)
+            if not no_watcher:
+                run_quiet(["launchctl", "kickstart", "-k", f"{dom}/com.frontier.port-watcher"], timeout=4.0)
+        elif shutil.which("systemctl"):
+            units = ["frontier-vps-link.service"]
+            if not no_watcher:
+                units.append("frontier-port-watcher.service")
+            run_quiet(["systemctl", "--user", "restart", *units], timeout=5.0)
+
+    run_quiet(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", alias, "true"], timeout=6.0)
+
+    mut_dir = Path(os.environ.get("MUTAGEN_DATA_DIRECTORY") or (home / ".mutagen"))
+    if shutil.which("mutagen") and (mut_dir / "daemon" / "daemon.sock").exists():
+        try:
+            subprocess.Popen(
+                ["mutagen", "sync", "flush", "--all"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+
+    if not no_watcher and watcher_py and os.path.isfile(watcher_py):
+        run_quiet([sys.executable, watcher_py, "--once"], timeout=8.0)
+
+    print("TUNNEL_RECONNECTED")
+finally:
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    os.close(lock_fd)
 PY
-    then
-      echo "TUNNEL_HEALTHY"
-      exit 0
-    fi
-    ssh -O exit "$SSH_ALIAS" >/dev/null 2>&1 || true
-    # Only remove Frontier's own ControlMaster sockets & port cache (never unrelated ~/.ssh/cm-*)
-    rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" 2>/dev/null || true
-    if [[ "$(uname -s)" == "Darwin" ]]; then
-      DOMAIN="gui/$(id -u)"
-      launchctl kickstart -k "$DOMAIN/com.frontier.vps-link" >/dev/null 2>&1 || true
-      if (( NO_RESTART_WATCHER == 0 )); then
-        launchctl kickstart -k "$DOMAIN/com.frontier.port-watcher" >/dev/null 2>&1 || true
-      fi
-    elif command -v systemctl >/dev/null 2>&1; then
-      if (( NO_RESTART_WATCHER == 0 )); then
-        systemctl --user restart frontier-vps-link.service frontier-port-watcher.service >/dev/null 2>&1 || true
-      else
-        systemctl --user restart frontier-vps-link.service >/dev/null 2>&1 || true
-      fi
-    fi
-    ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" true >/dev/null 2>&1 || true
-    if command -v mutagen >/dev/null 2>&1; then
-      (mutagen sync flush --all >/dev/null 2>&1 &) || true
-    fi
-    if (( NO_RESTART_WATCHER == 0 )); then
-      WATCHER_PY="$HOME/.frontier/bin/cc-port-watcher.py"
-      [[ -r "$WATCHER_PY" ]] || WATCHER_PY="$HOME/.local/bin/cc-port-watcher.py"
-      [[ -r "$WATCHER_PY" ]] || WATCHER_PY="$SCRIPT_DIR/cc-port-watcher.py"
-      if [[ -r "$WATCHER_PY" ]]; then
-        python3 "$WATCHER_PY" --once >/dev/null 2>&1 || true
-      fi
-    fi
-    echo "TUNNEL_RECONNECTED"
     exit 0
     ;;
   --status)
@@ -426,6 +499,8 @@ def localize_sync(raw: str) -> str:
         return "конфликт файлов"
     if "watching" in low:
         return "активна"
+    if "checking" in low:
+        return "проверка…"
     if any(k in low for k in ("scanning", "staging", "reconcil", "saving")):
         return "синхронизация…"
     if "stopped" in low or "paused" in low:
@@ -449,15 +524,26 @@ def localize_bot(state_s: str) -> str:
     mapping = {"active": "активен", "inactive": "выключен", "offline": "не в сети", "unknown": "неизвестно"}
     return mapping.get((state_s or "").lower(), state_s or "—")
 
+cua_str = (
+    t("подключён к этому Mac + сервер :99", "bridged to this Mac + server :99")
+    if (st.get("cuaBridgeEnabled") and st.get("cuaBridgeLive"))
+    else (
+        t("только экран сервера :99 (мост выкл.)", "server :99 only (Mac bridge off)")
+        if not st.get("cuaBridgeEnabled", True)
+        else t("только экран сервера :99", "server :99 only")
+    )
+)
 rows = [
     (t("Сервер", "Server"), f"{ip} ({loc}) — {state}"),
     (t("Выход", "Egress"), localize_egress(st)),
     (t("Синхронизация", "Sync"), localize_sync(st.get("mutagenStatus") or "")),
-    (t("Лок. плагины", "Local plugins"), q_str),
+    (t("Computer Use", "Computer Use"), cua_str),
     (t("Порты", "Ports"), ports_str),
-    (t("Сессии", "Sessions"), f"{sess_str}{claude_part}  |  {t('Бот', 'Architect')}: {localize_bot(st.get('architectState') or '')}"),
+    (t("Окна", "Sessions"), f"{sess_str}{claude_part}  |  {t('Бот', 'Architect')}: {localize_bot(st.get('architectState') or '')}"),
     (t("Ресурсы", "Resources"), f"{disk} · {t('нагрузка', 'load')} {load1} · {age_str}"),
 ]
+if st.get("localClaudeRunning") or not st.get("quarantineActive", True):
+    rows.insert(3, (t("Лок. Claude", "Local Claude"), q_str))
 for label, val in rows:
     print(f"{label:<14} : {val}")
 PY
@@ -555,7 +641,7 @@ esac
 SKIP_AUTOSYNC_FOR_META=0
 if (( CLAUDE_PASSTHROUGH == 1 && ${#CLAUDE_ARGS[@]} > 0 )); then
   case "${CLAUDE_ARGS[0]}" in
-    auth|mcp|plugin|plugins|doctor|update|upgrade|install|uninstall|setup-token|-v|--version|-h|--help)
+    auth|mcp|plugin|plugins|agents|doctor|logs|stop|kill|rm|update|upgrade|install|uninstall|setup-token|-v|--version|-h|--help)
       SKIP_AUTOSYNC_FOR_META=1
       ;;
   esac
@@ -612,7 +698,7 @@ if (( CLAUDE_PASSTHROUGH == 1 )); then
   if (( ARG_COUNT > 0 )); then
     QUOTED_CLAUDE_ARGS="$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' "${CLAUDE_ARGS[@]}")"
     case "${CLAUDE_ARGS[0]}" in
-      auth|mcp|plugin|plugins|agents|doctor|logs|stop|kill|rm|update|setup-token|install|uninstall)
+      auth|mcp|plugin|plugins|agents|doctor|logs|stop|kill|rm|update|upgrade|setup-token|install|uninstall)
         ONE_SHOT_SUBCMD=1
         ;;
     esac
@@ -702,34 +788,62 @@ else
   TMUX_INNER=" bash -lc ${INNER_SCRIPT_Q}"
 fi
 
-if [[ -n "$EXPLICIT_SESSION" ]]; then
-  REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; if tmux has-session -t '=${SESSION}' 2>/dev/null; then exec tmux attach-session -t '=${SESSION}'; else exec tmux new-session -s '${SESSION}'${TMUX_INNER}; fi"
-elif [[ -n "$QUOTED_CLAUDE_ARGS" ]]; then
-  REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; TGT=\$(tmux list-sessions -F '#{session_name}' 2>/dev/null | python3 -c 'import sys
-base=sys.argv[1]; used={l.strip() for l in sys.stdin if l.strip()}
-for n in [base]+[f\"{base}-{i}\" for i in range(2,33)]:
- if n not in used: print(n); sys.exit(0)
-print(f\"{base}-33\")' '${SESSION}'); exec tmux new-session -s \"\${TGT}\"${TMUX_INNER}"
-else
-  REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; PICK=\$(tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null | python3 -c 'import re,sys
-base=sys.argv[1]; s={}
-for l in sys.stdin:
- p=l.strip().split()
- if len(p)>=2 and p[1].isdigit(): s[p[0]]=int(p[1])
-cands=[base]+[f\"{base}-{i}\" for i in range(2,33)]
-extra=sorted(n for n in s if n not in cands and re.fullmatch(re.escape(base)+r\"-[0-9]+\",n))
-for n in cands+extra:
- if n in s and s[n]==0: print(\"attach\",n); sys.exit(0)
-for n in cands:
- if n not in s: print(\"new\",n); sys.exit(0)
-print(\"attach\",base)' '${SESSION}'); ACT=\${PICK%% *}; TGT=\${PICK#* }; if [ \"\$ACT\" = attach ]; then exec tmux attach-session -t \"=\${TGT}\"; else exec tmux new-session -s \"\${TGT}\"${TMUX_INNER}; fi"
+# Pin the exact target tmux session name ONCE before entering the reconnect loop so a mid-session
+# network drop, laptop sleep, or VPN IP rotation re-attaches the SAME live session (`=${PINNED_TGT}`)
+# instead of re-executing `claude "<prompt>"` / `-c` / `-r` or spawning duplicate `proj-2` tabs.
+PINNED_TGT="$SESSION"
+if [[ -z "$EXPLICIT_SESSION" ]]; then
+  set +e
+  TMUX_LIST_OUT="$(ssh -n -o BatchMode=yes -o ConnectTimeout=6 "$SSH_ALIAS" "tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null || true" 2>/dev/null)"
+  PROBE_RC=$?
+  set -e
+  if (( PROBE_RC == 255 && CLAUDE_PASSTHROUGH == 1 )); then
+    if [[ "${CLI_LANG:-$USER_OS_LANG}" == ru* || "${CLI_LANG:-$USER_OS_LANG}" == RU* ]]; then
+      echo "Сервер (${CC_EXPECTED_IPV4:-$SSH_ALIAS}) недоступен — локальный claude не запущен (FAIL-CLOSED). Попробуйте: frontier reconnect или FRONTIER_LOCAL=1 claude." >&2
+    else
+      echo "Frontier FAIL-CLOSED: server (${CC_EXPECTED_IPV4:-$SSH_ALIAS}) is unreachable — refusing to run local claude. Run 'frontier reconnect' or 'FRONTIER_LOCAL=1 claude'." >&2
+    fi
+    exit 77
+  fi
+  if (( PROBE_RC == 0 )); then
+    if [[ -n "$QUOTED_CLAUDE_ARGS" ]]; then
+      PINNED_TGT="$(printf '%s\n' "$TMUX_LIST_OUT" | python3 -c '
+import sys
+base = sys.argv[1]
+used = {line.strip().split()[0] for line in sys.stdin if line.strip()}
+for n in [base] + [f"{base}-{i}" for i in range(2, 33)]:
+    if n not in used:
+        print(n)
+        sys.exit(0)
+print(f"{base}-33")
+' "$SESSION")"
+    else
+      PICK_OUT="$(printf '%s\n' "$TMUX_LIST_OUT" | pick_tmux_session_from_list "$SESSION")"
+      PINNED_TGT="${PICK_OUT#* }"
+    fi
+  fi
 fi
+
+# Sanitize pinned session defensively
+PINNED_TGT="${PINNED_TGT:-$SESSION}"
+if [[ ! "$PINNED_TGT" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  PINNED_TGT="$SESSION"
+fi
+
+if [[ -t 1 ]]; then
+  printf '\033]0;[VPS · %s] %s\007' "$CF_LOC" "$PINNED_TGT"
+fi
+
+FIRST_REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; if tmux has-session -t '=${PINNED_TGT}' 2>/dev/null; then exec tmux attach-session -t '=${PINNED_TGT}'; else exec tmux new-session -s '${PINNED_TGT}'${TMUX_INNER}; fi"
+# On reconnect after an established session dropped, detach any zombie SSH client (`-d`) and reattach `=${PINNED_TGT}`;
+# if the pinned session already finished cleanly while offline, exit 0 without re-running initial prompt/args.
+REATTACH_REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; if tmux has-session -t '=${PINNED_TGT}' 2>/dev/null; then exec tmux attach-session -d -t '=${PINNED_TGT}'; else exit 0; fi"
 
 if [[ "$MODE" == "mosh" ]] && command -v mosh >/dev/null 2>&1; then
   set +e
   run_interactive_cmd env TERM="$REMOTE_TERM" MOSH_TITLE_NOPREFIX=1 mosh --family=inet --predict=adaptive --port=60000:60010 \
     --ssh="ssh -o ControlMaster=no -o ControlPath=none" \
-    "$SSH_ALIAS" -- bash -lc "$REMOTE_CMD"
+    "$SSH_ALIAS" -- bash -lc "$FIRST_REMOTE_CMD"
   MRC=$?
   set -e
   if (( MRC == 0 || MRC == 77 || MRC == 130 )); then
@@ -742,8 +856,10 @@ BACKOFF=1
 CONNECTED_ONCE=0
 while true; do
   T_START=$(date +%s)
+  CUR_REMOTE_CMD="$FIRST_REMOTE_CMD"
+  (( CONNECTED_ONCE == 1 )) && CUR_REMOTE_CMD="$REATTACH_REMOTE_CMD"
   set +e
-  run_interactive_cmd env TERM="$REMOTE_TERM" ssh -o ConnectTimeout=6 -t "$SSH_ALIAS" "$REMOTE_CMD"
+  run_interactive_cmd env TERM="$REMOTE_TERM" ssh -o ConnectTimeout=6 -t "$SSH_ALIAS" "$CUR_REMOTE_CMD"
   RC=$?
   set -e
   T_ELAPSED=$(( $(date +%s) - T_START ))
@@ -767,8 +883,10 @@ while true; do
   else
     echo "Connection dropped (exit $RC), reconnecting in ${BACKOFF}s..." >&2
   fi
-  ssh -O exit "$SSH_ALIAS" >/dev/null 2>&1 || true
-  rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" 2>/dev/null || true
+  if ! ssh -O check "$SSH_ALIAS" >/dev/null 2>&1; then
+    ssh -O exit "$SSH_ALIAS" >/dev/null 2>&1 || true
+    rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" 2>/dev/null || true
+  fi
   sleep "$BACKOFF"
   (( BACKOFF < 8 )) && BACKOFF=$(( BACKOFF * 2 ))
 done

@@ -28,6 +28,8 @@ ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" \
   "SUDO=''; [ \$(id -u) -eq 0 ] || SUDO='sudo'; exec \$SUDO bash -s -- ${RB_ARGS_Q}" <<'REMOTE_RB'
 set -euo pipefail
 ADMIN_USER="$1"
+exec 9>/run/frontier-release.lock
+flock -w 60 9 || { echo "ROLLBACK ERROR: another release/settings operation is in progress" >&2; exit 1; }
 STAGE_DIR="$(mktemp -d /run/frontier-rb.XXXXXX)"
 chmod 700 "$STAGE_DIR"
 trap 'rm -rf "$STAGE_DIR"' EXIT
@@ -40,12 +42,12 @@ PREV_DIR=$(readlink -f /opt/frontier/previous)
 CUR_DIR=$(readlink -f /opt/frontier/current 2>/dev/null || true)
 [[ -d "$PREV_DIR" ]] || { echo "ROLLBACK ERROR: target $PREV_DIR missing" >&2; exit 1; }
 
-ln -sfn "$PREV_DIR" /opt/frontier/current
+ln -sfnT "$PREV_DIR" /opt/frontier/current
 if [[ -n "$CUR_DIR" && "$CUR_DIR" != "$PREV_DIR" && -d "$CUR_DIR" ]]; then
-  ln -sfn "$CUR_DIR" /opt/frontier/previous
+  ln -sfnT "$CUR_DIR" /opt/frontier/previous
 fi
-ln -sfn /opt/frontier/current/vps-stack/owner-mechanisms /opt/frontier/owner-mechanisms
-ln -sfn /opt/frontier/current/vps-stack/architect-linux /opt/frontier/architect-linux
+ln -sfnT /opt/frontier/current/vps-stack/owner-mechanisms /opt/frontier/owner-mechanisms
+ln -sfnT /opt/frontier/current/vps-stack/architect-linux /opt/frontier/architect-linux
 ln -sfn /opt/frontier/architect-linux/bin/arch /usr/local/bin/archi
 
 install -m 755 "$PREV_DIR/vps/bin/xdg-open" /usr/local/bin/xdg-open
@@ -61,6 +63,7 @@ fi
 install -m 755 "$PREV_DIR/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-inspect
 install -m 755 "$PREV_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$PREV_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
+[[ -f "$PREV_DIR/vps/bin/cc-cua-mcp" ]] && install -m 755 "$PREV_DIR/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
 install -m 755 "$PREV_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 [[ -f "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
 [[ -f "$PREV_DIR/iac/configs/cc-safe-write.py" ]] && install -m 755 -o root -g root "$PREV_DIR/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
@@ -155,15 +158,15 @@ safe_write_claude() {
 
 if [[ -f "$PREV_DIR/iac/configs/CLAUDE-vps.md" ]]; then
   cp "$PREV_DIR/iac/configs/CLAUDE-vps.md" "$STAGE_DIR/CLAUDE.md"
-  if [[ -f /home/claude/owner-voice/APPROACH.md ]]; then
-    printf '\n- Follow `/home/claude/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$STAGE_DIR/CLAUDE.md"
+  if [[ -f /etc/claude-code/owner-voice/APPROACH.md ]]; then
+    printf '\n- Follow `/etc/claude-code/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$STAGE_DIR/CLAUDE.md"
   fi
   safe_write_claude "$STAGE_DIR/CLAUDE.md" ".claude/CLAUDE.md" 644 root:claude 1
 fi
 
 NEW_MANAGED_SHA=""
 MANAGED_TMPL="$PREV_DIR/iac/configs/managed-settings-vps.json"
-if [[ -f /home/claude/owner-voice/APPROACH.md && -f "$PREV_DIR/iac/configs/managed-settings-owner.json" ]]; then
+if [[ -f /etc/claude-code/owner-voice/APPROACH.md && -f "$PREV_DIR/iac/configs/managed-settings-owner.json" ]]; then
   MANAGED_TMPL="$PREV_DIR/iac/configs/managed-settings-owner.json"
 fi
 if [[ -f "$MANAGED_TMPL" ]]; then
@@ -195,7 +198,7 @@ if [[ -r /etc/cc-hygiene/config.env ]]; then
     chmod 755 /usr/local/bin/claude
   fi
   SETTINGS_TMPL="$PREV_DIR/iac/configs/claude-settings-vps.json"
-  if [[ -f /home/claude/owner-voice/APPROACH.md && -f "$PREV_DIR/iac/configs/claude-settings-owner.json" ]]; then
+  if [[ -f /etc/claude-code/owner-voice/APPROACH.md && -f "$PREV_DIR/iac/configs/claude-settings-owner.json" ]]; then
     SETTINGS_TMPL="$PREV_DIR/iac/configs/claude-settings-owner.json"
   fi
   if [[ -f "$SETTINGS_TMPL" ]]; then
@@ -240,8 +243,8 @@ PY
     NEW_SHA=$(sha256sum "$STAGE_DIR/settings.json" | awk '{print $1}')
     safe_write_claude "$STAGE_DIR/settings.json" ".claude/settings.json" 644 root:claude 1
 
-    python3 - "/etc/cc-hygiene/config.env" "$NEW_SHA" "$NEW_MANAGED_SHA" <<'PY'
-import os, sys
+    python3 -I - "/etc/cc-hygiene/config.env" "$NEW_SHA" "$NEW_MANAGED_SHA" <<'PY'
+import grp, os, sys, tempfile
 cfg_p, s_sha, m_sha = sys.argv[1:4]
 lines = open(cfg_p, encoding="utf-8").readlines()
 out = []
@@ -259,13 +262,18 @@ if not seen_s:
     out.append(f'EXPECTED_SETTINGS_SHA256="{s_sha}"\n')
 if not seen_ms:
     out.append(f'EXPECTED_MANAGED_SETTINGS_SHA256="{m_sha}"\n')
-tmp = cfg_p + ".tmp"
-with open(tmp, "w", encoding="utf-8") as f:
-    f.writelines(out)
-os.chmod(tmp, 0o640)
-os.replace(tmp, cfg_p)
+claude_gid = grp.getgrnam("claude").gr_gid
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cfg_p), prefix=".config.env.")
+try:
+    os.fchmod(fd, 0o640)
+    os.fchown(fd, 0, claude_gid)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(out)
+    os.replace(tmp, cfg_p)
+except Exception:
+    os.unlink(tmp)
+    raise
 PY
-    chown root:claude /etc/cc-hygiene/config.env
   fi
 fi
 

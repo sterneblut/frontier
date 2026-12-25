@@ -261,7 +261,7 @@ if (( HEADLESS_AUDIT == 1 )); then
   SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
   PROBE_PORT=$(( 19400 + (RANDOM % 500) ))
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" \
-    "timeout 22 python3 - ${PROBE_PORT}" <<'REMOTE_PROBE' >/dev/null 2>&1 &
+    "timeout 22 python3 - ${PROBE_PORT} frontier-auth-probe" <<'REMOTE_PROBE' >/dev/null 2>&1 &
 import http.server, json, socketserver, sys
 port = int(sys.argv[1])
 HTML = """<!doctype html><meta charset="utf-8"><title>PENDING</title><script>
@@ -490,147 +490,220 @@ fi
 
 EGRESS_SIG="${EXPECTED_IP}|${EXPECTED_LOC}|${EXPECTED_TZ}|${SOCKS_PORT}|${AUTH_LANG}|${AUTH_ACCEPT_LANG}"
 EGRESS_FILE="${PROFILE_DIR}/.frontier-egress"
+LOCK_FILE="${PROFILE_DIR}.lock"
+mkdir -p "$(dirname "$PROFILE_DIR")"
 
-# Check SingletonLock AND live process table BEFORE touching Preferences/Local State on disk
-set +e
-python3 - "$PROFILE_DIR" "$SOCKS_PORT" "$EGRESS_FILE" "$EGRESS_SIG" <<'PY'
-import os, re, shlex, subprocess, sys
+# Serialize SingletonLock inspection, profile seeding, and Phase-1 launch with flock so
+# concurrent URL opens can never race on Preferences or SingletonSocket.
+python3 - "$CHROME_BIN" "$PROFILE_DIR" "$EXPECTED_TZ" "$AUTH_LANG" "$AUTH_ACCEPT_LANG" "$SOCKS_PORT" "$EGRESS_FILE" "$EGRESS_SIG" "$TARGET_URL" "$LOCK_FILE" "${CHROME_FLAGS[@]}" <<'PY'
+import fcntl, json, os, platform, re, shlex, subprocess, sys, tempfile, time
 from pathlib import Path
 
-prof = Path(sys.argv[1])
-socks_port = sys.argv[2]
-egress_file = Path(sys.argv[3])
-expected_sig = sys.argv[4]
-
-ps_out = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True, errors="ignore")
-procs: dict[int, str] = {}
-for line in ps_out.splitlines():
-    m = re.match(r"\s*(\d+)\s+(.*)", line)
-    if m:
-        procs[int(m.group(1))] = m.group(2)
-
-matched_cmds: list[str] = []
-lock = prof / "SingletonLock"
-if lock.is_symlink():
-    try:
-        target = os.readlink(lock)
-        m_pid = re.search(r"-(\d+)$", target)
-        if m_pid:
-            pid = int(m_pid.group(1))
-            if pid in procs:
-                matched_cmds.append(procs[pid])
-    except OSError:
-        pass
-
-needle = f"--user-data-dir={prof}"
-for cmdline in procs.values():
-    if needle not in cmdline:
-        continue
-    try:
-        toks = shlex.split(cmdline)
-    except ValueError:
-        toks = cmdline.split()
-    if needle in toks and cmdline not in matched_cmds:
-        matched_cmds.append(cmdline)
-
-if not matched_cmds:
-    sys.exit(0)  # Not running
-
-req_proxy = f"--proxy-server=socks5://127.0.0.1:{socks_port}"
-req_substrings = (
-    req_proxy,
-    "--proxy-bypass-list=<-loopback>",
-    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
-    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-    "--disable-quic",
-)
-has_safe_flags = False
-for c in matched_cmds:
-    if all(req in c for req in req_substrings):
-        has_safe_flags = True
-        break
-prev_sig = egress_file.read_text(encoding="utf-8", errors="ignore").strip() if egress_file.is_file() else ""
-if not has_safe_flags or prev_sig != expected_sig:
-    sys.stderr.write(
-        "FAIL-CLOSED: isolated auth browser is already running with missing or stale egress/proxy flags "
-        f"(sig={prev_sig or 'UNKNOWN'} != {expected_sig}, proxy_flags_ok={has_safe_flags}). "
-        "Close that browser window first.\n"
-    )
-    sys.exit(77)
-
-sys.exit(10)  # Running and verified safe
-PY
-RUNNING_RC=$?
-set -e
-
-if (( RUNNING_RC == 77 )); then
-  exit 77
-fi
-
-PROFILE_ALREADY_RUNNING=0
-if (( RUNNING_RC == 10 )); then
-  PROFILE_ALREADY_RUNNING=1
-else
-  seed_profile_prefs "$PROFILE_DIR" "$AUTH_ACCEPT_LANG" "$SOCKS_PORT"
-  TMP_EG="$(mktemp "${PROFILE_DIR}/.frontier-egress.XXXXXX")"
-  printf '%s\n' "$EGRESS_SIG" > "$TMP_EG"
-  chmod 600 "$TMP_EG"
-  mv -f "$TMP_EG" "$EGRESS_FILE"
-fi
-
-# Launch with clean environment (all LC_* and LANGUAGE scrubbed)
-# On macOS, Phase 1 starts --no-startup-window with -AppleLanguages/-AppleLocale so Cocoa sets the
-# ICU/Intl locale cleanly without Chromium opening a bogus http://(en-us)/ tab, then Phase 2 opens TARGET_URL.
-python3 - "$CHROME_BIN" "$PROFILE_DIR" "$EXPECTED_TZ" "$AUTH_LANG" "$TARGET_URL" "$PROFILE_ALREADY_RUNNING" "${CHROME_FLAGS[@]}" <<'PY'
-import os, platform, subprocess, sys, time
-from pathlib import Path
-
-chrome, prof_s, tz, auth_lang, target_url, already_s = sys.argv[1:7]
-flags = sys.argv[7:]
+chrome, prof_s, tz, auth_lang, accept_lang, socks_port, egress_file_s, expected_sig, target_url, lock_file_s = sys.argv[1:11]
+flags = sys.argv[11:]
 prof = Path(prof_s)
-already_running = (already_s == "1")
+egress_file = Path(egress_file_s)
 
-env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k != "LANGUAGE"}
-env["TZ"] = tz
-env["LANG"] = "en_US.UTF-8"
-env["LC_ALL"] = "en_US.UTF-8"
+def seed_profile_prefs() -> None:
+    (prof / "Default").mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(prof, 0o700)
+    os.chmod(prof / "Default", 0o700)
 
-if platform.system() == "Darwin" and not already_running:
-    apple_locale = auth_lang.replace("-", "_")
-    phase1_cmd = [
+    def merge_json(path: Path, updates) -> None:
+        data = {}
+        if path.is_file() and not path.is_symlink():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        updates(data)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            os.replace(tmp, path)
+        except Exception:
+            os.unlink(tmp)
+            raise
+
+    def patch_prefs(d: dict) -> None:
+        webrtc = d.setdefault("webrtc", {})
+        if not isinstance(webrtc, dict):
+            webrtc = {}
+            d["webrtc"] = webrtc
+        webrtc["ip_handling_policy"] = "disable_non_proxied_udp"
+        webrtc.pop("multiple_routes_enabled", None)
+        webrtc.pop("nonproxied_udp_enabled", None)
+
+        intl = d.setdefault("intl", {})
+        if not isinstance(intl, dict):
+            intl = {}
+            d["intl"] = intl
+        intl["accept_languages"] = accept_lang
+        intl["selected_languages"] = accept_lang
+
+        net = d.setdefault("net", {})
+        if not isinstance(net, dict):
+            net = {}
+            d["net"] = net
+        net["network_prediction_options"] = 2
+        d.pop("dns_prefetching", None)
+
+        d["proxy"] = {
+            "mode": "fixed_servers",
+            "server": f"socks5://127.0.0.1:{socks_port}",
+            "bypass_list": "<-loopback>",
+        }
+
+        profile_cfg = d.setdefault("profile", {})
+        if not isinstance(profile_cfg, dict):
+            profile_cfg = {}
+            d["profile"] = profile_cfg
+        content_vals = profile_cfg.setdefault("default_content_setting_values", {})
+        if not isinstance(content_vals, dict):
+            content_vals = {}
+            profile_cfg["default_content_setting_values"] = content_vals
+        content_vals["geolocation"] = 2
+        content_vals["media_stream_mic"] = 2
+        content_vals["media_stream_camera"] = 2
+
+    def patch_local_state(d: dict) -> None:
+        doh = d.setdefault("dns_over_https", {})
+        if not isinstance(doh, dict):
+            doh = {}
+            d["dns_over_https"] = doh
+        doh["mode"] = "off"
+
+        async_dns = d.setdefault("async_dns", {})
+        if not isinstance(async_dns, dict):
+            async_dns = {}
+            d["async_dns"] = async_dns
+        async_dns["enabled"] = False
+
+    merge_json(prof / "Default" / "Preferences", patch_prefs)
+    merge_json(prof / "Local State", patch_local_state)
+
+lock_fd = os.open(lock_file_s, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    os.fchmod(lock_fd, 0o600)
+except OSError:
+    pass
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+    ps_out = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True, errors="ignore")
+    procs = {}
+    for line in ps_out.splitlines():
+        m = re.match(r"\s*(\d+)\s+(.*)", line)
+        if m:
+            procs[int(m.group(1))] = m.group(2)
+
+    matched_cmds = []
+    lock_sym = prof / "SingletonLock"
+    if lock_sym.is_symlink():
+        try:
+            target = os.readlink(lock_sym)
+            m_pid = re.search(r"-(\d+)$", target)
+            if m_pid:
+                pid = int(m_pid.group(1))
+                if pid in procs:
+                    matched_cmds.append(procs[pid])
+        except OSError:
+            pass
+
+    needle = f"--user-data-dir={prof}"
+    for cmdline in procs.values():
+        if needle not in cmdline:
+            continue
+        try:
+            toks = shlex.split(cmdline)
+        except ValueError:
+            toks = cmdline.split()
+        if needle in toks and cmdline not in matched_cmds:
+            matched_cmds.append(cmdline)
+
+    already_running = False
+    if matched_cmds:
+        req_substrings = (
+            f"--proxy-server=socks5://127.0.0.1:{socks_port}",
+            "--proxy-bypass-list=<-loopback>",
+            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--disable-quic",
+        )
+        has_safe_flags = any(all(req in c for req in req_substrings) for c in matched_cmds)
+        prev_sig = egress_file.read_text(encoding="utf-8", errors="ignore").strip() if egress_file.is_file() else ""
+        if not has_safe_flags or prev_sig != expected_sig:
+            sys.stderr.write(
+                "FAIL-CLOSED: isolated auth browser is already running with missing or stale egress/proxy flags "
+                f"(sig={prev_sig or 'UNKNOWN'} != {expected_sig}, proxy_flags_ok={has_safe_flags}). "
+                "Close that browser window first.\n"
+            )
+            sys.exit(77)
+        already_running = True
+    else:
+        seed_profile_prefs()
+        fd_eg, tmp_eg = tempfile.mkstemp(dir=str(prof), prefix=".frontier-egress.")
+        try:
+            os.fchmod(fd_eg, 0o600)
+            with os.fdopen(fd_eg, "w", encoding="utf-8") as f:
+                f.write(expected_sig + "\n")
+            os.replace(tmp_eg, egress_file)
+        except Exception:
+            os.unlink(tmp_eg)
+            raise
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k != "LANGUAGE"}
+    env["TZ"] = tz
+    env["LANG"] = "en_US.UTF-8"
+    env["LC_ALL"] = "en_US.UTF-8"
+
+    if platform.system() == "Darwin" and not already_running:
+        apple_locale = auth_lang.replace("-", "_")
+        phase1_cmd = [
+            chrome,
+            f"--user-data-dir={prof_s}",
+            *flags,
+            "--no-startup-window",
+            "-AppleLanguages", f"({auth_lang})",
+            "-AppleLocale", apple_locale,
+        ]
+        p1 = subprocess.Popen(phase1_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        sock_file = prof / "SingletonSocket"
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < deadline:
+            if p1.poll() is not None:
+                break
+            if sock_file.exists():
+                time.sleep(0.15)
+                ready = True
+                break
+            time.sleep(0.05)
+        if not ready:
+            try:
+                p1.terminate()
+            except OSError:
+                pass
+            sys.stderr.write("FAIL-CLOSED: isolated browser did not initialize SingletonSocket within 15s; refusing to launch unisolated window.\n")
+            sys.exit(77)
+
+    phase2_cmd = [
         chrome,
         f"--user-data-dir={prof_s}",
         *flags,
-        "--no-startup-window",
-        "-AppleLanguages", f"({auth_lang})",
-        "-AppleLocale", apple_locale,
+        "--",
+        target_url,
     ]
-    p1 = subprocess.Popen(phase1_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    sock_file = prof / "SingletonSocket"
-    deadline = time.monotonic() + 15.0
-    ready = False
-    while time.monotonic() < deadline:
-        if p1.poll() is not None:
-            break
-        if sock_file.exists():
-            time.sleep(0.15)
-            ready = True
-            break
-        time.sleep(0.05)
-    if not ready:
-        try:
-            p1.terminate()
-        except OSError:
-            pass
-        sys.stderr.write("FAIL-CLOSED: isolated browser did not initialize SingletonSocket within 15s; refusing to launch unisolated window.\n")
-        sys.exit(77)
-
-phase2_cmd = [
-    chrome,
-    f"--user-data-dir={prof_s}",
-    *flags,
-    "--",
-    target_url,
-]
-subprocess.Popen(phase2_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    subprocess.Popen(phase2_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+finally:
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    os.close(lock_fd)
 PY

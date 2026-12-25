@@ -4,7 +4,7 @@
 // this proxy substitutes the real @BotFather token upstream, enforces a strict Bot API method allowlist,
 // scrubs the token from all responses and headers, and pins chat-scoped calls strictly to the locked owner chat_id.
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const TOKEN_FILE = process.env.TG_PROXY_TOKEN_FILE ?? "/etc/architect-secrets/private/telegram-bot.token";
@@ -70,19 +70,29 @@ const CHAT_SCOPED_ALLOWED_METHODS = new Set([
 
 const NUMERIC_CHAT_ID_RE = /^-?\d{1,20}$/;
 
-function loadLockedOwnerId(): string | null {
-  if (!LOCKED_OWNER_FILE || !existsSync(LOCKED_OWNER_FILE)) return null;
+let lockedOwnerId: string | null = null;
+let lockedOwnerSig = "";
+
+function refreshLockedOwnerId(): string | null {
+  if (!LOCKED_OWNER_FILE) return null;
   try {
+    const st = statSync(LOCKED_OWNER_FILE);
+    const sig = `${st.ino}:${st.mtimeMs}:${st.size}`;
+    if (sig === lockedOwnerSig) return lockedOwnerId;
     const raw = JSON.parse(readFileSync(LOCKED_OWNER_FILE, "utf8")) as Record<string, unknown>;
     const val = raw.id ?? raw.chatId ?? raw.chat_id;
     const s = val !== undefined && val !== null ? String(val).trim() : "";
-    return NUMERIC_CHAT_ID_RE.test(s) ? s : null;
+    lockedOwnerId = NUMERIC_CHAT_ID_RE.test(s) ? s : null;
+    lockedOwnerSig = sig;
+    return lockedOwnerId;
   } catch {
+    lockedOwnerId = null;
+    lockedOwnerSig = "";
     return null;
   }
 }
 
-let lockedOwnerId: string | null = loadLockedOwnerId();
+refreshLockedOwnerId();
 
 function persistLockedOwnerId(chatId: string): boolean {
   if (!LOCKED_OWNER_FILE) return true;
@@ -90,10 +100,13 @@ function persistLockedOwnerId(chatId: string): boolean {
     const dir = dirname(LOCKED_OWNER_FILE);
     const tmp = join(dir, `.owner.${process.pid}.${Date.now()}.tmp`);
     const payload = JSON.stringify({ id: Number(chatId), lockedAtUtc: new Date().toISOString() }, null, 2) + "\n";
-    writeFileSync(tmp, payload, { mode: 0o640 });
-    chmodSync(tmp, 0o640);
+    // Mode 0644 so User=claude (sapfir-architect) can read the authoritative owner chat_id
+    // without ever having write permission on /etc/architect-secrets/owner.json.
+    writeFileSync(tmp, payload, { mode: 0o644 });
+    chmodSync(tmp, 0o644);
     renameSync(tmp, LOCKED_OWNER_FILE);
-    lockedOwnerId = chatId;
+    lockedOwnerSig = "";
+    refreshLockedOwnerId();
     return true;
   } catch (e) {
     console.error(`tg-proxy: failed to lock owner chat_id in ${LOCKED_OWNER_FILE}: ${String(e)}`);
@@ -103,31 +116,47 @@ function persistLockedOwnerId(chatId: string): boolean {
 
 function tryPinOwnerFromGetUpdates(bodyText: string): void {
   if (!LOCKED_OWNER_FILE || !PAIR_FILE || !existsSync(PAIR_FILE)) return;
-  if (lockedOwnerId === null) lockedOwnerId = loadLockedOwnerId();
-  if (lockedOwnerId !== null) return;
-  let pair: { hash?: string; expires?: number; attempts?: number };
+  if (refreshLockedOwnerId() !== null) return;
+  let pair: { hash?: string; expires?: number; attempts?: number; lastUpdateId?: number };
   try {
-    pair = JSON.parse(readFileSync(PAIR_FILE, "utf8")) as { hash?: string; expires?: number; attempts?: number };
+    pair = JSON.parse(readFileSync(PAIR_FILE, "utf8")) as {
+      hash?: string;
+      expires?: number;
+      attempts?: number;
+      lastUpdateId?: number;
+    };
   } catch {
     return;
   }
   if (!pair.hash || typeof pair.expires !== "number" || Date.now() > pair.expires || (pair.attempts ?? 0) >= 5) {
     return;
   }
-  let parsed: { ok?: boolean; result?: Array<{ message?: { chat?: { id?: number; type?: string }; from?: { id?: number }; text?: string } }> };
+  let parsed: {
+    ok?: boolean;
+    result?: Array<{
+      update_id?: number;
+      message?: { chat?: { id?: number; type?: string }; from?: { id?: number }; text?: string };
+    }>;
+  };
   try {
     parsed = JSON.parse(bodyText);
   } catch {
     return;
   }
   if (!parsed.ok || !Array.isArray(parsed.result)) return;
+  const prevSeenUpdateId = typeof pair.lastUpdateId === "number" ? pair.lastUpdateId : 0;
+  let maxSeenUpdateId = prevSeenUpdateId;
   for (const upd of parsed.result) {
+    const uid = typeof upd?.update_id === "number" ? upd.update_id : undefined;
+    if (uid !== undefined && uid <= prevSeenUpdateId) continue;
+    if (uid !== undefined && uid > maxSeenUpdateId) maxSeenUpdateId = uid;
     const msg = upd?.message;
     if (!msg || msg.chat?.type !== "private" || typeof msg.from?.id !== "number") continue;
     const rawText = (msg.text ?? "").replace(/\s+/g, " ").trim();
-    const mCode = rawText.match(/^(?:\/(?:start|pair)(?:@\w+)?\s*)?(\d{6})$/);
+    const mCode = rawText.match(/^(?:\/(?:start|pair)(?:@\w+)?\s*)?([0-9]{6}|[0-9a-fA-F]{16,64})$/);
     if (!mCode) continue;
-    const digest = createHash("sha256").update(mCode[1]).digest("hex");
+    const candidate = mCode[1].length === 6 ? mCode[1] : mCode[1].toLowerCase();
+    const digest = createHash("sha256").update(candidate).digest("hex");
     if (digest === pair.hash) {
       const uidStr = String(msg.from.id);
       if (NUMERIC_CHAT_ID_RE.test(uidStr) && persistLockedOwnerId(uidStr)) {
@@ -138,6 +167,7 @@ function tryPinOwnerFromGetUpdates(bodyText: string): void {
       return;
     }
     pair.attempts = (pair.attempts ?? 0) + 1;
+    pair.lastUpdateId = maxSeenUpdateId;
     if (pair.attempts >= 5) {
       try {
         rmSync(PAIR_FILE, { force: true });
@@ -339,17 +369,15 @@ Bun.serve({
       }
       dropContentType = Boolean(checked.dropContentType);
       if (checked.chatId !== null) {
-        if (lockedOwnerId === null) {
-          lockedOwnerId = loadLockedOwnerId();
-        }
-        if (lockedOwnerId === null) {
+        const currentOwner = refreshLockedOwnerId();
+        if (currentOwner === null) {
           if (!ALLOW_TOFU) {
             return errorJson(403, "owner chat_id not paired yet (complete pairing with 'frontier telegram pair')");
           }
           if (!persistLockedOwnerId(checked.chatId)) {
             return errorJson(403, "unable to lock owner chat_id");
           }
-        } else if (checked.chatId !== lockedOwnerId) {
+        } else if (checked.chatId !== currentOwner) {
           return errorJson(403, "chat_id mismatch blocked by frontier tg-proxy owner lock");
         }
       }

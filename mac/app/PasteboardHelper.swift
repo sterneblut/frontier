@@ -167,10 +167,13 @@ case "smart-paste":
     }
     let allFileURLs = extractFileURLs(pb)
     if !allFileURLs.isEmpty {
-        let regularFiles = allFileURLs.filter {
-            var isDir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: $0, isDirectory: &isDir) && !isDir.boolValue
-        }
+        let regularFiles = Array(allFileURLs.filter { path in
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                  let ftype = attrs[.type] as? FileAttributeType else {
+                return false
+            }
+            return ftype == .typeRegular
+        }.prefix(20))
         if !regularFiles.isEmpty {
             let pusher = resolveHelper("cc-push-drop-file")
             var remotePaths: [String] = []

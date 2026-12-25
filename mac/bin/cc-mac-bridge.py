@@ -27,11 +27,12 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 HOME = Path.home()
 FRONTIER_DIR = HOME / ".frontier"
@@ -306,11 +307,14 @@ def is_local_or_loopback_host(host: str) -> bool:
 
 
 def resolves_to_local_or_private(host: str, port: int) -> bool:
-    """Block wildcard loopback DNS bypasses (e.g. 127.0.0.1.nip.io:9222, localtest.me:9229)."""
+    """Block wildcard loopback & RFC1918/private DNS rebinding bypasses (e.g. 127.0.0.1.nip.io, 10.0.0.1.sslip.io)."""
     h = host.lower().rstrip(".")
-    # Fast syntactic match for well-known loopback DNS tricks even offline (e.g. CI/unit tests)
+    # Fast syntactic match for well-known loopback/private DNS tricks even offline (e.g. CI/unit tests)
     if re.search(r"(^|\.)(nip\.io|sslip\.io|xip\.io|lvh\.me|localtest\.me|vcap\.me)$", h):
-        if re.search(r"(^|[.-])(127[.-]0[.-]0[.-]1|0[.-]0[.-]0[.-]0|169[.-]254[.-]|localhost|localtest|lvh|vcap)", h):
+        if re.search(
+            r"(^|[.-])(127[.-]0[.-]0[.-]1|0[.-]0[.-]0[.-]0|169[.-]254[.-]|10[.-]\d+[.-]|192[.-]168[.-]|172[.-](?:1[6-9]|2\d|3[01])[.-]|localhost|localtest|lvh|vcap)",
+            h,
+        ):
             return True
     try:
         infos = socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)
@@ -322,7 +326,7 @@ def resolves_to_local_or_private(host: str, port: int) -> bool:
             ip = ipaddress.ip_address(addr_s)
             if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
                 ip = ip.ipv4_mapped
-            if ip.is_loopback or ip.is_unspecified or ip.is_link_local:
+            if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_private:
                 return True
         except ValueError:
             continue
@@ -441,9 +445,18 @@ def record_mirrored_port(port: int) -> None:
         ports = load_mirrored_ports()
         ports.add(port)
         FRONTIER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp = MIRRORED_PORTS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"ports": sorted(ports), "ts": int(time.time())}) + "\n", encoding="utf-8")
-        os.replace(tmp, MIRRORED_PORTS_FILE)
+        fd, tmp_name = tempfile.mkstemp(dir=str(FRONTIER_DIR), prefix=".mirrored-ports.", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"ports": sorted(ports), "ts": int(time.time())}) + "\n")
+            os.replace(tmp_name, MIRRORED_PORTS_FILE)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     except OSError:
         pass
 
@@ -469,6 +482,8 @@ def ensure_local_port_forward(port: int) -> bool:
 
 def handle_payload(req: dict) -> dict:
     global _LAST_CONFIRM_DENY_TS
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        hydrate_linux_graphical_env()
     action = req.get("action")
     dry_run = bool(req.get("dry_run")) or os.environ.get("CC_BRIDGE_DRY_RUN") == "1"
     protected_ports = load_protected_ports()
@@ -674,6 +689,14 @@ def handle_payload(req: dict) -> dict:
 
         cli_bin = resolve_ide_cli(editor)
         if not cli_bin and not dry_run:
+            # macOS fallback: open via vscode:// or cursor:// Remote-SSH URI when CLI is not installed in PATH
+            if sys.platform == "darwin" and norm_diff_path is None:
+                scheme = "vscode" if editor == "code" else "cursor"
+                enc_path = quote(norm_path, safe="/:")
+                suffix = f":{line}:{col or 1}" if (target_type == "file" and line is not None) else ""
+                uri = f"{scheme}://vscode-remote/ssh-remote+{quote(SSH_ALIAS, safe='')}{enc_path}{suffix}"
+                spawn_detached(["/usr/bin/open", uri])
+                return {"ok": True, "route": f"ide-{editor}-uri"}
             return {"ok": False, "error": f"{editor} CLI not found on client"}
         cli_cmd = cli_bin or editor
         if norm_diff_path is not None:
@@ -869,7 +892,11 @@ def serve() -> None:
     if SOCK_PATH.exists() or SOCK_PATH.is_symlink():
         SOCK_PATH.unlink()
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(str(SOCK_PATH))
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(str(SOCK_PATH))
+    finally:
+        os.umask(old_umask)
     os.chmod(SOCK_PATH, 0o600)
     srv.listen(16)
     print(f"cc-mac-bridge listening on {SOCK_PATH}", flush=True)

@@ -61,10 +61,10 @@ case "${1:-help}" in
     echo "=== Systemd ==="
     echo "sapfir-tg-proxy : $(systemctl is-active "$PROXY_UNIT" 2>/dev/null || true)"
     echo "sapfir-architect: $(systemctl is-active "$UNIT" 2>/dev/null || true)"
-    if [[ ! -r "$STATEDIR" ]]; then
-      echo "$(t "Владелец: нужен sudo для проверки ($STATEDIR)" "Owner: run with sudo to inspect ($STATEDIR)")"
-    elif [[ -f "$STATEDIR/owner.json" ]]; then
+    if [[ -f "$SECRETS_DIR/owner.json" || -f "$STATEDIR/owner.json" ]]; then
       echo "$(t "Владелец: сопряжён" "Owner: paired")"
+    elif [[ ! -r "$SECRETS_DIR" && ! -r "$STATEDIR" ]]; then
+      echo "$(t "Владелец: нужен sudo для проверки ($SECRETS_DIR)" "Owner: run with sudo to inspect ($SECRETS_DIR)")"
     else
       echo "$(t "Владелец: не сопряжён (sudo archi pair)" "Owner: not paired (sudo archi pair)")"
     fi
@@ -117,16 +117,18 @@ case "${1:-help}" in
     ;;
   pair)
     if [[ $(id -u) -eq 0 && -d "$SECRETS_DIR" ]]; then
-      # Generate pairing code & SHA-256 hash directly as root into /etc/architect-secrets/pair.json
-      # first, then mirror to claude's state dir (never trust claude-writable pair.json as source).
+      # Generate 128-bit cryptographic pairing token & SHA-256 hash strictly as root into
+      # /etc/architect-secrets/pair.json (0640 root:architect). NEVER copy pair.json into
+      # claude-readable/writable state; tg-proxy verifies and writes root/architect-owned owner.json (0644).
       code=$(python3 -I - "$SECRETS_DIR" <<'PY'
 import grp, hashlib, json, os, secrets, sys, tempfile, time
 sdir = sys.argv[1]
-code = f"{secrets.randbelow(900000) + 100000:06d}"
+code = secrets.token_hex(16)
 payload = json.dumps({
     "hash": hashlib.sha256(code.encode("utf-8")).hexdigest(),
     "expires": int((time.time() + 1800) * 1000),
     "attempts": 0,
+    "lastUpdateId": 0,
 }, indent=2) + "\n"
 fd, tmp = tempfile.mkstemp(dir=sdir, prefix=".pair.")
 try:
@@ -146,21 +148,7 @@ print(code)
 PY
       )
       [[ -n "$code" ]] || { echo "$(t "Ошибка генерации кода привязки." "Failed to generate pairing code.")" >&2; exit 1; }
-      sudo -H -u claude python3 -I - "$STATEDIR" "$SECRETS_DIR/pair.json" <<'PY'
-import os, sys, tempfile
-st_dir, src = sys.argv[1:3]
-os.makedirs(st_dir, mode=0o700, exist_ok=True)
-data = open(src, "rb").read()
-fd, tmp = tempfile.mkstemp(dir=st_dir, prefix=".pair.")
-try:
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.replace(tmp, os.path.join(st_dir, "pair.json"))
-except Exception:
-    os.unlink(tmp)
-    raise
-PY
+      rm -f "$STATEDIR/pair.json" 2>/dev/null || true
     else
       if [[ "$(id -un)" == "claude" ]]; then
         code=$(cd "$ARCH" && ARCH_DATA="$ARCH_DATA" ARCH_CONFIG="$ARCH_CONFIG" ARCH_SECRETS_DIR="$SECRETS_DIR" ARCH_TG_API="$ARCH_TG_API" \

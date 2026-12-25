@@ -28,10 +28,13 @@ try {
   const secret = readHookSecret();
   if (!secret) done();
   const endpoint = isWorker ? `/hook/${route}` : `/hook/any/${route}`;
+  const waitMs = route === "stop" ? 55_000 : 6 * 3600_000 - 60_000;
+  setTimeout(() => done(), waitMs + 5000);
   const res = await fetch(`http://127.0.0.1:${config.hookPort}${endpoint}`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-arch-secret": secret },
     body: JSON.stringify(input),
+    signal: AbortSignal.timeout(waitMs),
   });
   done(res.ok ? await res.json() : undefined);
 } catch {

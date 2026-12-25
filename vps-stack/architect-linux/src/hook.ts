@@ -76,7 +76,9 @@ if (
   existsSync("/etc/cc-hygiene/config.env") &&
   existsSync("/usr/local/bin/cc-hygiene")
 ) {
-  const r = Bun.spawnSync(["/usr/local/bin/cc-hygiene", "preflight"], { stdout: "pipe", stderr: "pipe" });
+  const spawnOpts: { cwd?: string; stdout: "pipe"; stderr: "pipe" } = { stdout: "pipe", stderr: "pipe" };
+  if (input.cwd && existsSync(input.cwd)) spawnOpts.cwd = input.cwd;
+  const r = Bun.spawnSync(["/usr/local/bin/cc-hygiene", "preflight"], spawnOpts);
   if (r.exitCode !== 0) {
     const why = (r.stderr.toString() || r.stdout.toString() || `exit ${r.exitCode}`).trim().slice(0, 240);
     print({
@@ -129,7 +131,11 @@ const host = await askHost(input, isQuestion ? 6 * 3600_000 - 60_000 : 5000);
 if (isQuestion && host.answers) print(out({ permissionDecision: "allow", updatedInput: { ...input.tool_input, answers: host.answers } }));
 // the owner said yes to exactly this with a button: allow from the hook gets it past auto mode's classifier
 if (host.allow) print(out({ permissionDecision: "allow", ...(host.additionalContext ? { additionalContext: host.additionalContext } : {}) }));
-if (verdict.decision === "ask")
-  print(out({ permissionDecision: "ask", permissionDecisionReason: `Нужно «да» владельца в Telegram: ${verdict.reason}`, ...(host.additionalContext ? { additionalContext: host.additionalContext } : {}) }));
+if (verdict.decision === "ask") {
+  const askMsg = isRuLocale
+    ? `Нужно «да» владельца в Telegram: ${verdict.reason}`
+    : `Owner confirmation required in Telegram: ${verdict.reason}`;
+  print(out({ permissionDecision: "ask", permissionDecisionReason: askMsg, ...(host.additionalContext ? { additionalContext: host.additionalContext } : {}) }));
+}
 if (host.additionalContext) print(out({ additionalContext: host.additionalContext }));
 print(null);

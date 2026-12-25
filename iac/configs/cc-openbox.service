@@ -1,0 +1,17 @@
+[Unit]
+Description=Lightweight Openbox window manager on Xvfb :99 for 24/7 Linux Computer Use
+After=cc-xvfb.service
+Wants=cc-xvfb.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:99
+Environment=GTK_MODULES=gail:atk-bridge
+Environment=QT_ACCESSIBILITY=1
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 20); do [ -S /tmp/.X11-unix/X99 ] && exit 0; sleep 0.2; done; exit 1'
+ExecStart=/usr/bin/openbox
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """Root-safe atomic file installer into unprivileged user directories (`O_NOFOLLOW` + `dir_fd`).
 
-Eliminates root-vs-user TOCTOU symlink races when writing immutable root-owned configs
-(`/home/claude/.claude/settings.json`, `CLAUDE.md`, etc.) inside a user-owned home tree.
-Every directory component is traversed with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, the file
-is staged via `O_EXCL | O_NOFOLLOW` inside the opened `dir_fd`, `os.replace` swaps it using
-`dir_fd`, and Linux `FS_IOC_SETFLAGS` (`FS_IMMUTABLE_FL`) is toggled directly on the open fd.
+Eliminates root-vs-user TOCTOU symlink, FIFO, and temp-swap races when writing or removing
+root-owned configs (`/home/claude/.claude/settings.json`, `CLAUDE.md`, etc.) inside a user-owned
+home tree:
+  - Every directory component is traversed with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`.
+  - Existing files are opened with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (immune to FIFO hangs)
+    and verified via `os.fstat(fd)`.
+  - New content is staged, `fchmod`/`fchown`/`fsync`'d BEFORE clearing `FS_IMMUTABLE_FL` on the
+    previous file, and `FS_IMMUTABLE_FL` is restored on failure.
+  - After `os.replace(..., src_dir_fd, dst_dir_fd)`, the destination is reopened via `dir_fd`
+    with `O_NOFOLLOW | O_NONBLOCK` and its `(st_dev, st_ino)` + owner are verified against the
+    staged fd before setting `FS_IMMUTABLE_FL`.
 
 Usage:
   cc-safe-write.py <src_file> <base_dir> <rel_dst> <octal_mode> <uid>:<gid>
                    [--dir-uid-gid <uid>:<gid>] [--dir-mode <octal>] [--immutable]
+  cc-safe-write.py --unlink <base_dir> <rel_dst>
 """
 from __future__ import annotations
 
@@ -34,6 +41,20 @@ def resolve_id(spec: str) -> tuple[int, int]:
     uid = int(u_s) if u_s.isdigit() else pwd.getpwnam(u_s).pw_uid
     gid = int(g_s) if g_s.isdigit() else grp.getgrnam(g_s).gr_gid
     return uid, gid
+
+
+def get_immutable_fd(fd: int) -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    buf = bytearray(8)
+    try:
+        fcntl.ioctl(fd, FS_IOC_GETFLAGS, buf, True)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL):
+            return False
+        raise
+    flags = struct.unpack_from("i", buf, 0)[0]
+    return bool(flags & FS_IMMUTABLE_FL)
 
 
 def set_immutable_fd(fd: int, enable: bool) -> None:
@@ -66,6 +87,75 @@ def open_dir_nofollow(path_or_name: str, dir_fd: int | None = None) -> int:
     return os.open(path_or_name, flags, dir_fd=dir_fd)
 
 
+def _split_rel(rel_dst: str) -> list[str]:
+    parts = [p for p in rel_dst.split("/") if p]
+    if not parts or rel_dst.startswith("/") or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Unsafe relative destination path: {rel_dst!r}")
+    return parts
+
+
+def _open_existing_reg_nonblock(dst_name: str, dir_fd: int) -> tuple[int | None, bool]:
+    """Return `(fd, is_symlink)` for an existing destination without ever blocking on a FIFO."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(dst_name, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, False
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+            return None, True
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise RuntimeError(f"Refusing to operate on non-regular entry (mode={oct(st.st_mode)}): {dst_name}")
+        return fd, False
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def safe_unlink(base_dir: str, rel_dst: str) -> None:
+    parts = _split_rel(rel_dst)
+    try:
+        cur_fd = open_dir_nofollow(base_dir)
+    except FileNotFoundError:
+        return
+    try:
+        for seg in parts[:-1]:
+            try:
+                next_fd = open_dir_nofollow(seg, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return
+            os.close(cur_fd)
+            cur_fd = next_fd
+
+        dst_name = parts[-1]
+        old_fd, is_sym = _open_existing_reg_nonblock(dst_name, cur_fd)
+        if is_sym:
+            try:
+                os.unlink(dst_name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                pass
+            return
+        if old_fd is None:
+            return
+        try:
+            set_immutable_fd(old_fd, False)
+            try:
+                os.unlink(dst_name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(old_fd)
+    finally:
+        os.close(cur_fd)
+
+
 def safe_install(
     src_file: str,
     base_dir: str,
@@ -77,10 +167,7 @@ def safe_install(
     dir_mode: int = 0o750,
     immutable: bool = False,
 ) -> None:
-    parts = [p for p in rel_dst.split("/") if p]
-    if not parts or rel_dst.startswith("/") or any(p in (".", "..") for p in parts):
-        raise ValueError(f"Unsafe relative destination path: {rel_dst!r}")
-
+    parts = _split_rel(rel_dst)
     with open(src_file, "rb") as sf:
         payload = sf.read()
 
@@ -100,24 +187,7 @@ def safe_install(
             cur_fd = next_fd
 
         dst_name = parts[-1]
-        # Inspect existing entry safely via dir_fd; clear immutable bit or unlink symlink
-        try:
-            st = os.lstat(dst_name, dir_fd=cur_fd)
-        except FileNotFoundError:
-            st = None
-
-        if st is not None:
-            if stat.S_ISLNK(st.st_mode):
-                os.unlink(dst_name, dir_fd=cur_fd)
-            elif stat.S_ISREG(st.st_mode):
-                old_fd = os.open(dst_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=cur_fd)
-                try:
-                    set_immutable_fd(old_fd, False)
-                finally:
-                    os.close(old_fd)
-            else:
-                raise RuntimeError(f"Refusing to overwrite non-regular entry: {rel_dst}")
-
+        # 1. Stage, chmod, chown, and fsync the new file BEFORE modifying the old file's immutable bit
         tmp_name = f".{dst_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
         tmp_fd = os.open(
             tmp_name,
@@ -125,6 +195,9 @@ def safe_install(
             0o600,
             dir_fd=cur_fd,
         )
+        old_fd: int | None = None
+        old_was_immutable = False
+        replaced = False
         try:
             view = memoryview(payload)
             while view:
@@ -134,16 +207,57 @@ def safe_install(
             if os.geteuid() == 0:
                 os.fchown(tmp_fd, uid, gid)
             os.fsync(tmp_fd)
+            tmp_st = os.fstat(tmp_fd)
+
+            # 2. Inspect existing destination without blocking on FIFOs and clear immutable only right before swap
+            old_fd, is_sym = _open_existing_reg_nonblock(dst_name, cur_fd)
+            if is_sym:
+                os.unlink(dst_name, dir_fd=cur_fd)
+            elif old_fd is not None:
+                old_was_immutable = get_immutable_fd(old_fd)
+                if old_was_immutable:
+                    set_immutable_fd(old_fd, False)
+
+            # 3. Atomic replace inside dir_fd, then verify inode/device/owner on a fresh O_NOFOLLOW reopen
             os.replace(tmp_name, dst_name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
-            if immutable:
-                set_immutable_fd(tmp_fd, True)
-        except Exception:
+            replaced = True
+
+            verify_fd = os.open(
+                dst_name,
+                os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=cur_fd,
+            )
             try:
-                os.unlink(tmp_name, dir_fd=cur_fd)
-            except OSError:
-                pass
+                v_st = os.fstat(verify_fd)
+                if (
+                    not stat.S_ISREG(v_st.st_mode)
+                    or v_st.st_dev != tmp_st.st_dev
+                    or v_st.st_ino != tmp_st.st_ino
+                    or (os.geteuid() == 0 and (v_st.st_uid != uid or v_st.st_gid != gid))
+                ):
+                    raise RuntimeError(f"Concurrent swap detected on destination: {rel_dst}")
+                if immutable:
+                    set_immutable_fd(verify_fd, True)
+            finally:
+                os.close(verify_fd)
+        except Exception:
+            if not replaced:
+                try:
+                    os.unlink(tmp_name, dir_fd=cur_fd)
+                except OSError:
+                    pass
+                if old_fd is not None and old_was_immutable:
+                    try:
+                        set_immutable_fd(old_fd, True)
+                    except OSError:
+                        pass
             raise
         finally:
+            if old_fd is not None:
+                try:
+                    os.close(old_fd)
+                except OSError:
+                    pass
             os.close(tmp_fd)
     finally:
         os.close(cur_fd)
@@ -151,10 +265,19 @@ def safe_install(
 
 def main() -> int:
     args = sys.argv[1:]
+    if len(args) == 3 and args[0] == "--unlink":
+        try:
+            safe_unlink(args[1], args[2])
+        except Exception as exc:
+            print(f"cc-safe-write unlink error: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
     if len(args) < 5:
         print(
             "Usage: cc-safe-write.py <src_file> <base_dir> <rel_dst> <octal_mode> <uid>:<gid> "
-            "[--dir-uid-gid <uid>:<gid>] [--dir-mode <octal>] [--immutable]",
+            "[--dir-uid-gid <uid>:<gid>] [--dir-mode <octal>] [--immutable]\n"
+            "       cc-safe-write.py --unlink <base_dir> <rel_dst>",
             file=sys.stderr,
         )
         return 2

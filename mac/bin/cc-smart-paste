@@ -99,15 +99,25 @@ if (( IS_SENSITIVE == 0 )) && printf '%s\n' "$TYPES" | grep -qFx 'text/uri-list'
   fi
   OUT_PATHS=()
   while IFS= read -r fpath; do
-    [[ -n "$fpath" && -f "$fpath" ]] || continue
+    [[ -n "$fpath" && ! -L "$fpath" && -f "$fpath" ]] || continue
     p="$(cc-push-drop-file -- "$fpath")"
     OUT_PATHS+=("$p")
+    (( ${#OUT_PATHS[@]} >= 20 )) && break
   done < <(python3 - "$URI_RAW" <<'PY'
-import sys, urllib.parse
+import os, sys, urllib.parse
+count = 0
 for line in sys.argv[1].splitlines():
     line = line.strip()
     if line.startswith("file://"):
-        print(urllib.parse.unquote(urllib.parse.urlparse(line).path))
+        parsed = urllib.parse.urlparse(line)
+        if parsed.hostname not in (None, "", "localhost"):
+            continue
+        p = urllib.parse.unquote(parsed.path)
+        if p and not os.path.islink(p) and os.path.isfile(p):
+            print(p)
+            count += 1
+            if count >= 20:
+                break
 PY
 )
   if (( ${#OUT_PATHS[@]} > 0 )); then
