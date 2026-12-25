@@ -997,16 +997,23 @@ THEME="$1"; EFFORT="$2"; MODE="$3"; TUI="$4"
 exec 9>/run/frontier-release.lock
 flock -w 60 9 || { echo "Refused: another release/settings operation is in progress" >&2; exit 1; }
 SP="/home/claude/.claude/settings.json"
-[[ ! -L /home/claude && ! -L /home/claude/.claude && ! -L "$SP" && -f "$SP" ]] || { echo "Refused: missing or symlinked $SP" >&2; exit 1; }
-[[ "$(stat -c %u "$SP" 2>/dev/null || echo 9999)" == "0" ]] || { echo "Refused: $SP is not owned by root" >&2; exit 1; }
 STAGE_DIR="$(mktemp -d /run/frontier-settings.XXXXXX)"
 chmod 700 "$STAGE_DIR"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 TMP_SP="$STAGE_DIR/settings.json"
-python3 - "$SP" "$TMP_SP" "$THEME" "$EFFORT" "$MODE" "$TUI" <<'PY'
+CUR_JSON=""
+if [[ -x /usr/local/libexec/cc-safe-write ]]; then
+  CUR_JSON=$(/usr/bin/python3 -I /usr/local/libexec/cc-safe-write --read-root-owned /home/claude ".claude/settings.json" || true)
+  [[ -n "$CUR_JSON" ]] || { echo "Refused: missing, non-root, or symlinked $SP" >&2; exit 1; }
+else
+  [[ ! -L /home/claude && ! -L /home/claude/.claude && ! -L "$SP" && -f "$SP" ]] || { echo "Refused: missing or symlinked $SP" >&2; exit 1; }
+  [[ "$(stat -c %u "$SP" 2>/dev/null || echo 9999)" == "0" ]] || { echo "Refused: $SP is not owned by root" >&2; exit 1; }
+  CUR_JSON=$(cat "$SP")
+fi
+printf '%s' "$CUR_JSON" | python3 -I - "$TMP_SP" "$THEME" "$EFFORT" "$MODE" "$TUI" <<'PY'
 import json, sys
-sp, out_sp, theme, effort, mode, tui = sys.argv[1:7]
-d = json.load(open(sp, encoding="utf-8"))
+out_sp, theme, effort, mode, tui = sys.argv[1:6]
+d = json.loads(sys.stdin.read())
 if theme:
     d["theme"] = theme
 if tui:

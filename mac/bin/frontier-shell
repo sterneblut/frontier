@@ -735,8 +735,8 @@ if (( CLAUDE_PASSTHROUGH == 1 )); then
   fi
 fi
 
-# Non-TTY `--shell` runs bash directly over SSH without tmux or OSC title escapes on stdout
-if (( SHELL_ONLY == 1 )) && [[ ! -t 0 || ! -t 1 ]]; then
+# Non-TTY `frontier shell` / `cc --shell` runs bash directly over SSH without tmux or OSC title escapes on stdout
+if (( CLAUDE_PASSTHROUGH == 0 )) && [[ ! -t 0 || ! -t 1 ]]; then
   flush_mutagen_soft "$MUT_NAME"
   exec env TERM="$REMOTE_TERM" ssh -o BatchMode=yes -o ConnectTimeout=8 "$SSH_ALIAS" "${CD_CMD}; exec bash -l"
 fi
@@ -759,18 +759,43 @@ if [[ ! "$SESSION" =~ ^[A-Za-z0-9_-]+$ ]]; then
   exit 2
 fi
 
-# Prefix `[VPS ·` is matched by WezTerm right-status; emit ONLY when stdout is a TTY
-if [[ -t 1 ]]; then
-  trap 'printf "\033]0;\007"' EXIT
-  printf '\033]0;[VPS · %s] %s\007' "$CF_LOC" "$SESSION"
+SAFE_CF_LOC="${CF_LOC//[^A-Za-z0-9_-]/}"
+SAFE_CF_LOC="${SAFE_CF_LOC:-VPS}"
+
+# Track live client terminal lease (zero-TCC Cmd+V disambiguation in Frontier.app) & exact remote-connected flag
+CLIENT_LEASE_DIR="$HOME/.frontier/clients"
+mkdir -p "$CLIENT_LEASE_DIR" && chmod 700 "$CLIENT_LEASE_DIR"
+CLIENT_LEASE_FILE="$CLIENT_LEASE_DIR/$$.lease"
+CLIENT_CONNECTED_FLAG="$CLIENT_LEASE_DIR/conn-$$.ok"
+CLIENT_TAB_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+CLIENT_TERM_BID="${__CFBundleIdentifier:-}"
+if [[ -z "$CLIENT_TERM_BID" ]]; then
+  case "${TERM_PROGRAM:-}" in
+    Apple_Terminal) CLIENT_TERM_BID="com.apple.Terminal" ;;
+    ghostty) CLIENT_TERM_BID="com.mitchellh.ghostty" ;;
+    iTerm.app) CLIENT_TERM_BID="com.googlecode.iterm2" ;;
+    WezTerm) CLIENT_TERM_BID="com.github.wez.wezterm" ;;
+    *) CLIENT_TERM_BID="any" ;;
+  esac
 fi
+printf '%s\n' "$CLIENT_TERM_BID" > "$CLIENT_LEASE_FILE"
+chmod 600 "$CLIENT_LEASE_FILE" 2>/dev/null || true
+rm -f "$CLIENT_CONNECTED_FLAG"
+cleanup_client_session() {
+  rm -f "$CLIENT_LEASE_FILE" "$CLIENT_CONNECTED_FLAG" 2>/dev/null || true
+  if [[ -t 1 ]]; then
+    printf '\033]0;\007'
+  fi
+}
+trap cleanup_client_session EXIT
 
 # Build the remote session entrypoint:
-#   * Explicit session name (`frontier shell my-tab`): attach exact match `=my-tab` or create it.
-#   * Explicit Claude args (`claude -c` / `claude "prompt"`): allocate lowest unused slot in `${SESSION}` / `${SESSION}-2..32`
-#     so detached sessions stay in the standard pool and never become orphaned.
-#   * Default (`claude` / `cc`): reattach to any detached `=<proj>` / `=<proj>-N` after sleep/roaming,
-#     or spawn an independent `=<proj>-N` slot when another live terminal tab is already attached (parallel tabs!).
+#   * Atomic server-side slot allocation under `flock /run/user/<uid>/frontier-tmux.lock`
+#     with per-tab marker `/run/user/<uid>/frontier-tab-<token>`: eliminates parallel-tab
+#     collisions, saves an extra SSH roundtrip, and guarantees reconnects (SSH or Mosh->SSH
+#     fallback) reattach `=$TGT` with `-d` without ever re-executing initial prompts/`-c`/`-r`.
+#   * Emits `\033]0;[VPS · <LOC>] <TGT>\007` strictly after remote session setup; `cc-pty-wrap.py`
+#     observes this exact sequence to touch `$FRONTIER_CONNECTED_FLAG` deterministically.
 if (( SHELL_ONLY == 1 )); then
   TMUX_INNER=""
 else
@@ -780,62 +805,100 @@ else
   TMUX_INNER=" bash -lc ${INNER_SCRIPT_Q}"
 fi
 
-# Pin the exact target tmux session name ONCE before entering the reconnect loop so a mid-session
-# network drop, laptop sleep, or VPN IP rotation re-attaches the SAME live session (`=${PINNED_TGT}`)
-# instead of re-executing `claude "<prompt>"` / `-c` / `-r` or spawning duplicate `proj-2` tabs.
-PINNED_TGT="$SESSION"
-if [[ -z "$EXPLICIT_SESSION" ]]; then
-  set +e
-  TMUX_LIST_OUT="$(ssh -n -o BatchMode=yes -o ConnectTimeout=6 "$SSH_ALIAS" "tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null || true" 2>/dev/null)"
-  PROBE_RC=$?
-  set -e
-  if (( PROBE_RC == 255 && CLAUDE_PASSTHROUGH == 1 )); then
-    if [[ "${CLI_LANG:-$USER_OS_LANG}" == ru* || "${CLI_LANG:-$USER_OS_LANG}" == RU* ]]; then
-      echo "Сервер (${CC_EXPECTED_IPV4:-$SSH_ALIAS}) недоступен — локальный claude не запущен (FAIL-CLOSED). Попробуйте: frontier reconnect или FRONTIER_LOCAL=1 claude." >&2
-    else
-      echo "Frontier FAIL-CLOSED: server (${CC_EXPECTED_IPV4:-$SSH_ALIAS}) is unreachable — refusing to run local claude. Run 'frontier reconnect' or 'FRONTIER_LOCAL=1 claude'." >&2
-    fi
-    exit 77
-  fi
-  if (( PROBE_RC == 0 )); then
-    if [[ -n "$QUOTED_CLAUDE_ARGS" ]]; then
-      PINNED_TGT="$(printf '%s\n' "$TMUX_LIST_OUT" | python3 -c '
-import sys
-base = sys.argv[1]
-used = {line.strip().split()[0] for line in sys.stdin if line.strip()}
-for n in [base] + [f"{base}-{i}" for i in range(2, 33)]:
-    if n not in used:
-        print(n)
+FORCE_FRESH_SLOT=0
+if [[ -z "$EXPLICIT_SESSION" && -n "$QUOTED_CLAUDE_ARGS" ]]; then
+  FORCE_FRESH_SLOT=1
+fi
+EXPLICIT_FLAG=0
+[[ -n "$EXPLICIT_SESSION" ]] && EXPLICIT_FLAG=1
+
+REMOTE_SESSION_CMD="$(python3 - "$CD_CMD" "$SESSION" "$EXPLICIT_FLAG" "$FORCE_FRESH_SLOT" "$CLIENT_TAB_TOKEN" "$SAFE_CF_LOC" "$TMUX_INNER" <<'PY'
+import shlex, sys
+
+cd_cmd, base_sess, explicit_flag, fresh_flag, tab_token, cf_loc, tmux_inner = sys.argv[1:8]
+picker_py = r'''
+import os, re, sys, time
+base, explicit_s, fresh_s, rdir = sys.argv[1:5]
+now = time.time()
+sessions = {}
+for line in sys.stdin:
+    parts = line.strip().split()
+    if len(parts) >= 2 and parts[1].isdigit():
+        sessions[parts[0]] = int(parts[1])
+if explicit_s == "1":
+    print(base)
+    sys.exit(0)
+def is_claimed(name: str) -> bool:
+    cp = os.path.join(rdir, f"frontier-claim-{name}")
+    try:
+        return (now - os.path.getmtime(cp)) < 4.0
+    except OSError:
+        return False
+candidates = [base] + [f"{base}-{i}" for i in range(2, 65)]
+if fresh_s == "1":
+    for name in candidates:
+        if name not in sessions and not is_claimed(name):
+            print(name)
+            sys.exit(0)
+    print(f"{base}-65")
+    sys.exit(0)
+extra = sorted(n for n in sessions if n not in candidates and re.fullmatch(re.escape(base) + r"-[0-9]+", n))
+for name in candidates + extra:
+    if name in sessions and sessions[name] == 0 and not is_claimed(name):
+        print(name)
         sys.exit(0)
-print(f"{base}-33")
-' "$SESSION")"
-    else
-      PICK_OUT="$(printf '%s\n' "$TMUX_LIST_OUT" | pick_tmux_session_from_list "$SESSION")"
-      PINNED_TGT="${PICK_OUT#* }"
-    fi
+for name in candidates:
+    if name not in sessions and not is_claimed(name):
+        print(name)
+        sys.exit(0)
+print(base)
+'''.strip()
+
+script = f"""export COLORTERM=truecolor
+RDIR="/run/user/$(id -u)"
+[ -d "$RDIR" ] || RDIR="/tmp/frontier-u$(id -u)"
+mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
+TAB_FILE="$RDIR/frontier-tab-{tab_token}"
+LOCK_FILE="$RDIR/frontier-tmux.lock"
+find "$RDIR" -maxdepth 1 -name 'frontier-tab-*' -mtime +7 -delete 2>/dev/null || true
+find "$RDIR" -maxdepth 1 -name 'frontier-claim-*' -mmin +5 -delete 2>/dev/null || true
+if [ -f "$TAB_FILE" ]; then
+  TGT="$(tr -dc 'A-Za-z0-9_-' < "$TAB_FILE" | head -c 64)"
+  if [ -n "$TGT" ] && tmux has-session -t "=$TGT" 2>/dev/null; then
+    printf '\\033]0;[VPS · {cf_loc}] %s\\007' "$TGT"
+    exec tmux attach-session -d -t "=$TGT"
   fi
+  rm -f "$TAB_FILE"
+  exit 0
 fi
-
-# Sanitize pinned session defensively
-PINNED_TGT="${PINNED_TGT:-$SESSION}"
-if [[ ! "$PINNED_TGT" =~ ^[A-Za-z0-9_-]+$ ]]; then
-  PINNED_TGT="$SESSION"
-fi
-
-if [[ -t 1 ]]; then
-  printf '\033]0;[VPS · %s] %s\007' "$CF_LOC" "$PINNED_TGT"
-fi
-
-FIRST_REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; if tmux has-session -t '=${PINNED_TGT}' 2>/dev/null; then exec tmux attach-session -t '=${PINNED_TGT}'; else exec tmux new-session -s '${PINNED_TGT}'${TMUX_INNER}; fi"
-# On reconnect after an established session dropped, detach any zombie SSH client (`-d`) and reattach `=${PINNED_TGT}`;
-# if the pinned session already finished cleanly while offline, exit 0 without re-running initial prompt/args.
-REATTACH_REMOTE_CMD="${CD_CMD}; export COLORTERM=truecolor; if tmux has-session -t '=${PINNED_TGT}' 2>/dev/null; then exec tmux attach-session -d -t '=${PINNED_TGT}'; else exit 0; fi"
+TGT="$(
+  exec 9>"$LOCK_FILE"
+  flock -w 5 9 || true
+  LIST_OUT="$(tmux list-sessions -F '#{{session_name}} #{{session_attached}}' 2>/dev/null || true)"
+  PICKED="$(printf '%s\\n' "$LIST_OUT" | /usr/bin/python3 -I -c {shlex.quote(picker_py)} {shlex.quote(base_sess)} {shlex.quote(explicit_flag)} {shlex.quote(fresh_flag)} "$RDIR")"
+  [ -n "$PICKED" ] || PICKED={shlex.quote(base_sess)}
+  printf '%s\\n' "$PICKED" > "$TAB_FILE"
+  chmod 600 "$TAB_FILE" 2>/dev/null || true
+  touch "$RDIR/frontier-claim-$PICKED" 2>/dev/null || true
+  if ! tmux has-session -t "=$PICKED" 2>/dev/null; then
+    {cd_cmd}
+    tmux new-session -d -s "$PICKED"{tmux_inner}
+  fi
+  printf '%s' "$PICKED"
+)"
+[ -n "$TGT" ] || TGT={shlex.quote(base_sess)}
+printf '\\033]0;[VPS · {cf_loc}] %s\\007' "$TGT"
+exec tmux attach-session -t "=$TGT"
+"""
+print(script)
+PY
+)"
 
 if [[ "$MODE" == "mosh" ]] && command -v mosh >/dev/null 2>&1; then
   set +e
-  run_interactive_cmd env TERM="$REMOTE_TERM" MOSH_TITLE_NOPREFIX=1 mosh --family=inet --predict=adaptive --port=60000:60010 \
+  FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_cmd env TERM="$REMOTE_TERM" MOSH_TITLE_NOPREFIX=1 mosh --family=inet --predict=adaptive --port=60000:60010 \
     --ssh="ssh -o ControlMaster=no -o ControlPath=none" \
-    "$SSH_ALIAS" -- bash -lc "$FIRST_REMOTE_CMD"
+    "$SSH_ALIAS" -- bash -lc "$REMOTE_SESSION_CMD"
   MRC=$?
   set -e
   if (( MRC == 0 || MRC == 77 || MRC == 130 )); then
@@ -846,16 +909,13 @@ fi
 
 BACKOFF=1
 CONNECTED_ONCE=0
+[[ -f "$CLIENT_CONNECTED_FLAG" ]] && CONNECTED_ONCE=1
 while true; do
-  T_START=$(date +%s)
-  CUR_REMOTE_CMD="$FIRST_REMOTE_CMD"
-  (( CONNECTED_ONCE == 1 )) && CUR_REMOTE_CMD="$REATTACH_REMOTE_CMD"
   set +e
-  run_interactive_cmd env TERM="$REMOTE_TERM" ssh -o ConnectTimeout=6 -t "$SSH_ALIAS" "$CUR_REMOTE_CMD"
+  FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_cmd env TERM="$REMOTE_TERM" ssh -o ConnectTimeout=6 -t "$SSH_ALIAS" "$REMOTE_SESSION_CMD"
   RC=$?
   set -e
-  T_ELAPSED=$(( $(date +%s) - T_START ))
-  if (( RC != 255 || T_ELAPSED >= 12 )); then
+  if [[ -f "$CLIENT_CONNECTED_FLAG" ]] || (( RC != 255 )); then
     CONNECTED_ONCE=1
     BACKOFF=1
   fi

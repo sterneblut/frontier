@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Frontier Linux desktop/workstation client setup (x86_64 and ARM64).
 # Usage: ./linux/setup-linux-client.sh [--dry-run] [--no-shell-rc] <vps_ip> [cf_country_code] [iana_timezone]
+# Note: `--dry-run` stages client files into $HOME without starting systemd user services or probing SSH
+# (used by CI isolated-HOME tests); use `bin/install.sh --dry-run` for a zero-write preview.
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:$PATH:/usr/local/bin:/usr/bin:/bin"

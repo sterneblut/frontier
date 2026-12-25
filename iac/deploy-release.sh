@@ -203,15 +203,41 @@ if ! command -v openbox >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openbox at-spi2-core libatk-adaptor >/dev/null 2>&1 || true
 fi
 if [[ ! -x /usr/local/bin/cua-driver ]]; then
-  install -d -m 755 -o root -g root /opt/frontier/cua-driver
-  CUA_DRIVER_RS_HOME=/opt/frontier/cua-driver \
-  CUA_DRIVER_RS_INSTALL_DIR=/usr/local/bin \
-  CUA_DRIVER_NO_MODIFY_PATH=1 \
-  CUA_DRIVER_NO_CONNECT=1 \
-  CUA_DRIVER_NO_TEST=1 \
-    bash -c "$(curl -fsSL --max-time 30 https://cua.ai/driver/install.sh)" -- \
-      --bin-dir /usr/local/bin --no-modify-path --no-connect --no-test >/dev/null 2>&1 || true
-  chmod -R a+rX /opt/frontier/cua-driver 2>/dev/null || true
+  CUA_VER="0.86.0"
+  CUA_ARCH=""
+  CUA_TAR=""
+  CUA_SHA=""
+  case "$(uname -m)" in
+    x86_64)
+      CUA_ARCH="x86_64"
+      CUA_TAR="cua-driver-rs-${CUA_VER}-linux-x86_64-cli.tar.gz"
+      CUA_SHA="901f5db705e49314663be4c26540cded38ec748145dc937aaafb05effb2436c4"
+      ;;
+    aarch64|arm64)
+      CUA_ARCH="arm64"
+      CUA_TAR="cua-driver-rs-${CUA_VER}-linux-arm64-cli.tar.gz"
+      CUA_SHA="3cb50f545d8b2a0f931de4269a15d0b115910560f200836759b4ee5880cadb20"
+      ;;
+  esac
+  if [[ -n "$CUA_TAR" ]]; then
+    CUA_TMP="$(mktemp -d /run/frontier-cua-install.XXXXXX)"
+    chmod 700 "$CUA_TMP"
+    if curl -4 -fsSL --max-time 45 \
+      "https://github.com/trycua/cua/releases/download/cua-driver-rs-v${CUA_VER}/${CUA_TAR}" \
+      -o "$CUA_TMP/${CUA_TAR}" \
+      && printf '%s  %s\n' "$CUA_SHA" "$CUA_TMP/${CUA_TAR}" | sha256sum -c - >/dev/null 2>&1; then
+      mkdir -p "$CUA_TMP/extract"
+      tar -xzf "$CUA_TMP/${CUA_TAR}" -C "$CUA_TMP/extract"
+      CUA_BIN="$(find "$CUA_TMP/extract" -maxdepth 3 -type f -name cua-driver | head -n 1 || true)"
+      if [[ -n "$CUA_BIN" ]] && [[ "$(head -c 4 "$CUA_BIN" | od -An -tx1 | tr -d ' \n')" == "7f454c46" ]]; then
+        install -d -m 755 -o root -g root "/opt/frontier/cua-driver/packages/releases/${CUA_VER}-${CUA_ARCH}" "/opt/frontier/cua-driver/packages/current"
+        install -m 755 -o root -g root "$CUA_BIN" "/opt/frontier/cua-driver/packages/releases/${CUA_VER}-${CUA_ARCH}/cua-driver"
+        ln -sfn "../releases/${CUA_VER}-${CUA_ARCH}/cua-driver" /opt/frontier/cua-driver/packages/current/cua-driver
+        ln -sfn /opt/frontier/cua-driver/packages/current/cua-driver /usr/local/bin/cua-driver
+      fi
+    fi
+    rm -rf "$CUA_TMP"
+  fi
 fi
 CLAUDE_UID=$(id -u claude)
 if [[ -f "$REL_DIR/iac/configs/cc-xvfb.service" ]]; then
@@ -496,15 +522,20 @@ if not home.is_symlink():
             raise
 VSCODE_PY
   # Render user settings strictly in Python (no sed interpolation!), preserving validated preferences
-  # ONLY from an existing root-owned non-symlink settings.json.
-  python3 - "$SETTINGS_TMPL" "$STAGE_DIR/settings.json" "/home/claude/.claude/settings.json" "$CUR_TZ" <<'PY'
-import json, os, sys
-tmpl_p, dst_p, cur_p, tz = sys.argv[1:5]
+  # ONLY via O_NOFOLLOW + dir_fd root-owned reader (`cc-safe-write --read-root-owned`).
+  EXISTING_SETTINGS_JSON=""
+  if [[ -x /usr/local/libexec/cc-safe-write ]]; then
+    EXISTING_SETTINGS_JSON=$(/usr/bin/python3 -I /usr/local/libexec/cc-safe-write --read-root-owned /home/claude ".claude/settings.json" 2>/dev/null || true)
+  fi
+  printf '%s' "$EXISTING_SETTINGS_JSON" | python3 -I - "$SETTINGS_TMPL" "$STAGE_DIR/settings.json" "$CUR_TZ" <<'PY'
+import json, sys
+tmpl_p, dst_p, tz = sys.argv[1:4]
 d = json.load(open(tmpl_p, encoding="utf-8"))
 preserved = {}
 try:
-    if os.path.isfile(cur_p) and not os.path.islink(cur_p) and os.stat(cur_p).st_uid == 0:
-        old = json.load(open(cur_p, encoding="utf-8"))
+    raw_old = sys.stdin.read()
+    if raw_old.strip():
+        old = json.loads(raw_old)
         if isinstance(old, dict):
             if old.get("language") in ("english", "russian"):
                 preserved["language"] = old["language"]

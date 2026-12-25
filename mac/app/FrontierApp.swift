@@ -196,6 +196,32 @@ func displayTildePath(_ rawPath: String) -> String {
     return rawPath
 }
 
+func formatOpenWindowTitle(session s: TmuxSessionDetail, projects: [FrontierProject]) -> String {
+    let stateLabel = s.attached > 0 ? tr("открыто", "open") : tr("в фоне", "background")
+    if s.cwd.isEmpty {
+        return "\(s.name) · \(stateLabel)"
+    }
+    var mappedPath = s.cwd
+    var bestLen = -1
+    for p in projects {
+        let rem = p.remote.hasSuffix("/") ? String(p.remote.dropLast()) : p.remote
+        guard !rem.isEmpty else { continue }
+        if s.cwd == rem && rem.count > bestLen {
+            mappedPath = p.local
+            bestLen = rem.count
+        } else if s.cwd.hasPrefix(rem + "/") && rem.count > bestLen {
+            mappedPath = p.local + String(s.cwd.dropFirst(rem.count))
+            bestLen = rem.count
+        }
+    }
+    let place = displayTildePath(mappedPath)
+    let folderName = (place as NSString).lastPathComponent
+    if s.name.lowercased() == place.lowercased() || s.name.lowercased() == folderName.lowercased() {
+        return "\(place) · \(stateLabel)"
+    }
+    return "\(place) (\(s.name)) · \(stateLabel)"
+}
+
 func humanErrorMessage(_ raw: String, fallbackRu: String, fallbackEn: String) -> String {
     let low = raw.lowercased()
     if low.contains("overlaps already-synced") {
@@ -974,6 +1000,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     // Local inline badge socket (`~/.frontier/ui.sock`, 0600)
     var uiServerFd: Int32 = -1
+    let uiServerLock = NSLock()
     let uiSockQueue = DispatchQueue(label: "com.frontier.uisock", qos: .utility)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1062,7 +1089,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 unlink(UI_SOCK_PATH)
                 return
             }
+            self.uiServerLock.lock()
             self.uiServerFd = fd
+            self.uiServerLock.unlock()
 
             while true {
                 let cfd = Darwin.accept(fd, nil, nil)
@@ -1103,9 +1132,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     func stopUISocketServer() {
-        if uiServerFd >= 0 {
-            Darwin.close(uiServerFd)
-            uiServerFd = -1
+        uiServerLock.lock()
+        let fd = uiServerFd
+        uiServerFd = -1
+        uiServerLock.unlock()
+        if fd >= 0 {
+            Darwin.close(fd)
         }
         unlink(UI_SOCK_PATH)
     }
@@ -1278,6 +1310,36 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         return .other
     }
 
+    func hasLiveClientLease(forBundleId bid: String) -> Bool? {
+        let dir = "\(FRONTIER_DIR)/clients"
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
+            return nil
+        }
+        var anyLive = false
+        var matchedBundle = false
+        for name in entries where name.hasSuffix(".lease") {
+            let full = "\(dir)/\(name)"
+            let stem = String(name.dropLast(".lease".count))
+            guard let pid = Int32(stem), pid > 0 else { continue }
+            if kill(pid, 0) != 0 && errno == ESRCH {
+                try? FileManager.default.removeItem(atPath: full)
+                continue
+            }
+            anyLive = true
+            if let text = try? String(contentsOfFile: full, encoding: .utf8) {
+                let recorded = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if recorded == bid || recorded == "any" {
+                    matchedBundle = true
+                }
+            }
+        }
+        return anyLive ? matchedBundle : false
+    }
+
     func isTargetTerminalFrontmost() -> Bool {
         guard let app = NSWorkspace.shared.frontmostApplication,
               let bid = app.bundleIdentifier else {
@@ -1293,11 +1355,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             supported = false
         }
         guard supported else { return false }
-        // If macOS exposes the active window title and it does not contain `[VPS ·`, do not hijack local tabs
+        // If macOS exposes the active window title and it does not contain `[VPS`, do not hijack local tabs
         if let title = frontmostWindowTitle(pid: app.processIdentifier), !title.isEmpty {
             if !title.contains("[VPS") && !title.contains("frontier-vps") {
                 return false
             }
+            return true
+        }
+        // Without Screen Recording TCC, kCGWindowName is nil; disambiguate terminal apps via live client leases
+        if let leaseMatch = hasLiveClientLease(forBundleId: bid) {
+            return leaseMatch
         }
         return true
     }
@@ -1540,7 +1607,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             } else if hasConflict {
                 menu.addItem(makeItem(tr("Конфликт синхронизации — показать…", "Sync Conflict — Inspect…"), action: #selector(openSyncConflicts)))
             } else if st.localClaudeRunning == true {
-                menu.addItem(makeItem(tr("Остановить фоновый Claude на Mac", "Stop Background Claude on Mac"), action: #selector(toggleMacQuarantine)))
+                menu.addItem(makeItem(tr("Остановить фоновый Claude на Mac", "Stop Background Claude on Mac"), action: #selector(enableMacQuarantine)))
             } else {
                 addDisabled(menu, tr("Весь трафик Claude идёт через сервер", "All Claude traffic routes through server"))
             }
@@ -1566,7 +1633,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             menu.addItem(moshAlt)
         }
 
-        // 3. Open server windows (human-readable folder + state; 1-click attach, Option-click close)
+        // 3. Open server windows (human-readable local folder + state; 1-click attach, Option-click close)
+        let projects = loadProjects()
         if let st = st, st.online {
             let details: [TmuxSessionDetail] = {
                 if let d = st.tmuxSessionDetails, !d.isEmpty {
@@ -1581,11 +1649,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 addDisabled(winMenu, tr("Клик — открыть окно · ⌥-клик — закрыть", "Click to open · Option-click to close"))
                 winMenu.addItem(NSMenuItem.separator())
                 for s in details {
-                    let place = s.cwd.isEmpty ? s.name : displayTildePath(s.cwd)
-                    let stateLabel = s.attached > 0 ? tr("открыто", "open") : tr("в фоне", "background")
-                    let title = s.cwd.isEmpty
-                        ? "\(s.name) · \(stateLabel)"
-                        : "\(place) (\(s.name)) · \(stateLabel)"
+                    let title = formatOpenWindowTitle(session: s, projects: projects)
                     let openIt = makeItem(title, action: #selector(openTmuxSession(_:)))
                     openIt.representedObject = s.name
                     winMenu.addItem(openIt)
@@ -1607,7 +1671,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
 
         // 4. Synced folders (real ~/... paths + self-explanatory auto-sync note)
-        let projects = loadProjects()
         let projMenu = NSMenu()
         let hasVSCode = hasVSCodeInstalled()
         let hasCursor = hasCursorInstalled()
@@ -1924,9 +1987,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
+    @objc func enableMacQuarantine() {
+        runMacQuarantineAction("on")
+    }
+
     @objc func toggleMacQuarantine() {
         let currentlyActive = latest?.quarantineActive ?? false
-        let action = currentlyActive ? "off" : "on"
+        runMacQuarantineAction(currentlyActive ? "off" : "on")
+    }
+
+    func runMacQuarantineAction(_ action: String) {
         setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

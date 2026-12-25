@@ -706,6 +706,148 @@ describe("Linux tg-proxy.ts token isolation & response scrubbing", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test("Wave-6.5: production re-pairing overwrites existing owner.json when fresh pair.json exists", async () => {
+    const realToken = "999888777:AAABBBCCCDDDEEEFFFGGGHHHIIIJJJKKK666";
+    const tmp = mkdtempSync(join(tmpdir(), "frontier-tgrerepair-"));
+    const tokenFile = join(tmp, "telegram-bot.token");
+    const ownerFile = join(tmp, "owner.json");
+    const pairFile = join(tmp, "pair.json");
+    const hexToken = "abcdef0123456789abcdef0123456789";
+    writeFileSync(tokenFile, realToken + "\n", { mode: 0o600 });
+    writeFileSync(ownerFile, JSON.stringify({ id: 111222333 }) + "\n", { mode: 0o644 });
+    writeFileSync(
+      pairFile,
+      JSON.stringify({
+        hash: createHash("sha256").update(hexToken).digest("hex"),
+        expires: Date.now() + 60_000,
+        attempts: 0,
+        lastUpdateId: 0,
+      }),
+      { mode: 0o640 },
+    );
+
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p.endsWith("/getUpdates")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: [
+                {
+                  update_id: 90,
+                  message: { chat: { id: 777888999, type: "private" }, from: { id: 777888999 }, text: hexToken },
+                },
+              ],
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const proxyPort = 47394;
+    const proc = Bun.spawn(
+      ["bun", join(import.meta.dir, "..", "vps-stack", "architect-linux", "src", "tg-proxy.ts")],
+      {
+        env: {
+          ...process.env,
+          TG_PROXY_PORT: String(proxyPort),
+          TG_PROXY_TOKEN_FILE: tokenFile,
+          TG_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.port}`,
+          ARCH_LOCKED_OWNER_FILE: ownerFile,
+          ARCH_LOCKED_PAIR_FILE: pairFile,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+
+    try {
+      let r: Response | null = null;
+      for (let w = 0; w < 30; w++) {
+        try {
+          r = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/getUpdates`);
+          break;
+        } catch {
+          await Bun.sleep(100);
+        }
+      }
+      expect(r?.status).toBe(200);
+      expect(existsSync(pairFile)).toBe(false);
+      expect((JSON.parse(readFileSync(ownerFile, "utf8")) as { id: number }).id).toBe(777888999);
+      // Old owner must now be blocked while new owner succeeds
+      const oldRes = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: 111222333, text: "old owner" }),
+      });
+      expect(oldRes.status).toBe(403);
+      const newRes = await fetch(`http://127.0.0.1:${proxyPort}/botproxy-isolated/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: 777888999, text: "new owner" }),
+      });
+      expect(newRes.status).toBe(200);
+    } finally {
+      proc.kill();
+      await proc.exited;
+      upstream.stop(true);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Wave-6.5 policy.ts Bash parser, systemctl & CUA hardening", () => {
+  const vpsCtx: PolicyContext = {
+    cwd: "/home/claude/frontier",
+    archHome: "/opt/frontier/architect-linux",
+    hostingPattern: "example\\.invalid",
+    keychainService: "frontier",
+    branch: () => "feature",
+  };
+
+  test("blocks locale quoting, parameter expansions, brace expansions, += concat, and dynamic commands", () => {
+    expect(classifyBash('$"nft" list ruleset', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('$"claude-real" --version', vpsCtx).decision).toBe("deny");
+    expect(classifyBash("n{f,}t list ruleset", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("{nft,ls} list ruleset", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("cat /etc/arch{itect,}-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("n${_:-}ft list ruleset", vpsCtx).decision).toBe("deny");
+    expect(classifyBash('cat "/etc/arch${_:+}itect-secrets/hook.secret"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash("a=nf; a+=t; $a list ruleset", vpsCtx).decision).toBe("deny");
+    expect(classifyBash('a=(nft); "${a[0]}" list ruleset', vpsCtx).decision).not.toBe("ok");
+    expect(classifyBash('read CMD; "$CMD" --version', vpsCtx).decision).toBe("ask");
+  });
+
+  test("blocks expanded systemctl verbs & argument-taking flags", () => {
+    expect(classifyBash("systemctl --state active stop cc-hygiene-monitor", vpsCtx).decision).toBe("ask");
+    expect(classifyBash("systemctl enable evil.service", vpsCtx).decision).toBe("ask");
+    expect(classifyBash("systemctl unmask cc-ipv6-lock.service", vpsCtx).decision).toBe("ask");
+    expect(classifyBash("systemctl set-environment PATH=/tmp", vpsCtx).decision).toBe("ask");
+    expect(classifyBash("systemctl try-restart sapfir-architect", vpsCtx).decision).toBe("ask");
+    expect(classifyBash("systemctl status cc-hygiene-monitor", vpsCtx).decision).toBe("ok");
+  });
+
+  test("enforces strict mcp__cua* guardrails for 0.73 and 0.86.0 schemas", () => {
+    expect(classifyTool("mcp__cua-driver__clipboard_read", { include_text: true }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser_set_input_files", { files: ["/etc/passwd"] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "https://console.anthropic.com" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "https://clau.de/x" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__launch_app", { name: "Passwords" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__launch_app", { name: "Frontier" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__apps", { select: 123, focus: true }, vpsCtx).decision).toBe("ask");
+    expect(classifyTool("mcp__cua-driver__apps", { launch: "Terminal" }, vpsCtx).decision).toBe("ask");
+    expect(classifyTool("mcp__cua-driver__run_steps", { foreground_fallback: true, steps: [] }, vpsCtx).decision).toBe("ask");
+    expect(classifyTool("mcp__cua-driver__get_desktop_state", {}, vpsCtx).decision).toBe("ask");
+    expect(classifyTool("mcp__cua-driver__list_apps", {}, vpsCtx).decision).toBe("ok");
+  });
 });
 
 describe("Linux archi CLI language switching", () => {

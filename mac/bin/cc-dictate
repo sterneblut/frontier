@@ -99,7 +99,7 @@ if [[ -z "$AUDIO_FILE" ]]; then
     exit 2
   fi
   command -v ffmpeg >/dev/null 2>&1 || {
-    echo "ffmpeg is required for CLI microphone recording (brew install ffmpeg), or use Frontier.app menu bar dictation." >&2
+    echo "ffmpeg is required for CLI microphone recording (brew install ffmpeg), or use macOS Dictation (Fn Fn) directly in the terminal." >&2
     exit 1
   }
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frontier-dictate.XXXXXX")"

@@ -47,7 +47,7 @@
   stroke: (x: none, y: 0.4pt + rgb("#e2e8f0")),
   align: left + horizon,
   [*Start working*], [`cd` into any folder and run #mono("claude") (or #mono("cc")). Project folders (`.git`, `package.json`, etc.) and workspace subdirectories sync automatically; `/usr/bin/cc` stays untouched. Use #mono("cc --shell") for bash or #mono("cc --mosh") on flaky Wi-Fi; reconnects reattach the same live session.],
-  [*Menu bar (macOS)*], [`Frontier.app` keeps only plain actions: live status, *Open Windows* (click to attach, `Option`-click to close), *Folders: Mac ↔ Server*, *Sites on Server* (real dev ports with owner & QR), *Open claude.ai (via Server IP)*, and *Computer Use on This Mac* — plus drop-to-icon uploads.],
+  [*Menu bar (macOS)*], [`Frontier.app` keeps only plain actions: live status, *Open Windows* (click to attach, `Option`-click to close), *Synced Folders*, *Server Web Ports* (real dev ports with owner & QR), and *Open claude.ai (via Server IP)* — plus drop-to-icon uploads (`Option`-click for *Computer Use on This Mac* and *Reconnect Tunnel*).],
   [*VS Code & Cursor*], [Run #mono("code .") or #mono("cursor src/app.ts:42") on the server to open your local editor over Remote-SSH at that exact file and line. `anthropic.claude-code` stays pinned to the server.],
   [*Pause / resume*], [#mono("frontier off") stops local services and tunnels while server sessions keep running; #mono("frontier on") brings them back.],
 )
@@ -62,7 +62,7 @@
   [*Text & dictation*], [Normal #mono("Cmd+C") / #mono("Cmd+V") work both ways (server `pbcopy` and `tmux` copy work even in `Terminal.app`). Newline: #mono("Shift+Enter"). Use standard macOS Dictation (#mono("Fn Fn")) in any terminal, or CLI #mono("frontier dictate") for offline `mlx-whisper` / server Whisper.],
   [*Screenshots*], [Take a screenshot and press #mono("Cmd+V") or #mono("Ctrl+V") directly in `Terminal.app`, Ghostty, iTerm2 or WezTerm. Uploads run strictly on demand — zero background clipboard mirroring.],
   [*Local files*], [Drag 1–20 files from Finder straight into the terminal (paths rewrite to `~/.frontier/inbox/` automatically; dotfiles/secrets refused), copy in Finder + #mono("Ctrl+V"), drop on the menu bar icon, or run #mono("frontier push <file>").],
-  [*`open` & `localhost`*], [On the server, #mono("open report.pdf") and #mono("open .") open locally (flushing sync first; executables, `.html` and `.svg` refused). User dev ports appear on `localhost:<port>` (internal Claude/IDE sockets filtered out); use *Sites on Server → Open on Phone (QR)* or #mono("frontier preview 3000").],
+  [*`open` & `localhost`*], [On the server, #mono("open report.pdf") and #mono("open .") open locally (flushing sync first; executables, `.html` and `.svg` refused). User dev ports appear on `localhost:<port>` (internal Claude/IDE sockets filtered out); use *Server Web Ports → Open on Phone (QR)…* or #mono("frontier preview 3000").],
 )
 
 #sec("3. Keeping one static IPv4 for Anthropic")

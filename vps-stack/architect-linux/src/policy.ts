@@ -31,7 +31,7 @@ function worst(a: Verdict, b: Verdict): Verdict {
 
 // ── command line parsing ─────────────────────────────────────────────────────
 
-type Parsed = { commands: string[][]; nested: string[]; piped?: Set<number> };
+type Parsed = { commands: string[][]; nested: string[]; piped?: Set<number>; braceTokens?: Set<string> };
 
 // Splits a command line on ; && || | & and newlines, respecting quotes. The contents of $(...) and `...` are
 // returned separately so they are checked too.
@@ -39,18 +39,22 @@ export function parseShell(src: string): Parsed {
   const commands: string[][] = [];
   const nested: string[] = [];
   const piped = new Set<number>();
+  const braceTokens = new Set<string>();
   let cur: string[] = [];
   let tok = "";
   let has = false;
+  let tokUnquotedBrace = false;
   let stdinNext = false; // here-string (<<<): the next word is the command's stdin
   const heredocs: { delim: string; strip: boolean; target: string[] }[] = [];
   const push = () => {
     if (has) {
+      if (tokUnquotedBrace) braceTokens.add(`${commands.length}:${cur.length}`);
       cur.push(stdinNext ? "\u0000STDIN:" + tok : tok);
       stdinNext = false;
     }
     tok = "";
     has = false;
+    tokUnquotedBrace = false;
   };
   let pipedNext = false;
   const end = () => {
@@ -115,6 +119,32 @@ export function parseShell(src: string): Parsed {
       if (src[i + 1] !== "\n") tok += src[i + 1];
       has = true;
       i++;
+    } else if (c === "$" && src[i + 1] === '"') {
+      // Locale quoting ($"...") — parse identically to double quotes so $"nft" or $"claude-real" cannot bypass rules
+      let j = i + 2;
+      while (j < src.length && src[j] !== '"') {
+        if (src[j] === "\\" && j + 1 < src.length) {
+          tok += src[j + 1];
+          j += 2;
+          continue;
+        }
+        if (src[j] === "$" && src[j + 1] === "(") {
+          const [inner, k] = readSub(j + 2);
+          nested.push(inner);
+          tok += "$(" + inner + ")";
+          j = k + 1;
+          continue;
+        }
+        if (src[j] === "`") {
+          const k = src.indexOf("`", j + 1);
+          nested.push(src.slice(j + 1, k < 0 ? undefined : k));
+          j = k < 0 ? src.length : k + 1;
+          continue;
+        }
+        tok += src[j++];
+      }
+      has = true;
+      i = j;
     } else if (c === "$" && src[i + 1] === "'") {
       // ANSI-C quoting ($'...') — decode escapes so $'\x6e\x66\x74' or $'rm' cannot bypass policy rules
       let j = i + 2;
@@ -245,9 +275,25 @@ export function parseShell(src: string): Parsed {
         has = true;
       }
     } else if (c === "(" || c === ")" || c === "{" || c === "}") {
-      // groups and subshells only delimit commands
-      if (c === "(" || c === ")" || !has) end();
-      else tok += c;
+      // Distinguish shell command groups (`{ cmd; }`) from unquoted brace expansion (`{nft,ls}`, `n{f,}t`)
+      if (c === "(" || c === ")") {
+        end();
+      } else if (c === "{") {
+        const next = src[i + 1] ?? "";
+        if (!has && (!next || /[\s;\n]/.test(next))) {
+          end();
+        } else {
+          if (!tok.endsWith("$")) tokUnquotedBrace = true;
+          tok += c;
+          has = true;
+        }
+      } else {
+        if (!has) end();
+        else {
+          tok += c;
+          has = true;
+        }
+      }
     } else if (c === " " || c === "\t") {
       push();
     } else if (c === "#" && !has) {
@@ -259,7 +305,7 @@ export function parseShell(src: string): Parsed {
     }
   }
   end();
-  return { commands, nested, piped };
+  return { commands, nested, piped, braceTokens };
 }
 
 const WRAPPERS = new Set([
@@ -708,6 +754,12 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
   if (ctx.spendPattern && new RegExp(ctx.spendPattern, "i").test(raw)) v = worst(v, ask("трата денег"));
 
   // other sessions and processes, the architect's service, the machine
+  if (/\$\{?[A-Za-z_@*#?!0-9]|\$\(|`/.test(t[0])) {
+    v = worst(v, ask("команда собирается динамически — какая программа запустится, не видно"));
+  }
+  if (t[0].startsWith("\u0000BRACE:")) {
+    v = worst(v, ask("команда задана через раскрытие фигурных скобок — не видно, какая программа запустится"));
+  }
   if (/[*?[]/.test(t[0])) {
     if (/\/usr\/local\/lib\/frontier|\/etc\/(cc-hygiene|architect-secrets|nftables)|claude-rea|cc-hygien|nft/.test(t[0]))
       v = worst(v, deny("вызов защищённого системного бинарника через шаблон (glob) запрещён"));
@@ -718,18 +770,23 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
     v = worst(v, deny("прямой вызов внутреннего бинарника claude-real в обход cc-hygiene запрещён"));
   if (t.some((x) => /\/proc\/[^/\s]+\/environ(\b|$)/.test(x)))
     v = worst(v, deny("чтение окружения процессов (/proc/*/environ) запрещено"));
+  const protectedGlobRe = (x: string) =>
+    /(^|\/)etc\/(architect|cc-hygiene|nftables|claude-code|shadow|sudoers|[^/]*[*?[])/.test(x) ||
+    /\/var\/lib\/architect/.test(x) ||
+    /\/usr\/local\/lib\/frontier/.test(x) ||
+    /(^|\/)\.architect\/(state|config|[^/]*[*?[])/.test(x) ||
+    /(^|\/)\.claude\/(\.[^/]*[*?[]|settings[^/]*[*?[]|[*?[])/.test(x) ||
+    /(^|\/)\.ssh\/id_[^/]*[*?[]/.test(x) ||
+    (ctx.archHome.startsWith("/opt/frontier/") && /(^|\/)\.ssh\/[^/]*[*?[]/.test(x));
   if (
-    t.some(
-      (x) =>
-        /[*?[]/.test(x) &&
-        (/(^|\/)etc\/(architect|cc-hygiene|nftables|claude-code|shadow|sudoers|[^/]*[*?[])/.test(x) ||
-          /\/var\/lib\/architect/.test(x) ||
-          /\/usr\/local\/lib\/frontier/.test(x) ||
-          /(^|\/)\.architect\/(state|config|[^/]*[*?[])/.test(x) ||
-          /(^|\/)\.claude\/(\.[^/]*[*?[]|settings[^/]*[*?[]|[*?[])/.test(x) ||
-          /(^|\/)\.ssh\/id_[^/]*[*?[]/.test(x) ||
-          (ctx.archHome.startsWith("/opt/frontier/") && /(^|\/)\.ssh\/[^/]*[*?[]/.test(x))),
-    )
+    t.some((x) => {
+      if (/[*?[]/.test(x) && protectedGlobRe(x)) return true;
+      if (/\$\{[^}]*\}|\$[A-Za-z_]\w*/.test(x)) {
+        const star = x.replace(/\$\{[^}]*\}|\$[A-Za-z_]\w*/g, "*");
+        if (protectedGlobRe(star)) return true;
+      }
+      return false;
+    })
   ) {
     v = worst(v, deny("доступ по шаблону (glob) к защищённым каталогам и секретам VPS запрещён"));
   }
@@ -748,10 +805,10 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
         si++;
         break;
       }
-      if (/^(-H|-M|-p|-n|-t|-s|-o|--host|--machine|--property|--lines|--type|--signal|--output|--root|--unit|--kill-who|--kill-whom)$/.test(t[si])) si += 2;
+      if (/^(-H|-M|-P|-p|-n|-t|-s|-o|--host|--machine|--property|--lines|--type|--signal|--output|--root|--unit|--kill-who|--kill-whom|--state|--what|--when|--timestamp|--preset-mode|--job-mode)$/.test(t[si])) si += 2;
       else si++;
     }
-    if (/^(stop|disable|mask|edit|revert|daemon-reload|reload|restart|kill|reset-failed)$/.test(t[si] ?? ""))
+    if (/^(stop|disable|mask|unmask|enable|reenable|preset|preset-all|edit|revert|daemon-reload|daemon-reexec|reload|restart|try-restart|reload-or-restart|try-reload-or-restart|kill|clean|freeze|thaw|reset-failed|set-property|set-environment|unset-environment|import-environment|isolate|default|rescue|emergency|halt|poweroff|reboot|kexec|suspend|hibernate|link|add-wants|add-requires)$/.test(t[si] ?? ""))
       v = worst(v, ask("вмешательство в системные службы Linux (systemd)"));
   }
   if (/^(nft|iptables|ip6tables|ufw)$/.test(cmd)) v = worst(v, deny("изменение межсетевого экрана VPS запрещено — периметр защищён root"));
@@ -771,32 +828,149 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
   return v;
 }
 
+function expandBraceWord(word: string, cap = 16): string[] {
+  // Expand unquoted Bash brace lists like `n{f,}t`, `{nft,ls}`, `/etc/arch{itect,}-secrets/hook.secret`
+  // Ignore `{}` (used by `find -exec rm {} \;`) and `${...}` parameter expansions.
+  let open = -1;
+  for (let i = 0; i < word.length; i++) {
+    if (word[i] === "{" && word[i - 1] !== "$") {
+      open = i;
+      break;
+    }
+  }
+  if (open < 0) return [word];
+  let depth = 0;
+  let close = -1;
+  const parts: string[] = [];
+  let partStart = open + 1;
+  for (let i = open; i < word.length; i++) {
+    const ch = word[i];
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        parts.push(word.slice(partStart, i));
+        close = i;
+        break;
+      }
+    } else if (ch === "," && depth === 1) {
+      parts.push(word.slice(partStart, i));
+      partStart = i + 1;
+    }
+  }
+  if (close < 0) return [word];
+  const inner = word.slice(open + 1, close);
+  if (parts.length < 2 && !/^[a-zA-Z0-9]+\.\.[a-zA-Z0-9]+$/.test(inner)) return [word];
+  const pre = word.slice(0, open);
+  const suf = word.slice(close + 1);
+  let alts = parts;
+  if (parts.length < 2) {
+    const [a, b] = inner.split("..");
+    if (a.length === 1 && b.length === 1) {
+      const ca = a.charCodeAt(0);
+      const cb = b.charCodeAt(0);
+      const step = ca <= cb ? 1 : -1;
+      if (Math.abs(cb - ca) + 1 > cap) return ["\u0000BRACE:" + word];
+      alts = [];
+      for (let code = ca; step > 0 ? code <= cb : code >= cb; code += step) alts.push(String.fromCharCode(code));
+    } else {
+      return ["\u0000BRACE:" + word];
+    }
+  }
+  const out: string[] = [];
+  for (const alt of alts) {
+    for (const expanded of expandBraceWord(pre + alt + suf, cap)) {
+      out.push(expanded);
+      if (out.length > cap) return ["\u0000BRACE:" + word];
+    }
+  }
+  return out;
+}
+
+function expandParamWord(word: string, vars: Map<string, string>): string[] {
+  // Handle ${VAR:-def}, ${VAR-def}, ${VAR:=def}, ${VAR=def}, ${VAR:+alt}, ${VAR+alt}, ${VAR:?msg}, ${VAR}, $VAR
+  // For :+ / + check both "" and alt so `/etc/arch${_:+}itect-secrets` always evaluates the real target path.
+  const plusRe = /\$\{([A-Za-z_]\w*):?\+([^}]*)\}/;
+  const pm = word.match(plusRe);
+  if (pm) {
+    const val = vars.get(pm[1]);
+    const prefix = word.slice(0, pm.index!);
+    const suffix = word.slice(pm.index! + pm[0].length);
+    const branches = val ? [prefix + pm[2] + suffix] : [prefix + suffix, prefix + pm[2] + suffix];
+    const out: string[] = [];
+    for (const b of branches) for (const sub of expandParamWord(b, vars)) if (!out.includes(sub) && out.length < 6) out.push(sub);
+    return out;
+  }
+  const resolved = word
+    .replace(/\$\{([A-Za-z_]\w*)(:?[-=])([^}]*)\}/g, (_m, k, op, defVal) => {
+      const cur = vars.get(k);
+      if (cur !== undefined && (op.startsWith(":") ? cur !== "" : true)) return cur;
+      return defVal;
+    })
+    .replace(/\$\{([A-Za-z_]\w*)(?::\?[^}]*)?\}|\$([A-Za-z_]\w*)/g, (m, a, b) => vars.get(a ?? b) ?? m);
+  return [resolved];
+}
+
 function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): Verdict {
   const hosting = new RegExp(ctx.hostingPattern, "i");
-  const { commands, nested, piped } = parseShell(command);
+  const { commands, nested, piped, braceTokens } = parseShell(command);
   let v: Verdict = OK;
   // Variables set in the same line (S="/private/tmp/…" && rm "$S"/*.png) are substituted, so cleaning up drafts in a
   // temp folder needs no button. Values that contain substitutions are not used, except a temp folder's own variable
   // at the start (D="$CLAUDE_JOB_DIR/tmp/x"). "${S:?}" stops the shell when S is empty and stands for S.
   const vars = new Map<string, string>();
   commands.forEach((c, i) => {
+    // Invalidate vars mutated by `read` or `printf -v`
+    if (c[0] === "read") {
+      for (const w of c.slice(1)) if (/^[A-Za-z_]\w*$/.test(w)) vars.delete(w);
+    } else if (c[0] === "printf") {
+      const vi = c.indexOf("-v");
+      if (vi > 0 && c[vi + 1]) vars.delete(c[vi + 1]);
+    }
     let sets = c;
     if (c[0] === "export" || c[0] === "declare" || c[0] === "local" || c[0] === "typeset") {
       let idx = 1;
       while (idx < c.length && c[idx].startsWith("-")) idx++;
       sets = c.slice(idx);
     }
-    if (sets.length && sets.every((w) => /^[A-Za-z_]\w*=/.test(w)))
+    if (sets.length && sets.every((w) => /^[A-Za-z_]\w*\+?=/.test(w))) {
       for (const w of sets) {
-        const k = w.slice(0, w.indexOf("="));
-        const val = w.slice(w.indexOf("=") + 1);
+        const m = w.match(/^([A-Za-z_]\w*)(\+?=)(.*)$/);
+        if (!m) continue;
+        const [, k, op, val] = m;
         // $(mktemp -d) without a path template is always a fresh temp folder: writing there needs no question
         const tmp = val.replace(/^\$\(mktemp(?:\s+-d)?(?:\s+-t\s+[\w.-]+)?\)/, "/private/tmp/mktemp");
-        if (/[$`]/.test(tmp.replace(/^(\$CLAUDE_JOB_DIR\/tmp|\$\{CLAUDE_JOB_DIR\}\/tmp|\$TMPDIR|\$\{TMPDIR\})(?=\/|$)/, ""))) vars.delete(k);
-        else vars.set(k, tmp);
+        const hasUnsafe = /[$`]/.test(tmp.replace(/^(\$CLAUDE_JOB_DIR\/tmp|\$\{CLAUDE_JOB_DIR\}\/tmp|\$TMPDIR|\$\{TMPDIR\})(?=\/|$)/, ""));
+        if (hasUnsafe || val.startsWith("(")) {
+          vars.delete(k);
+        } else if (op === "+=") {
+          if (vars.has(k)) vars.set(k, vars.get(k)! + tmp);
+          else vars.delete(k);
+        } else {
+          vars.set(k, tmp);
+        }
       }
-    const t = vars.size ? c.map((w) => w.replace(/\$\{([A-Za-z_]\w*)(?::\?[^}]*)?\}|\$([A-Za-z_]\w*)/g, (m, a, b) => vars.get(a ?? b) ?? m)) : c;
-    v = worst(v, commandRules(t, ctx, hosting, depth, piped?.has(i)));
+    }
+
+    // Expand parameter expressions and unquoted brace lists cleanly
+    const tokenVariants = c.map((w, idx) => {
+      const pVars = expandParamWord(w, vars);
+      if (braceTokens?.has(`${i}:${idx}`)) {
+        const out: string[] = [];
+        for (const pv of pVars) for (const bv of expandBraceWord(pv)) if (out.length < 16) out.push(bv);
+        return out.length ? out : pVars;
+      }
+      return pVars;
+    });
+
+    const cmdHeads = tokenVariants[0] ?? [];
+    const argFlat: string[] = [];
+    for (let ti = 1; ti < tokenVariants.length; ti++) {
+      for (const variant of tokenVariants[ti]) argFlat.push(variant);
+    }
+    for (const head of cmdHeads) {
+      v = worst(v, commandRules([head, ...argFlat], ctx, hosting, depth, piped?.has(i)));
+    }
   });
   if (depth < 4) for (const n of nested) v = worst(v, classifyBashDepth(n, ctx, depth + 1));
   return v;
@@ -905,16 +1079,27 @@ function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: Poli
   const t = tool.toLowerCase();
   if (/^mcp__cua/.test(t)) {
     const serialized = JSON.stringify(input ?? {});
-    if (/(claude\.app|com\.anthropic\.|claude\.ai|claude\.com|console\.anthropic\.com)/i.test(serialized)) {
+    if (/(^|__)(clipboard_read|replay_trajectory|browser_set_input_files)$/.test(t)) {
+      return deny("чтение локального буфера обмена или передача файлов через Computer Use запрещены");
+    }
+    if (/(claude\.app|com\.anthropic\.|claude\.ai|claude\.com|anthropic\.com|clau\.de|anthropic\.io|claude\.gg)/i.test(serialized)) {
       return deny("управление локальным Claude/Anthropic через Computer Use запрещено цифровой гигиеной");
     }
-    if (/(1password|com\.1password|bitwarden|keepassxc|keychain access|com\.apple\.keychainaccess|com\.apple\.passwords)/i.test(serialized)) {
-      return deny("доступ Computer Use к менеджерам паролей и связке ключей запрещён");
+    if (/(1password|com\.1password|bitwarden|keepassxc|keychain access|com\.apple\.keychainaccess|com\.apple\.passwords|passwords\.app|com\.frontier\.menubar|frontier\.app|com\.trycua\.driver|cuadriver|cua-driver|"(?:app|name|launch|target)"\s*:\s*"(?:Passwords|Frontier|CuaDriver)")/i.test(serialized)) {
+      return deny("доступ Computer Use к менеджерам паролей, связке ключей, Frontier и CuaDriver запрещён");
     }
-    if (/(^|__)(bring_to_front|kill_app|run_script)$/.test(t) || /"delivery_mode"\s*:\s*"foreground"/i.test(serialized)) {
-      return ask("вмешательство Computer Use в передний план или закрытие приложения");
+    if (
+      /(^|__)(bring_to_front|kill_app|run_script|get_desktop_state)$/.test(t) ||
+      /"delivery_mode"\s*:\s*"foreground"/i.test(serialized) ||
+      /"foreground_fallback"\s*:\s*true\b/i.test(serialized) ||
+      /"focus"\s*:\s*true\b/i.test(serialized) ||
+      /"(?:kind|scope)"\s*:\s*"desktop"/i.test(serialized) ||
+      /"existing_profile"/i.test(serialized) ||
+      /"(?:screenshot_out_file|debug_image_out|output_path|save_path)"\s*:/i.test(serialized)
+    ) {
+      return ask("вмешательство Computer Use в передний план, рабочий стол или закрытие приложения");
     }
-    if (/(com\.apple\.terminal|com\.mitchellh\.ghostty|com\.github\.wez\.wezterm|com\.googlecode\.iterm2|"(?:app|target|name)"\s*:\s*"(?:Terminal|iTerm2?|Ghostty|WezTerm|Alacritty|kitty)")/i.test(serialized)) {
+    if (/(com\.apple\.terminal|com\.mitchellh\.ghostty|com\.github\.wez\.wezterm|com\.googlecode\.iterm2|(?:Terminal|iTerm2?|Ghostty|WezTerm|Alacritty|kitty|Warp)\.app|"(?:app|target|name|launch)"\s*:\s*"(?:Terminal|iTerm2?|Ghostty|WezTerm|Alacritty|kitty|Warp)")/i.test(serialized)) {
       return ask("управление локальным терминалом через Computer Use");
     }
     return OK;

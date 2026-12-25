@@ -93,16 +93,24 @@ try:
             if st.st_uid != uid:
                 continue
             comm = open(f"{pdir}/comm", encoding="utf-8", errors="ignore").read().strip()
-            if comm in ("claude", "claude-real"):
-                claude_procs += 1
             try:
                 exe = os.readlink(f"{pdir}/exe")
             except OSError:
                 exe = ""
+            if comm in ("claude", "claude-real") or "/usr/local/lib/frontier/" in exe:
+                claude_procs += 1
             try:
                 cmdline = open(f"{pdir}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "ignore")
             except OSError:
                 cmdline = ""
+            is_int_proc = (
+                comm.lower() in INTERNAL_COMMS
+                or "/.vscode-server/" in exe or "/.cursor-server/" in exe
+                or "/opt/frontier/" in exe or "/usr/local/lib/frontier/" in exe
+                or "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline
+                or "/usr/local/lib/frontier/" in cmdline or "frontier-auth-probe" in cmdline
+                or "--remote-debugging-port" in cmdline
+            )
             fd_dir = f"{pdir}/fd"
             try:
                 for fd_name in os.listdir(fd_dir):
@@ -112,8 +120,9 @@ try:
                         continue
                     if link.startswith("socket:[") and link.endswith("]"):
                         inode = link[8:-1]
-                        if inode not in inode_owners:
-                            inode_owners[inode] = (comm, exe, cmdline)
+                        prev = inode_owners.get(inode)
+                        if prev is None or (is_int_proc and not prev[3]):
+                            inode_owners[inode] = (comm, exe, cmdline, is_int_proc)
             except OSError:
                 pass
         except OSError:
@@ -126,14 +135,17 @@ def is_internal_owner(port, inode):
         return True
     info = inode_owners.get(inode)
     if not info:
-        return False
-    comm, exe, cmdline = info
+        # Fail closed when socket inode cannot be attributed (e.g. PR_SET_DUMPABLE=0 or fd race)
+        return True
+    comm, exe, cmdline, is_int_proc = info
+    if is_int_proc:
+        return True
     cl = comm.lower()
     if cl in INTERNAL_COMMS:
         return True
-    if "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/opt/frontier/" in exe:
+    if "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/opt/frontier/" in exe or "/usr/local/lib/frontier/" in exe:
         return True
-    if "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "frontier-auth-probe" in cmdline:
+    if "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "/usr/local/lib/frontier/" in cmdline or "frontier-auth-probe" in cmdline:
         return True
     if "--remote-debugging-port" in cmdline:
         return True
@@ -261,28 +273,38 @@ def filter_proc_ports_with_owners(
     tcp_text: str,
     tcp6_text: str,
     uid: int,
-    inode_owners: dict[str, tuple[str, str, str]],
+    inode_owners: dict[str, tuple[str, str, str] | list[tuple[str, str, str]]],
     ide_ports: set[int] | None = None,
 ) -> dict[int, str]:
     """Pure-Python testable port-attribution filter excluding internal Claude/IDE/daemon listeners."""
     blocked_ide = ide_ports or set()
 
-    def _is_internal(port: int, inode: str) -> bool:
-        if port in blocked_ide:
-            return True
-        info = inode_owners.get(inode)
-        if not info:
-            return False
-        comm, exe, cmdline = info
+    def _entry_is_internal(comm: str, exe: str, cmdline: str) -> bool:
         if comm.lower() in INTERNAL_PORT_COMMS:
             return True
-        if "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/opt/frontier/" in exe:
+        if "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/opt/frontier/" in exe or "/usr/local/lib/frontier/" in exe:
             return True
-        if "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "frontier-auth-probe" in cmdline:
+        if "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "/usr/local/lib/frontier/" in cmdline or "frontier-auth-probe" in cmdline:
             return True
         if "--remote-debugging-port" in cmdline:
             return True
         return False
+
+    def _is_internal(port: int, inode: str) -> tuple[bool, str]:
+        if port in blocked_ide:
+            return True, ""
+        raw = inode_owners.get(inode)
+        if not raw:
+            # Fail closed on unattributed sockets (e.g. PR_SET_DUMPABLE=0 or fd read race)
+            return True, ""
+        entries = raw if isinstance(raw, list) else [raw]
+        first_comm = ""
+        for comm, exe, cmdline in entries:
+            if not first_comm and comm:
+                first_comm = comm
+            if _entry_is_internal(comm, exe, cmdline):
+                return True, comm
+        return False, first_comm
 
     out: dict[int, str] = {}
     for text, allowed_hex in ((tcp_text, IPV4_BIND_HEX), (tcp6_text, IPV6_DUAL_BIND_HEX)):
@@ -297,10 +319,10 @@ def filter_proc_ports_with_owners(
                 ip_hex, port_hex = local_addr.split(":")
                 port = int(port_hex, 16)
                 if ip_hex.upper() in allowed_hex and 1024 <= port <= 65535:
-                    if _is_internal(port, inode):
+                    internal, owner = _is_internal(port, inode)
+                    if internal:
                         continue
-                    info = inode_owners.get(inode)
-                    out[port] = info[0] if info else ""
+                    out[port] = owner
             except (ValueError, IndexError):
                 continue
     return out
@@ -514,7 +536,17 @@ def local_cua_state(target_env: dict[str, str]) -> tuple[bool, bool, bool]:
     ) or bool(shutil.which("cua-driver"))
     raw_en = target_env.get("FRONTIER_CUA_ENABLED", "1").strip().lower()
     enabled = raw_en not in ("0", "false", "off", "no")
-    sock_live = CUA_SOCK_FILE.exists()
+    sock_live = False
+    if CUA_SOCK_FILE.exists():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.25)
+                s.connect(str(CUA_SOCK_FILE))
+                s.sendall(b'{"jsonrpc":"2.0","id":0,"method":"frontier/status"}\n')
+                _ = s.recv(1024)
+                sock_live = True
+        except OSError:
+            sock_live = False
     return installed, enabled, sock_live
 
 
@@ -620,7 +652,7 @@ def main() -> None:
     cua_enabled = True
     cua_live = False
     consecutive_failures = 0
-    last_heal_ts = 0.0
+    last_heal_ts = -1e9
 
     while True:
         tenv = load_target_env()

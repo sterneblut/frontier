@@ -63,7 +63,107 @@ fi
 install -m 755 "$PREV_DIR/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-inspect
 install -m 755 "$PREV_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$PREV_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
-[[ -f "$PREV_DIR/vps/bin/cc-cua-mcp" ]] && install -m 755 "$PREV_DIR/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
+if [[ -f "$PREV_DIR/vps/bin/cc-cua-mcp" ]]; then
+  install -m 755 "$PREV_DIR/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
+else
+  rm -f /usr/local/bin/cc-cua-mcp
+fi
+CLAUDE_UID=$(id -u claude)
+if [[ -f "$PREV_DIR/iac/configs/cc-xvfb.service" ]]; then
+  sudo -u claude -H bash -lc '
+set -euo pipefail
+mkdir -p "$HOME/.config/systemd/user/default.target.wants"
+cat > "$HOME/.config/systemd/user/cc-xvfb.service"
+chmod 644 "$HOME/.config/systemd/user/cc-xvfb.service"
+ln -sf "$HOME/.config/systemd/user/cc-xvfb.service" "$HOME/.config/systemd/user/default.target.wants/cc-xvfb.service"
+' < "$PREV_DIR/iac/configs/cc-xvfb.service"
+fi
+if [[ -f "$PREV_DIR/iac/configs/cc-openbox.service" ]]; then
+  sudo -u claude -H bash -lc '
+set -euo pipefail
+mkdir -p "$HOME/.config/systemd/user/default.target.wants"
+cat > "$HOME/.config/systemd/user/cc-openbox.service"
+chmod 644 "$HOME/.config/systemd/user/cc-openbox.service"
+ln -sf "$HOME/.config/systemd/user/cc-openbox.service" "$HOME/.config/systemd/user/default.target.wants/cc-openbox.service"
+' < "$PREV_DIR/iac/configs/cc-openbox.service"
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload 2>/dev/null || true
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now cc-xvfb.service cc-openbox.service 2>/dev/null || true
+else
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user disable --now cc-openbox.service 2>/dev/null || true
+  sudo -u claude -H rm -f /home/claude/.config/systemd/user/cc-openbox.service /home/claude/.config/systemd/user/default.target.wants/cc-openbox.service 2>/dev/null || true
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload 2>/dev/null || true
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user restart cc-xvfb.service 2>/dev/null || true
+fi
+if [[ -f "$PREV_DIR/vps/bin/cc-cua-mcp" ]]; then
+  sudo -u claude -H python3 -I - <<'MCP_RESTORE_PY'
+import json, os, tempfile
+from pathlib import Path
+p = Path.home() / ".claude.json"
+if p.is_symlink():
+    raise SystemExit(0)
+data = {}
+if p.is_file():
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+mcps = data.setdefault("mcpServers", {})
+if isinstance(mcps, dict):
+    mcps["cua-driver"] = {"type": "stdio", "command": "/usr/local/bin/cc-cua-mcp", "args": ["--target", "auto"], "env": {}}
+    mcps["cua-linux"] = {"type": "stdio", "command": "/usr/local/bin/cc-cua-mcp", "args": ["--target", "vps"], "env": {}}
+fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".claude.json.")
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, p)
+except Exception:
+    os.unlink(tmp)
+    raise
+MCP_RESTORE_PY
+else
+  sudo -u claude -H python3 -I - <<'MCP_PRUNE_PY'
+import json, os, tempfile
+from pathlib import Path
+p = Path.home() / ".claude.json"
+if not p.is_file() or p.is_symlink():
+    raise SystemExit(0)
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    raise SystemExit(0)
+mcps = data.get("mcpServers")
+if not isinstance(mcps, dict):
+    raise SystemExit(0)
+changed = False
+for k in ("cua-driver", "cua-linux"):
+    entry = mcps.get(k)
+    if isinstance(entry, dict) and entry.get("command") == "/usr/local/bin/cc-cua-mcp":
+        mcps.pop(k, None)
+        changed = True
+if changed:
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".claude.json.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, p)
+    except Exception:
+        os.unlink(tmp)
+        raise
+MCP_PRUNE_PY
+fi
+# Snapshot existing root-owned settings.json BEFORE overwriting /usr/local/libexec/cc-safe-write
+# with an older release that might predate `--read-root-owned`.
+EXISTING_SETTINGS_JSON=""
+if [[ -x /usr/local/libexec/cc-safe-write ]]; then
+  EXISTING_SETTINGS_JSON=$(/usr/bin/python3 -I /usr/local/libexec/cc-safe-write --read-root-owned /home/claude ".claude/settings.json" 2>/dev/null || true)
+fi
+
 install -m 755 "$PREV_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 [[ -f "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
 [[ -f "$PREV_DIR/iac/configs/cc-safe-write.py" ]] && install -m 755 -o root -g root "$PREV_DIR/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
@@ -202,14 +302,18 @@ if [[ -r /etc/cc-hygiene/config.env ]]; then
     SETTINGS_TMPL="$PREV_DIR/iac/configs/claude-settings-owner.json"
   fi
   if [[ -f "$SETTINGS_TMPL" ]]; then
-    python3 - "$SETTINGS_TMPL" "$STAGE_DIR/settings.json" "/home/claude/.claude/settings.json" "$CUR_TZ" <<'PY'
-import json, os, sys
-tmpl_p, dst_p, cur_p, tz = sys.argv[1:5]
+    if [[ -z "$EXISTING_SETTINGS_JSON" && -n "$SAFE_WRITE_BIN" ]]; then
+      EXISTING_SETTINGS_JSON=$(/usr/bin/python3 -I "$SAFE_WRITE_BIN" --read-root-owned /home/claude ".claude/settings.json" 2>/dev/null || true)
+    fi
+    printf '%s' "$EXISTING_SETTINGS_JSON" | python3 -I - "$SETTINGS_TMPL" "$STAGE_DIR/settings.json" "$CUR_TZ" <<'PY'
+import json, sys
+tmpl_p, dst_p, tz = sys.argv[1:4]
 d = json.load(open(tmpl_p, encoding="utf-8"))
 preserved = {}
 try:
-    if os.path.isfile(cur_p) and not os.path.islink(cur_p) and os.stat(cur_p).st_uid == 0:
-        old = json.load(open(cur_p, encoding="utf-8"))
+    raw_old = sys.stdin.read()
+    if raw_old.strip():
+        old = json.loads(raw_old)
         if isinstance(old, dict):
             if old.get("language") in ("english", "russian"):
                 preserved["language"] = old["language"]

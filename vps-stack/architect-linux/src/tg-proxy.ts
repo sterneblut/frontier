@@ -116,7 +116,8 @@ function persistLockedOwnerId(chatId: string): boolean {
 
 function tryPinOwnerFromGetUpdates(bodyText: string): void {
   if (!LOCKED_OWNER_FILE || !PAIR_FILE || !existsSync(PAIR_FILE)) return;
-  if (refreshLockedOwnerId() !== null) return;
+  // A fresh root-created pair.json (0640 root:architect, unreadable/unwritable by claude) explicitly
+  // authorizes both initial pairing and intentional re-pairing even when owner.json already exists.
   let pair: { hash?: string; expires?: number; attempts?: number; lastUpdateId?: number };
   try {
     pair = JSON.parse(readFileSync(PAIR_FILE, "utf8")) as {

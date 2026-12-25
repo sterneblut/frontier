@@ -17,6 +17,7 @@ Usage:
   cc-safe-write.py <src_file> <base_dir> <rel_dst> <octal_mode> <uid>:<gid>
                    [--dir-uid-gid <uid>:<gid>] [--dir-mode <octal>] [--immutable]
   cc-safe-write.py --unlink <base_dir> <rel_dst>
+  cc-safe-write.py --read-root-owned <base_dir> <rel_dst>
 """
 from __future__ import annotations
 
@@ -94,29 +95,75 @@ def _split_rel(rel_dst: str) -> list[str]:
     return parts
 
 
-def _open_existing_reg_nonblock(dst_name: str, dir_fd: int) -> tuple[int | None, bool]:
-    """Return `(fd, is_symlink)` for an existing destination without ever blocking on a FIFO."""
+def _open_existing_reg_nonblock(dst_name: str, dir_fd: int) -> tuple[int | None, str]:
+    """Return `(fd, kind)` where kind is 'none' | 'reg' | 'unlinkable' | 'dir' without blocking on FIFOs."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(dst_name, flags, dir_fd=dir_fd)
     except FileNotFoundError:
-        return None, False
+        return None, "none"
     except OSError as exc:
         if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
-            return None, True
+            return None, "unlinkable"
         raise
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            os.close(fd)
-            raise RuntimeError(f"Refusing to operate on non-regular entry (mode={oct(st.st_mode)}): {dst_name}")
-        return fd, False
+        if stat.S_ISREG(st.st_mode):
+            return fd, "reg"
+        os.close(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return None, "dir"
+        # User-planted FIFO, socket, or special file — unlinkable without opening/blocking
+        return None, "unlinkable"
     except Exception:
         try:
             os.close(fd)
         except OSError:
             pass
         raise
+
+
+def safe_read_root_owned(base_dir: str, rel_dst: str, max_bytes: int = 2 * 1024 * 1024) -> bytes | None:
+    """Safely read a regular root-owned file via O_NOFOLLOW + dir_fd without ever blocking on FIFOs."""
+    parts = _split_rel(rel_dst)
+    try:
+        cur_fd = open_dir_nofollow(base_dir)
+    except OSError:
+        return None
+    try:
+        for seg in parts[:-1]:
+            try:
+                next_fd = open_dir_nofollow(seg, dir_fd=cur_fd)
+            except OSError:
+                return None
+            os.close(cur_fd)
+            cur_fd = next_fd
+
+        dst_name = parts[-1]
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(dst_name, flags, dir_fd=cur_fd)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            if os.geteuid() == 0 and st.st_uid != 0:
+                return None
+            chunks = bytearray()
+            while len(chunks) <= max_bytes:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            if len(chunks) > max_bytes:
+                return None
+            return bytes(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(cur_fd)
 
 
 def safe_unlink(base_dir: str, rel_dst: str) -> None:
@@ -135,12 +182,19 @@ def safe_unlink(base_dir: str, rel_dst: str) -> None:
             cur_fd = next_fd
 
         dst_name = parts[-1]
-        old_fd, is_sym = _open_existing_reg_nonblock(dst_name, cur_fd)
-        if is_sym:
+        old_fd, kind = _open_existing_reg_nonblock(dst_name, cur_fd)
+        if kind == "unlinkable":
             try:
                 os.unlink(dst_name, dir_fd=cur_fd)
             except FileNotFoundError:
                 pass
+            return
+        if kind == "dir":
+            try:
+                os.rmdir(dst_name, dir_fd=cur_fd)
+            except OSError:
+                quar = f".quarantine-{dst_name}-{secrets.token_hex(4)}"
+                os.rename(dst_name, quar, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
             return
         if old_fd is None:
             return
@@ -210,9 +264,12 @@ def safe_install(
             tmp_st = os.fstat(tmp_fd)
 
             # 2. Inspect existing destination without blocking on FIFOs and clear immutable only right before swap
-            old_fd, is_sym = _open_existing_reg_nonblock(dst_name, cur_fd)
-            if is_sym:
+            old_fd, kind = _open_existing_reg_nonblock(dst_name, cur_fd)
+            if kind == "unlinkable":
                 os.unlink(dst_name, dir_fd=cur_fd)
+            elif kind == "dir":
+                quar = f".quarantine-{dst_name}-{secrets.token_hex(4)}"
+                os.rename(dst_name, quar, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
             elif old_fd is not None:
                 old_was_immutable = get_immutable_fd(old_fd)
                 if old_was_immutable:
@@ -251,6 +308,11 @@ def safe_install(
                         set_immutable_fd(old_fd, True)
                     except OSError:
                         pass
+            else:
+                try:
+                    os.unlink(dst_name, dir_fd=cur_fd)
+                except OSError:
+                    pass
             raise
         finally:
             if old_fd is not None:
@@ -273,11 +335,19 @@ def main() -> int:
             return 1
         return 0
 
+    if len(args) == 3 and args[0] == "--read-root-owned":
+        data = safe_read_root_owned(args[1], args[2])
+        if data is None:
+            return 1
+        sys.stdout.buffer.write(data)
+        return 0
+
     if len(args) < 5:
         print(
             "Usage: cc-safe-write.py <src_file> <base_dir> <rel_dst> <octal_mode> <uid>:<gid> "
             "[--dir-uid-gid <uid>:<gid>] [--dir-mode <octal>] [--immutable]\n"
-            "       cc-safe-write.py --unlink <base_dir> <rel_dst>",
+            "       cc-safe-write.py --unlink <base_dir> <rel_dst>\n"
+            "       cc-safe-write.py --read-root-owned <base_dir> <rel_dst>",
             file=sys.stderr,
         )
         return 2

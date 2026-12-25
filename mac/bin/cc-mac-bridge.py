@@ -820,8 +820,7 @@ def handle_payload(req: dict) -> dict:
         if dry_run:
             return {"ok": True, "route": "mac-notify", "title": title, "body": body}
         if sys.platform == "darwin":
-            if send_hud_notification(title, body, style="info"):
-                return {"ok": True, "route": "mac-hud"}
+            send_hud_notification(title, body, style="info")
             script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
             spawn_detached(["/usr/bin/osascript", "-e", script, "--", body, title])
         elif shutil.which("notify-send"):

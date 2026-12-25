@@ -609,17 +609,43 @@ if [[ -f "$STAGE/owner-voice/APPROACH.md" ]]; then
   fi
 fi
 
-# Install SHA256-verified Linux cua-driver binary (x86_64/aarch64) for 24/7 VPS Computer Use on :99
+# Install SHA256-pinned Linux cua-driver 0.86.0 binary (x86_64/aarch64) directly from GitHub Releases (no curl | bash)
 if [[ ! -x /usr/local/bin/cua-driver ]]; then
-  install -d -m 755 -o root -g root /opt/frontier/cua-driver
-  CUA_DRIVER_RS_HOME=/opt/frontier/cua-driver \
-  CUA_DRIVER_RS_INSTALL_DIR=/usr/local/bin \
-  CUA_DRIVER_NO_MODIFY_PATH=1 \
-  CUA_DRIVER_NO_CONNECT=1 \
-  CUA_DRIVER_NO_TEST=1 \
-    bash -c "$(curl -fsSL --max-time 30 https://cua.ai/driver/install.sh)" -- \
-      --bin-dir /usr/local/bin --no-modify-path --no-connect --no-test >/dev/null 2>&1 || true
-  chmod -R a+rX /opt/frontier/cua-driver 2>/dev/null || true
+  CUA_VER="0.86.0"
+  CUA_ARCH=""
+  CUA_TAR=""
+  CUA_SHA=""
+  case "$(uname -m)" in
+    x86_64)
+      CUA_ARCH="x86_64"
+      CUA_TAR="cua-driver-rs-${CUA_VER}-linux-x86_64-cli.tar.gz"
+      CUA_SHA="901f5db705e49314663be4c26540cded38ec748145dc937aaafb05effb2436c4"
+      ;;
+    aarch64|arm64)
+      CUA_ARCH="arm64"
+      CUA_TAR="cua-driver-rs-${CUA_VER}-linux-arm64-cli.tar.gz"
+      CUA_SHA="3cb50f545d8b2a0f931de4269a15d0b115910560f200836759b4ee5880cadb20"
+      ;;
+  esac
+  if [[ -n "$CUA_TAR" ]]; then
+    CUA_TMP="$(mktemp -d /run/frontier-cua-install.XXXXXX)"
+    chmod 700 "$CUA_TMP"
+    if curl -4 -fsSL --max-time 45 \
+      "https://github.com/trycua/cua/releases/download/cua-driver-rs-v${CUA_VER}/${CUA_TAR}" \
+      -o "$CUA_TMP/${CUA_TAR}" \
+      && printf '%s  %s\n' "$CUA_SHA" "$CUA_TMP/${CUA_TAR}" | sha256sum -c - >/dev/null 2>&1; then
+      mkdir -p "$CUA_TMP/extract"
+      tar -xzf "$CUA_TMP/${CUA_TAR}" -C "$CUA_TMP/extract"
+      CUA_BIN="$(find "$CUA_TMP/extract" -maxdepth 3 -type f -name cua-driver | head -n 1 || true)"
+      if [[ -n "$CUA_BIN" ]] && [[ "$(head -c 4 "$CUA_BIN" | od -An -tx1 | tr -d ' \n')" == "7f454c46" ]]; then
+        install -d -m 755 -o root -g root "/opt/frontier/cua-driver/packages/releases/${CUA_VER}-${CUA_ARCH}" "/opt/frontier/cua-driver/packages/current"
+        install -m 755 -o root -g root "$CUA_BIN" "/opt/frontier/cua-driver/packages/releases/${CUA_VER}-${CUA_ARCH}/cua-driver"
+        ln -sfn "../releases/${CUA_VER}-${CUA_ARCH}/cua-driver" /opt/frontier/cua-driver/packages/current/cua-driver
+        ln -sfn /opt/frontier/cua-driver/packages/current/cua-driver /usr/local/bin/cua-driver
+      fi
+    fi
+    rm -rf "$CUA_TMP"
+  fi
 fi
 
 install -m 755 "$STAGE/vps/bin/xdg-open" /usr/local/bin/xdg-open

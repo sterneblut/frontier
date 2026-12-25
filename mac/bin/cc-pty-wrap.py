@@ -39,6 +39,7 @@ from typing import Callable
 
 BRACKET_START = b"\x1b[200~"
 BRACKET_END = b"\x1b[201~"
+CONNECTED_OSC_MARKER = b"\x1b]0;[VPS \xc2\xb7"
 MAX_DROP_PASTE_BYTES = 65536
 ESC_HOLD_TIMEOUT_S = 0.03
 DROP_PASTE_TIMEOUT_S = 0.25
@@ -423,6 +424,27 @@ def run_pty(cmd: list[str]) -> int:
     prev_hup = signal.signal(signal.SIGHUP, _on_term)
     child_status: int | None = None
 
+    connected_flag_path = (os.environ.get("FRONTIER_CONNECTED_FLAG") or "").strip()
+    connected_marked = False
+    connected_tail = b""
+
+    def check_connected_marker(chunk: bytes) -> None:
+        nonlocal connected_marked, connected_tail
+        if connected_marked or not connected_flag_path or not chunk:
+            return
+        combined = connected_tail + chunk
+        if CONNECTED_OSC_MARKER in combined:
+            connected_marked = True
+            connected_tail = b""
+            try:
+                Path(connected_flag_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(connected_flag_path).write_text("1\n", encoding="utf-8")
+            except OSError:
+                pass
+        else:
+            keep = len(CONNECTED_OSC_MARKER) - 1
+            connected_tail = combined[-keep:] if len(combined) >= keep else combined
+
     tx_buf = bytearray()
 
     def queue_master(data: bytes) -> None:
@@ -582,6 +604,7 @@ def run_pty(cmd: list[str]) -> int:
                 if data is not None:
                     if not data:
                         break
+                    check_connected_marker(data)
                     write_all(1, data)
 
             if master_fd in w_ready and tx_buf:

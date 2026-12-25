@@ -2106,10 +2106,10 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIn('"-AppleLocale", apple_locale', auth_src)
         self.assertIn("new Worker(wUrl)", auth_src)
 
-        # 6. frontier-shell CLI_SSH_ALIAS order & T_ELAPSED >= 12 fail-closed guard
+        # 6. frontier-shell CLI_SSH_ALIAS order & deterministic connected-flag guard
         fshell_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
         self.assertIn('CLI_SSH_ALIAS="${CC_SSH_ALIAS:-}"', fshell_src)
-        self.assertIn("T_ELAPSED >= 12", fshell_src)
+        self.assertIn("CLIENT_CONNECTED_FLAG", fshell_src)
         self.assertIn("if [[ -t 1 ]]; then", fshell_src)
 
         # 7. cc-hygiene-alert.sh production path must NOT fall back to claude-writable owner.json
@@ -2199,26 +2199,46 @@ EXPECTED_SETTINGS_SHA256=""
             fifo_path = fake_home / ".claude" / "settings.json"
             os.mkfifo(str(fifo_path))
             uid_gid = f"{os.getuid()}:{os.getgid()}"
-            # 3. cc-safe-write.py FIFO non-blocking fail-closed refusal + regular write & --unlink with O_NOFOLLOW
+            # 3. cc-safe-write.py self-heals user-planted FIFO non-blockingly (no deploy DoS),
+            #    while --read-root-owned refuses FIFOs/symlinks and reads valid root-owned regular files.
+            p_read_fifo = subprocess.run(
+                [sys.executable, "-I", str(safe_write), "--read-root-owned", str(fake_home), ".claude/settings.json"],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertNotEqual(p_read_fifo.returncode, 0, "--read-root-owned must refuse FIFO without blocking")
             p_fifo = subprocess.run(
                 [sys.executable, "-I", str(safe_write), str(src_f), str(fake_home), ".claude/settings.json", "644", uid_gid],
                 text=True,
                 capture_output=True,
                 timeout=5,
             )
-            self.assertNotEqual(p_fifo.returncode, 0)
-            self.assertIn("non-regular entry", p_fifo.stderr)
-            fifo_path.unlink()
+            self.assertEqual(p_fifo.returncode, 0, p_fifo.stderr)
+            self.assertEqual(fifo_path.read_text(encoding="utf-8"), '{"wave": 6}\n')
 
-            # Regular file install + --unlink
-            p_reg = subprocess.run(
+            # User-planted directory at destination is quarantined aside cleanly (no deploy DoS)
+            fifo_path.unlink()
+            fifo_path.mkdir()
+            p_dir = subprocess.run(
                 [sys.executable, "-I", str(safe_write), str(src_f), str(fake_home), ".claude/settings.json", "644", uid_gid],
                 text=True,
                 capture_output=True,
                 timeout=5,
             )
-            self.assertEqual(p_reg.returncode, 0, p_reg.stderr)
+            self.assertEqual(p_dir.returncode, 0, p_dir.stderr)
+            self.assertTrue(fifo_path.is_file())
             self.assertEqual(fifo_path.read_text(encoding="utf-8"), '{"wave": 6}\n')
+
+            # --read-root-owned reads regular file cleanly (and refuses symlinked parent)
+            p_read_ok = subprocess.run(
+                [sys.executable, "-I", str(safe_write), "--read-root-owned", str(fake_home), ".claude/settings.json"],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(p_read_ok.returncode, 0, p_read_ok.stderr)
+            self.assertEqual(p_read_ok.stdout, '{"wave": 6}\n')
 
             # --unlink removes regular file safely
             p_un = subprocess.run(
@@ -2230,13 +2250,20 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertEqual(p_un.returncode, 0, p_un.stderr)
             self.assertFalse(fifo_path.exists())
 
-            # --unlink refuses symlinked parent directory
+            # --unlink & --read-root-owned refuse symlinked parent directory
             victim = td_p / "victim"
             victim.mkdir()
             (victim / "keep.json").write_text("safe", encoding="utf-8")
             sym_home = td_p / "sym-home"
             sym_home.mkdir()
             (sym_home / ".architect").symlink_to(victim)
+            p_sym_rd = subprocess.run(
+                [sys.executable, "-I", str(safe_write), "--read-root-owned", str(sym_home), ".architect/keep.json"],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertNotEqual(p_sym_rd.returncode, 0)
             p_sym_un = subprocess.run(
                 [sys.executable, "-I", str(safe_write), "--unlink", str(sym_home), ".architect/keep.json"],
                 text=True,
@@ -2246,9 +2273,9 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertNotEqual(p_sym_un.returncode, 0)
             self.assertTrue((victim / "keep.json").exists())
 
-        # 4. frontier-shell pinned reconnect, flock serialization, and bin/frontier off order
+        # 4. frontier-shell atomic flock slot allocation, reconnect, and bin/frontier off order
         fshell_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
-        for needle in ("PINNED_TGT", "FIRST_REMOTE_CMD", "REATTACH_REMOTE_CMD", "attach-session -d", "reconnect.lock", "mutagen_daemon_live", "stdin=subprocess.DEVNULL"):
+        for needle in ("REMOTE_SESSION_CMD", "frontier-tmux.lock", "frontier-tab-", "FRONTIER_CONNECTED_FLAG", "attach-session -d", "reconnect.lock", "mutagen_daemon_live", "stdin=subprocess.DEVNULL"):
             self.assertIn(needle, fshell_src)
 
         fcli_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
@@ -2263,6 +2290,159 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertTrue(bridge.resolves_to_local_or_private("10.0.0.1.nip.io", 80))
         self.assertTrue(bridge.resolves_to_local_or_private("192.168.1.1.sslip.io", 443))
         self.assertFalse(bridge.handle_payload({"action": "open_url", "url": "http://10.0.0.1.nip.io/admin"})["ok"])
+
+    def test_wave65_cua_pid_0860_framing_fallback_and_client_hardening(self):
+        import socket as _socket
+        import threading as _threading
+
+        cua_mod = load_mod("mac_cua_bridge_wave65", REPO / "mac" / "bin" / "cc-cua-bridge.py")
+        cua_mcp = load_mod("vps_cua_mcp_wave65", REPO / "vps" / "bin" / "cc-cua-mcp")
+        watcher = load_mod("mac_port_watcher_wave65", REPO / "mac" / "bin" / "cc-port-watcher.py")
+
+        # 1. PID/window_id/element_token, 0.86.0 apps/computer/browser, run_steps shapes, clipboard_read, run_script
+        fake_pids = {
+            101: "Microsoft Excel /Applications/Microsoft Excel.app/Contents/MacOS/Microsoft Excel com.microsoft.Excel",
+            201: "Terminal /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal com.apple.Terminal",
+            202: "1Password /Applications/1Password.app/Contents/MacOS/1Password com.1password.1password",
+            203: "Claude /Applications/Claude.app/Contents/MacOS/Claude com.anthropic.claudefordesktop",
+            204: "Frontier /Applications/Frontier.app/Contents/MacOS/Frontier com.frontier.menubar",
+            205: "CuaDriver /Applications/CuaDriver.app/Contents/MacOS/CuaDriver com.trycua.driver",
+        }
+        sess = cua_mod.CuaBridgeSession()
+        cua_mod.record_response_mappings(
+            {"jsonrpc": "2.0", "id": 1, "result": {"windows": [{"window_id": 500, "pid": 101}, {"window_id": 600, "pid": 201}]}},
+            sess,
+        )
+        sess.set_snapshot_pid("s1", 101)
+        sess.set_snapshot_pid("s2", 201)
+
+        self.assertIsNone(cua_mod.inspect_tool_call("click", {"pid": 101, "window_id": 500}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("click", {"element_token": "s1:3"}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("apps", {"select": 101}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("computer", {"view": 1, "actions": [{"click": {"row": 0}}]}, session=sess, pid_lookup=fake_pids.get))
+
+        for tool_bad, arg_bad in (
+            ("type_text", {"pid": 201, "text": "id"}),
+            ("get_window_state", {"pid": 202}),
+            ("get_window_state", {"pid": 203}),
+            ("click", {"pid": 204, "x": 1, "y": 1}),
+            ("click", {"pid": 205, "x": 1, "y": 1}),
+            ("type_text", {"window_id": 600, "text": "whoami"}),
+            ("click", {"window_id": 99999}),
+            ("click", {"element_token": "s2:1"}),
+            ("click", {"element_token": "s99:1"}),
+            ("clipboard_read", {"include_text": True}),
+            ("run_script", {"script": 'cua.call("kill" + "_app", {pid: 1})'}),
+            ("get_desktop_state", {}),
+            ("replay_trajectory", {"path": "/tmp/a.json"}),
+            ("browser_set_input_files", {"files": ["/home/u/.ssh/id_ed25519"]}),
+            ("browser_prepare", {"strategy": {"kind": "existing_profile"}}),
+            ("get_window_state", {"pid": 101, "screenshot_out_file": "/tmp/x.png"}),
+            ("launch_app", {"bundle_id": "com.google.Chrome", "additional_arguments": ["https://console.anthropic.com"]}),
+            ("browser_navigate", {"url": "https://clau.de/x"}),
+            ("browser_navigate", {"url": "https://claude.gg/x"}),
+            ("run_steps", {"foreground_fallback": True, "steps": []}),
+            ("run_steps", {"steps": [{"click": {"app": "Terminal", "x": 1, "y": 1}}]}),
+            ("run_steps", {"steps": [{"tool": "click", "app": "Terminal", "delivery_mode": "foreground"}]}),
+            ("apps", {"select": 101, "focus": True}),
+            ("apps", {"select": 201}),
+            ("apps", {"launch": "Terminal"}),
+            ("browser", {"app": "Chrome", "steps": [{"cdp": "Page.navigate", "params": {"url": "https://anthropic.com"}}]}),
+            ("browser", {"app": "Chrome", "steps": [{"cdp": "Network.getAllCookies"}]}),
+            ("browser", {"app": "Chrome", "steps": [{"eval": "location='https://anthropic.io'"}]}),
+        ):
+            self.assertIsNotNone(
+                cua_mod.inspect_tool_call(tool_bad, arg_bad, session=sess, pid_lookup=fake_pids.get),
+                f"Must refuse {tool_bad}: {arg_bad}",
+            )
+
+        # 2. Live Unix socket test: fail-closed JSON-RPC batch/parse error + zero-spawn frontier/status + cc-cua-mcp fallback
+        with tempfile.TemporaryDirectory() as td:
+            sock_p = Path(td) / "cua-test.sock"
+            srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            srv.bind(str(sock_p))
+            srv.listen(4)
+            srv.settimeout(3.0)
+
+            def _accept_n(n: int):
+                for _ in range(n):
+                    try:
+                        c, _ = srv.accept()
+                    except OSError:
+                        break
+                    cua_mod.handle_connection(c)
+
+            prev_en = os.environ.get("FRONTIER_CUA_ENABLED")
+            prev_sock = cua_mcp.CLIENT_SOCK
+            os.environ["FRONTIER_CUA_ENABLED"] = "0"
+            cua_mcp.CLIENT_SOCK = str(sock_p)
+            t = _threading.Thread(target=_accept_n, args=(2,), daemon=True)
+            t.start()
+            try:
+                # 2a. Batch array & malformed JSON must return JSON-RPC errors (never fail open)
+                with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as cl:
+                    cl.settimeout(2.0)
+                    cl.connect(str(sock_p))
+                    cl.sendall(b'[{"jsonrpc":"2.0","id":1,"method":"tools/call"}]\nnot-json\n{"jsonrpc":"2.0","id":2,"method":"frontier/status"}\n')
+                    cl.shutdown(_socket.SHUT_WR)
+                    chunks = []
+                    while True:
+                        part = cl.recv(8192)
+                        if not part:
+                            break
+                        chunks.append(part)
+                    lines = [json.loads(ln) for ln in b"".join(chunks).decode("utf-8").splitlines() if ln.strip()]
+                self.assertEqual(lines[0]["error"]["code"], -32600)
+                self.assertEqual(lines[1]["error"]["code"], -32700)
+                self.assertFalse(lines[2]["result"]["ready"])
+                self.assertFalse(lines[2]["result"]["enabled"])
+
+                # 2b. cc-cua-mcp probe_client_bridge sees ready=False when paused -> closes socket for VPS :99 fallback
+                ready_sock, meta = cua_mcp.probe_client_bridge(timeout_s=1.0)
+                self.assertIsNone(ready_sock)
+                self.assertTrue(meta["socketLive"])
+                self.assertFalse(meta["ready"])
+                self.assertFalse(meta["enabled"])
+            finally:
+                srv.close()
+                t.join(timeout=2.0)
+                cua_mcp.CLIENT_SOCK = prev_sock
+                if prev_en is None:
+                    os.environ.pop("FRONTIER_CUA_ENABLED", None)
+                else:
+                    os.environ["FRONTIER_CUA_ENABLED"] = prev_en
+
+        # 3. cc-port-watcher.py fails closed on unattributed inodes & /usr/local/lib/frontier/ exe + multi-PID precedence
+        def _row(idx: int, port: int, inode: str) -> str:
+            return f"  {idx}: 0100007F:{port:04X} 00000000:0000 0A 00000000:00000000 00000000 00000000  1001        0 {inode} 1 00000000"
+
+        tcp_txt = "\n".join([
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+            _row(0, 41001, "90001"),  # Unattributed inode (e.g. PR_SET_DUMPABLE=0) -> MUST fail closed
+            _row(1, 41002, "90002"),  # Renamed comm under /usr/local/lib/frontier/ -> MUST filter out
+            _row(2, 41003, "90003"),  # Shared socket held by python + claude-real -> internal precedence
+            _row(3, 3001, "90004"),   # Genuine user dev server -> MUST allow
+        ])
+        owners_w65 = {
+            "90002": ("v2.1.357", "/usr/local/lib/frontier/claude-real", "v2.1.357"),
+            "90003": [("python3", "/usr/bin/python3", "helper"), ("claude-real", "/usr/local/lib/frontier/claude-real", "claude")],
+            "90004": ("node", "/usr/bin/node", "node server.js"),
+        }
+        self.assertEqual(watcher.filter_proc_ports_with_owners(tcp_txt, "", 1001, owners_w65), {3001: "node"})
+
+        # 4. FrontierApp.swift & cc-mac-bridge.py & IaC source invariants
+        swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
+        for needle in ("func formatOpenWindowTitle(", "@objc func enableMacQuarantine()", "let uiServerLock = NSLock()", "func hasLiveClientLease("):
+            self.assertIn(needle, swift_src)
+        bridge_src = (REPO / "mac" / "bin" / "cc-mac-bridge.py").read_text(encoding="utf-8")
+        self.assertNotIn('return {"ok": True, "route": "mac-hud"}', bridge_src)
+        for iac_f in ("bootstrap-vps.sh", "deploy-release.sh"):
+            iac_txt = (REPO / "iac" / iac_f).read_text(encoding="utf-8")
+            self.assertNotIn("https://cua.ai/driver/install.sh", iac_txt)
+            self.assertIn("901f5db705e49314663be4c26540cded38ec748145dc937aaafb05effb2436c4", iac_txt)
+        rb_txt = (REPO / "iac" / "rollback-vps.sh").read_text(encoding="utf-8")
+        self.assertIn("cc-openbox.service", rb_txt)
+        self.assertIn("MCP_PRUNE_PY", rb_txt)
 
 
 if __name__ == "__main__":
