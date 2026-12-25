@@ -33,7 +33,7 @@ claude
 
 All native Claude Code flags and pipes work transparently (`claude -c`, `claude -r`, `claude -w feat`, `claude agents`, `git diff | claude -p "review"`), and if the server is unreachable the wrapper fails closed instead of silently falling back to your local IP (bypass with `FRONTIER_LOCAL=1 claude` or toggle with `frontier wrap off`).
 
-If the folder is not synced yet, Frontier syncs project folders (those with markers like `.git` or `package.json`, as well as dedicated workspace subdirectories such as `~/Desktop/<project>` or `~/work/<project>`) automatically, or asks once for other folders (including `~/Documents` and `~/Downloads`), starts two-way Mutagen sync, mirrors the path on the server and opens Claude Code straight inside that directory. You can also connect folders from **Synced Folders → Add Folder Manually…** in `Frontier.app`, drop a folder onto the menu bar icon, or run `frontier sync add .`. Pass `cc --shell` for a plain server bash shell instead of launching `claude` directly.
+If the folder is not synced yet, Frontier syncs project folders (those with markers like `.git` or `package.json`, as well as dedicated workspace subdirectories such as `~/Desktop/<project>` or `~/work/<project>`) automatically, or asks once for other folders (including `~/Documents` and `~/Downloads`), starts two-way Mutagen sync, mirrors the path on the server and opens Claude Code straight inside that directory. You can also pick any folder from **Open Folder…** in `Frontier.app`, drop a folder onto the menu bar icon, or run `frontier sync add .`. Pass `cc --shell` for a plain server bash shell instead of launching `claude` directly.
 
 Mutagen keeps `.git` synced (skipping only transient lockfiles and local `fsmonitor` sockets) so `git status`, `git diff`, `git commit` and `claude --worktree` work natively on the server, while excluding heavy cross-OS build directories (`node_modules`, `target`, `.next`, `.build`, `.venv`, `__pycache__`, etc.). Add extra per-project exclusions in `.frontierignore`. For GitHub SSH auth on the server, `frontier ssh-key` copies `/home/claude/.ssh/id_ed25519_github.pub` to your clipboard.
 
@@ -50,13 +50,13 @@ Mutagen keeps `.git` synced (skipping only transient lockfiles and local `fsmoni
   3. Run `frontier push <file>`.
 - **Dictation:** standard macOS Dictation (`Fn Fn`) works directly inside any terminal. For offline local `mlx-whisper` (Apple Silicon) or server Whisper from the CLI, run `frontier dictate [--lang ru|en]`.
 - **Opening files, editors and ports:** on the server, `open report.pdf` and `open .` open synced files and folders locally (flushing Mutagen first so edits never land in an ephemeral cache), and `code .`, `code src/app.ts:42`, `code -d old.ts new.ts` or `cursor .` opens local VS Code or Cursor over Remote-SSH at that exact file, line or side-by-side diff (with `vscode://` / `cursor://` URI fallback on macOS if CLI binaries are not in `PATH`). Real user dev servers opened by Claude appear on `localhost:<port>` within seconds while internal Claude OAuth/IDE sockets are filtered out by `/proc` owner.
-- **Phone preview:** click **Server Web Ports → Open on Phone :3000 (QR)…** in `Frontier.app` for a QR window (closes its LAN tunnel when dismissed), or run `frontier preview 3000` in a terminal. Traffic stays on your local Wi-Fi; your phone never contacts Anthropic.
+- **Phone preview:** click **localhost:3000 → Open on Phone (QR)…** in `Frontier.app` for a QR window (closes its LAN tunnel when dismissed), or run `frontier preview 3000` in a terminal. Traffic stays on your local Wi-Fi; your phone never contacts Anthropic.
 
 ## 4. Keeping one static IP and signing in
 
-1. Pause local Claude browser extensions and URL handlers: `frontier quarantine on` (or click **Stop Background Claude on Mac** in `Frontier.app` when detected). Restore anytime with `frontier quarantine off`.
+1. Pause local Claude browser extensions and URL handlers: `frontier quarantine on` (or click **Pause Browser Claude Extension** / **Quit Local Claude.app** in `Frontier.app` when detected). Restore anytime with `frontier quarantine off`.
 2. Close `/Applications/Claude.app` on your computer and sign out of the mobile Claude app on your phone.
-3. Run `frontier login` (or click **Open claude.ai (via Server IP)** in `Frontier.app`). OAuth opens in a separate Chromium profile routed strictly through the server's SSH SOCKS5 tunnel (`127.0.0.1:10880`) with non-proxied WebRTC UDP and QUIC disabled. Complete login and 2FA yourself in that window.
+3. Run `frontier login` (or click **Sign in to Claude…** / **Open claude.ai** in `Frontier.app`). OAuth opens in a separate Chromium profile routed strictly through the server's SSH SOCKS5 tunnel (`127.0.0.1:10880`) with non-proxied WebRTC UDP and QUIC disabled. Complete login and 2FA yourself in that window.
 4. Use `frontier browser` whenever you need `claude.ai` or billing later.
 
 ## 5. Optional 24/7 Telegram bot (Architect)

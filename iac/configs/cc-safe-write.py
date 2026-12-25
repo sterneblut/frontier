@@ -176,8 +176,10 @@ def safe_unlink(base_dir: str, rel_dst: str) -> None:
         for seg in parts[:-1]:
             try:
                 next_fd = open_dir_nofollow(seg, dir_fd=cur_fd)
-            except FileNotFoundError:
-                return
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    return
+                raise
             os.close(cur_fd)
             cur_fd = next_fd
 
@@ -231,12 +233,27 @@ def safe_install(
         for seg in parts[:-1]:
             try:
                 next_fd = open_dir_nofollow(seg, dir_fd=cur_fd)
-            except FileNotFoundError:
-                os.mkdir(seg, dir_mode, dir_fd=cur_fd)
-                next_fd = open_dir_nofollow(seg, dir_fd=cur_fd)
-                if dir_uid_gid is not None and os.geteuid() == 0:
-                    os.fchown(next_fd, dir_uid_gid[0], dir_uid_gid[1])
-                os.fchmod(next_fd, dir_mode)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    # Self-heal user-planted symlink, regular file, FIFO, or socket blocking parent dir
+                    try:
+                        os.unlink(seg, dir_fd=cur_fd)
+                    except OSError:
+                        quar = f".quarantine-{seg}-{secrets.token_hex(4)}"
+                        os.rename(seg, quar, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+                    os.mkdir(seg, dir_mode, dir_fd=cur_fd)
+                    next_fd = open_dir_nofollow(seg, dir_fd=cur_fd)
+                    if dir_uid_gid is not None and os.geteuid() == 0:
+                        os.fchown(next_fd, dir_uid_gid[0], dir_uid_gid[1])
+                    os.fchmod(next_fd, dir_mode)
+                elif exc.errno == errno.ENOENT:
+                    os.mkdir(seg, dir_mode, dir_fd=cur_fd)
+                    next_fd = open_dir_nofollow(seg, dir_fd=cur_fd)
+                    if dir_uid_gid is not None and os.geteuid() == 0:
+                        os.fchown(next_fd, dir_uid_gid[0], dir_uid_gid[1])
+                    os.fchmod(next_fd, dir_mode)
+                else:
+                    raise
             os.close(cur_fd)
             cur_fd = next_fd
 

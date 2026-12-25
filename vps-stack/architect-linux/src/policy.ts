@@ -575,7 +575,16 @@ function normArgForms(rawArg: string, cwd: string, effectiveCwd = cwd): string[]
     out.add(s);
     if (/^file:\/\//i.test(s)) {
       s = s.replace(/^file:\/\/(?:localhost)?/i, "");
-      if (s) out.add(s);
+      if (s) {
+        out.add(s);
+        try {
+          const dec = decodeURIComponent(s);
+          if (dec && dec !== s) {
+            s = dec;
+            out.add(s);
+          }
+        } catch {}
+      }
     }
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) continue;
     const expanded = s === "~" ? homedir() : s.startsWith("~/") ? join(homedir(), s.slice(2)) : s;
@@ -604,7 +613,7 @@ function targetVerdict(w: string, ctx: PolicyContext, what: "перезапис�
   if (forms.some((f) => /\/etc\/architect-secrets|\/etc\/cc-hygiene|\/etc\/nftables|\/etc\/claude-code|\/usr\/local\/bin\/cc-hygiene|\/usr\/local\/lib\/frontier/.test(f)))
     return deny(`${what} защищённого периметра VPS запрещено`);
   if (forms.some((f) => SENSITIVE_TARGET.test(f))) return ask(`${what} служебного файла`);
-  const abs = w.startsWith("~") ? join(homedir(), w.slice(1)) : resolve(ctx.cwd, w);
+  const abs = w.startsWith("~") ? join(homedir(), w.slice(1)) : resolve(effectiveCwd, w);
   if (SECRET_FILE.test(w) && !TEMP.test(w) && !TEMP.test(abs) && ![ctx.cwd, real(ctx.cwd)].some((r) => abs.startsWith(`${r}/`))) return ask(`${what} служебного файла`);
   if (ctx.cwd !== ctx.archHome && (abs === ctx.archHome || abs.startsWith(ctx.archHome + "/"))) return ask("запись в папку архитектора");
   return OK;
@@ -639,9 +648,31 @@ const real = (p: string) => {
 
 function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: number, piped = false, effectiveCwd = ctx.cwd): Verdict {
   const { t: t1, writes, appends, stdin } = split(t0);
+  // Recognize `env -C <dir>` / `env --chdir=<dir>` wrapper directory changes before stripping prefixes
+  let cmdCwd = effectiveCwd;
+  if (basename(t1[0] ?? "") === "env") {
+    for (let ei = 1; ei < t1.length; ei++) {
+      const arg = t1[ei];
+      let chdir = "";
+      if (arg === "-C" || arg === "--chdir") {
+        chdir = t1[ei + 1] ?? "";
+        ei++;
+      } else if (arg.startsWith("--chdir=")) {
+        chdir = arg.slice(8);
+      } else if (arg.startsWith("-C") && arg.length > 2) {
+        chdir = arg.slice(2);
+      } else if (!arg.startsWith("-") && !arg.includes("=")) {
+        break;
+      }
+      if (chdir && !/[$`*?[\u0000]/.test(chdir)) {
+        const exp = chdir === "~" ? homedir() : chdir.startsWith("~/") ? join(homedir(), chdir.slice(2)) : chdir;
+        cmdCwd = posix.resolve(cmdCwd, exp);
+      }
+    }
+  }
   const t = stripPrefixes(t1);
   let v: Verdict = OK;
-  const formsOf = (x: string) => normArgForms(x, ctx.cwd, effectiveCwd);
+  const formsOf = (x: string) => normArgForms(x, ctx.cwd, cmdCwd);
   // environment variables through which git runs a program (GIT_SSH_COMMAND=… git fetch), as with git -c core.sshCommand
   if (t1.some((x) => /^GIT_(SSH_COMMAND|SSH|ASKPASS|EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+)=/.test(x))) v = worst(v, ask("git запускает программу из переменной окружения"));
   for (const w of writes) v = worst(v, targetVerdict(w, ctx, "перезапись", effectiveCwd));
@@ -815,6 +846,7 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
     v = worst(v, deny("чтение окружения процессов (/proc/*/environ) запрещено"));
   const protectedGlobRe = (x: string) =>
     /(^|\/)etc\/(architect|cc-hygiene|nftables|claude-code|shadow|sudoers|[^/]*[*?[])/.test(x) ||
+    /(^|\/)[a-z]*[*?[\]][a-z*?[\]]*\/(architect-secrets|architect|cc-hygiene|nftables|claude-code|shadow|sudoers)(\/|$)/.test(x) ||
     /\/var\/lib\/architect/.test(x) ||
     /\/usr\/local\/lib\/frontier/.test(x) ||
     /(^|\/)\.architect\/(state|config|[^/]*[*?[])/.test(x) ||
@@ -914,8 +946,8 @@ function expandBraceWord(word: string, cap = 16): string[] {
     }
     if (close < 0) return [word];
     const inner = word.slice(open + 1, close);
-    const isCharRange = /^[a-zA-Z]\.\.[a-zA-Z]$/.test(inner);
-    const isNumRange = /^\d+\.\.\d+$/.test(inner);
+    const isCharRange = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.[+-]?\d+)?$/.test(inner);
+    const isNumRange = /^[+-]?\d+\.\.[+-]?\d+(?:\.\.[+-]?\d+)?$/.test(inner);
     if (parts.length < 2 && !isCharRange && !isNumRange) {
       // Non-expanding `{}` or `{word}` — keep scanning rightwards for subsequent `{a,b}` blocks!
       pos = close + 1;
@@ -925,19 +957,21 @@ function expandBraceWord(word: string, cap = 16): string[] {
     const suf = word.slice(close + 1);
     let alts = parts;
     if (parts.length < 2) {
-      const [a, b] = inner.split("..");
+      const rangeParts = inner.split("..");
+      const [a, b, rawInc] = rangeParts;
+      const stepMag = rawInc !== undefined ? Math.max(1, Math.abs(parseInt(rawInc, 10) || 1)) : 1;
       if (isCharRange) {
         const ca = a.charCodeAt(0);
         const cb = b.charCodeAt(0);
-        const step = ca <= cb ? 1 : -1;
-        if (Math.abs(cb - ca) + 1 > cap) return ["\u0000BRACE:" + word];
+        const step = (ca <= cb ? 1 : -1) * stepMag;
+        if (Math.floor(Math.abs(cb - ca) / stepMag) + 1 > cap) return ["\u0000BRACE:" + word];
         alts = [];
         for (let code = ca; step > 0 ? code <= cb : code >= cb; code += step) alts.push(String.fromCharCode(code));
       } else {
         const na = parseInt(a, 10);
         const nb = parseInt(b, 10);
-        const step = na <= nb ? 1 : -1;
-        if (Math.abs(nb - na) + 1 > cap) return ["\u0000BRACE:" + word];
+        const step = (na <= nb ? 1 : -1) * stepMag;
+        if (Math.floor(Math.abs(nb - na) / stepMag) + 1 > cap) return ["\u0000BRACE:" + word];
         const width = (a.startsWith("0") && a.length > 1) || (b.startsWith("0") && b.length > 1) ? Math.max(a.length, b.length) : 0;
         alts = [];
         for (let n = na; step > 0 ? n <= nb : n >= nb; n += step) {
@@ -958,37 +992,88 @@ function expandBraceWord(word: string, cap = 16): string[] {
   return [word];
 }
 
+function evalSimpleArith(expr: string): number {
+  const s = expr.replace(/\s+/g, "");
+  if (!/^[+-]?\d+(?:[+-]\d+)*$/.test(s)) return Number.NaN;
+  let total = 0;
+  for (const m of s.matchAll(/[+-]?\d+/g)) total += parseInt(m[0], 10);
+  return total;
+}
+
+function globToRegexSrc(pat: string, greedy: boolean): string {
+  let out = "";
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i];
+    if (ch === "*") out += greedy ? ".*" : ".*?";
+    else if (ch === "?") out += ".";
+    else if (ch === "[") {
+      const end = pat.indexOf("]", i + 1);
+      if (end > i + 1) {
+        let cls = pat.slice(i + 1, end);
+        if (cls.startsWith("!")) cls = "^" + cls.slice(1);
+        out += "[" + cls + "]";
+        i = end;
+        continue;
+      }
+      out += "\\[";
+    } else if (/[\\^$.|+(){}]/.test(ch)) out += "\\" + ch;
+    else out += ch;
+  }
+  return out;
+}
+
 function applyBashParamOp(val: string, opPart: string): string {
   if (!opPart || opPart === "[0]" || opPart === "[@]" || opPart === "[*]") return val;
   if (opPart.startsWith(":")) {
     const segs = opPart.slice(1).split(":");
-    const off = parseInt(segs[0], 10);
+    const off = evalSimpleArith(segs[0]);
     if (!Number.isNaN(off)) {
       const start = off < 0 ? Math.max(0, val.length + off) : off;
       if (segs.length >= 2) {
-        const len = parseInt(segs[1], 10);
+        const len = evalSimpleArith(segs[1]);
         if (!Number.isNaN(len)) return len >= 0 ? val.slice(start, start + len) : val.slice(start, Math.max(start, val.length + len));
       }
       return val.slice(start);
     }
+    return "*";
   }
   if (opPart.startsWith("##") || opPart.startsWith("#")) {
-    const pat = opPart.replace(/^#{1,2}/, "");
-    if (pat && val.startsWith(pat)) return val.slice(pat.length);
+    const greedy = opPart.startsWith("##");
+    const pat = opPart.slice(greedy ? 2 : 1);
+    if (pat) {
+      try {
+        return val.replace(new RegExp("^" + globToRegexSrc(pat, greedy)), "");
+      } catch {
+        if (val.startsWith(pat)) return val.slice(pat.length);
+      }
+    }
   }
   if (opPart.startsWith("%%") || opPart.startsWith("%")) {
-    const pat = opPart.replace(/^%{1,2}/, "");
-    if (pat && val.endsWith(pat)) return val.slice(0, val.length - pat.length);
+    const greedy = opPart.startsWith("%%");
+    const pat = opPart.slice(greedy ? 2 : 1);
+    if (pat) {
+      try {
+        return val.replace(new RegExp(globToRegexSrc(pat, greedy) + "$"), "");
+      } catch {
+        if (val.endsWith(pat)) return val.slice(0, val.length - pat.length);
+      }
+    }
   }
-  if (opPart === ",," || opPart === ",") return val.toLowerCase();
-  if (opPart === "^^" || opPart === "^") return val.toUpperCase();
+  if (opPart.startsWith(",,") || opPart.startsWith(",")) return val.toLowerCase();
+  if (opPart.startsWith("^^") || opPart.startsWith("^")) return val.toUpperCase();
   if (opPart.startsWith("/")) {
     const all = opPart.startsWith("//");
     const rest = opPart.slice(all ? 2 : 1);
     const slash = rest.indexOf("/");
     const pat = slash >= 0 ? rest.slice(0, slash) : rest;
     const rep = slash >= 0 ? rest.slice(slash + 1) : "";
-    if (pat) return all ? val.split(pat).join(rep) : val.replace(pat, rep);
+    if (pat) {
+      try {
+        return val.replace(new RegExp(globToRegexSrc(pat, true), all ? "g" : ""), rep);
+      } catch {
+        return all ? val.split(pat).join(rep) : val.replace(pat, rep);
+      }
+    }
   }
   return val;
 }
@@ -1064,7 +1149,9 @@ function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): 
         if (!m) continue;
         const [, k, op, val] = m;
         // $(mktemp -d) without a path template is always a fresh temp folder: writing there needs no question
-        const tmp = val.replace(/^\$\(mktemp(?:\s+-d)?(?:\s+-t\s+[\w.-]+)?\)/, "/private/tmp/mktemp");
+        const rawTmp = val.replace(/^\$\(mktemp(?:\s+-d)?(?:\s+-t\s+[\w.-]+)?\)/, "/private/tmp/mktemp");
+        // Resolve already-tracked variables inside RHS (e.g. `B="${A}itect-secrets/hook.secret"`, `U+=$P`)
+        const tmp = val.startsWith("(") ? rawTmp : (expandParamWord(rawTmp, vars)[0] ?? rawTmp);
         const hasUnsafe = /[$`]/.test(tmp.replace(/^(\$CLAUDE_JOB_DIR\/tmp|\$\{CLAUDE_JOB_DIR\}\/tmp|\$TMPDIR|\$\{TMPDIR\})(?=\/|$)/, ""));
         if (hasUnsafe || val.startsWith("(")) {
           vars.delete(k);
@@ -1100,7 +1187,7 @@ function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): 
     for (const head of cmdHeads) {
       v = worst(v, commandRules([head, ...argFlat], ctx, hosting, depth, piped?.has(i), effectiveCwd));
     }
-    if (cmdHeads.length === 1 && basename(cmdHeads[0]) === "cd") {
+    if (cmdHeads.length === 1 && (basename(cmdHeads[0]) === "cd" || basename(cmdHeads[0]) === "pushd")) {
       const cdTarget = argFlat.find((a) => !a.startsWith("-") && !a.startsWith("\u0000"));
       if (cdTarget && !/[$`*?[\u0000]/.test(cdTarget)) {
         const expCd = cdTarget === "~" ? homedir() : cdTarget.startsWith("~/") ? join(homedir(), cdTarget.slice(2)) : cdTarget;
@@ -1215,20 +1302,32 @@ function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: Poli
   const t = tool.toLowerCase();
   if (/^mcp__cua/.test(t)) {
     const serialized = JSON.stringify(input ?? {});
-    if (/(^|__)(clipboard_read|replay_trajectory|browser_set_input_files|start_recording|browser_download)$/.test(t)) {
-      return deny("чтение локального буфера обмена, запись экрана или передача файлов через Computer Use запрещены");
+    if (
+      /(^|__)(clipboard_read|replay_trajectory|browser_set_input_files|start_recording|browser_download|install_ffmpeg|install_extension)$/.test(t) ||
+      /"(?:tool|name)"\s*:\s*"(?:clipboard_read|replay_trajectory|browser_set_input_files|start_recording|browser_download|install_ffmpeg|install_extension)"/i.test(serialized) ||
+      /"(?:clipboard_read|replay_trajectory|browser_set_input_files|start_recording|browser_download|install_ffmpeg|install_extension)"\s*:\s*\{/i.test(serialized)
+    ) {
+      return deny("чтение локального буфера обмена, запись экрана, установка пакетов или передача файлов через Computer Use запрещены");
     }
-    if (/(claude\.app|com\.anthropic\.|claude\.ai|claude\.com|anthropic\.com|clau\.de|anthropic\.io|claude\.gg)/i.test(serialized)) {
-      return deny("управление локальным Claude/Anthropic через Computer Use запрещено цифровой гигиеной");
+    if (
+      /(claude\.app|com\.anthropic\.|claude\.ai|claude\.com|anthropic\.com|clau\.de|anthropic\.io|claude\.gg|\.credentials\.json|\/etc\/(architect-secrets|cc-hygiene|nftables|claude-code)|:(47300|47301)(?:[/?#:'"\s\\]|$))/i.test(serialized) ||
+      /"(?:app|name|launch|target|window|bundle_id)"\s*:\s*"[^"]*\bclaude\b[^"]*"/i.test(serialized)
+    ) {
+      return deny("управление локальным Claude/Anthropic или доступ к секретам/прокси VPS через Computer Use запрещены");
     }
-    if (/(1password|com\.1password|com\.agilebits\.onepassword|bitwarden|keepassxc|keychain access|com\.apple\.keychainaccess|com\.apple\.passwords|passwords\.app|com\.frontier\.menubar|frontier\.app|com\.trycua\.driver|cuadriver|cua-driver|"(?:app|name|launch|target)"\s*:\s*"(?:Passwords|Frontier|CuaDriver)")/i.test(serialized)) {
+    if (/(^|["'\s])file:\//i.test(serialized) || /"user_data_dir"\s*:|--user-data-dir|--profile-directory|--load-extension/i.test(serialized)) {
+      return deny("доступ Computer Use к file:/ и локальному профилю браузера запрещён");
+    }
+    if (/(1password|com\.1password|com\.agilebits\.onepassword|bitwarden|keepassxc|keychain access|com\.apple\.keychainaccess|com\.apple\.passwords|passwords\.app|com\.frontier\.menubar|frontier\.app|com\.trycua\.driver|cuadriver|cua-driver|"(?:app|name|launch|target|window)"\s*:\s*"(?:Passwords|Frontier|CuaDriver)")/i.test(serialized)) {
       return deny("доступ Computer Use к менеджерам паролей, связке ключей, Frontier и CuaDriver запрещён");
     }
-    if (/(network\.getallcookies|network\.getcookies|storage\.getcookies|dom\.setfileinputfiles|page\.setdownloadbehavior|browser\.setdownloadbehavior|filesystem\.)/i.test(serialized)) {
+    if (/(network\.getallcookies|network\.getcookies|network\.getresponsebody|network\.getrequestpostdata|storage\.|indexeddb\.|domstorage\.|dom\.setfileinputfiles|page\.setdownloadbehavior|browser\.setdownloadbehavior|filesystem\.|runtime\.evaluate|runtime\.callfunctionon|fetch\.)/i.test(serialized)) {
       return deny("чувствительный метод CDP через Computer Use запрещён");
     }
     if (
       /(^|__)(bring_to_front|kill_app|run_script|get_desktop_state)$/.test(t) ||
+      /"(?:tool|name)"\s*:\s*"(?:bring_to_front|kill_app|run_script|get_desktop_state)"/i.test(serialized) ||
+      /"(?:bring_to_front|kill_app|run_script|get_desktop_state)"\s*:\s*\{/i.test(serialized) ||
       /"delivery_mode"\s*:\s*"foreground"/i.test(serialized) ||
       /"foreground_fallback"\s*:\s*true\b/i.test(serialized) ||
       /"focus"\s*:\s*true\b/i.test(serialized) ||
@@ -1238,7 +1337,7 @@ function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: Poli
     ) {
       return ask("вмешательство Computer Use в передний план, рабочий стол или закрытие приложения");
     }
-    if (/(com\.apple\.terminal|com\.mitchellh\.ghostty|com\.github\.wez\.wezterm|com\.googlecode\.iterm2|(?:Terminal|iTerm2?|Ghostty|WezTerm|Alacritty|kitty|Warp)\.app|"(?:app|target|name|launch)"\s*:\s*"(?:Terminal|iTerm2?|Ghostty|WezTerm|Alacritty|kitty|Warp)")/i.test(serialized)) {
+    if (/(com\.apple\.terminal|com\.mitchellh\.ghostty|com\.github\.wez\.wezterm|com\.googlecode\.iterm2|(?:Terminal|iTerm2?|Ghostty|WezTerm|Alacritty|kitty|Warp)\.app|"(?:app|target|name|launch|window)"\s*:\s*"(?:Terminal|iTerm2?|Ghostty|WezTerm|Alacritty|kitty|Warp)")/i.test(serialized)) {
       return ask("управление локальным терминалом через Computer Use");
     }
     return OK;

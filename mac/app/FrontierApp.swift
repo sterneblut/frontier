@@ -21,6 +21,7 @@ struct TmuxSessionDetail: Codable {
     var attached: Int
     var cwd: String
     var command: String
+    var hasClaude: Bool?
 }
 
 struct FrontierStatus: Codable {
@@ -33,6 +34,8 @@ struct FrontierStatus: Codable {
     var mutagenStatus: String
     var quarantineActive: Bool
     var localClaudeRunning: Bool?
+    var localClaudeAppRunning: Bool?
+    var localBrowserExtRunning: Bool?
     var cuaInstalled: Bool?
     var cuaBridgeEnabled: Bool?
     var cuaBridgeLive: Bool?
@@ -171,14 +174,44 @@ func tr(_ ru: String, _ en: String) -> String {
     return isRu() ? ru : en
 }
 
-func localizedRegionTitle(_ code: String) -> String {
+func localizedCountryName(_ code: String) -> String {
     let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     guard trimmed.count == 2 else { return code.isEmpty ? "VPS" : code }
     let loc = Locale(identifier: isRu() ? "ru_RU" : "en_US")
     if let name = loc.localizedString(forRegionCode: trimmed), !name.isEmpty {
-        return "\(name) (\(trimmed))"
+        return name
     }
     return trimmed
+}
+
+func localizedRegionTitle(_ code: String) -> String {
+    let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    guard trimmed.count == 2 else { return code.isEmpty ? "VPS" : code }
+    let name = localizedCountryName(trimmed)
+    return name == trimmed ? trimmed : "\(name) (\(trimmed))"
+}
+
+func isWrapClaudeEnabled() -> Bool {
+    let raw = (readTargetEnv()["FRONTIER_WRAP_CLAUDE"] ?? "1").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return raw != "0" && raw != "off" && raw != "false" && raw != "no"
+}
+
+func mappedLocalDisplayPath(for remoteCwd: String, projects: [FrontierProject]) -> String {
+    if remoteCwd.isEmpty { return "" }
+    var mappedPath = remoteCwd
+    var bestLen = -1
+    for p in projects {
+        let rem = p.remote.hasSuffix("/") ? String(p.remote.dropLast()) : p.remote
+        guard !rem.isEmpty else { continue }
+        if remoteCwd == rem && rem.count > bestLen {
+            mappedPath = p.local
+            bestLen = rem.count
+        } else if remoteCwd.hasPrefix(rem + "/") && rem.count > bestLen {
+            mappedPath = p.local + String(remoteCwd.dropFirst(rem.count))
+            bestLen = rem.count
+        }
+    }
+    return displayTildePath(mappedPath)
 }
 
 func displayTildePath(_ rawPath: String) -> String {
@@ -756,6 +789,8 @@ func loadOrProbeStatus() -> FrontierStatus {
         mutagenStatus: tr("Нет данных", "No data"),
         quarantineActive: false,
         localClaudeRunning: false,
+        localClaudeAppRunning: false,
+        localBrowserExtRunning: false,
         cuaInstalled: false,
         cuaBridgeEnabled: true,
         cuaBridgeLive: false,
@@ -1475,13 +1510,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             btn.title = badge.text
             return
         }
+        if !isWrapClaudeEnabled() {
+            btn.image = symbolImage("terminal")
+            btn.title = ""
+            let label = tr("Claude Code · на этом Mac (Frontier выключен)", "Claude Code · On This Mac (Frontier Off)")
+            btn.toolTip = label
+            btn.setAccessibilityLabel(label)
+            return
+        }
         if let st = latest {
+            let country = localizedCountryName(st.targetLoc)
             let hasConflict = st.mutagenStatus.lowercased().contains("conflict")
             if st.online && st.hygieneOk && !hasConflict {
-                btn.image = symbolImage("terminal.fill")
+                btn.image = symbolImage(st.claudeLoggedIn == false ? "terminal" : "terminal.fill")
                 btn.title = " \(st.targetLoc)"
-                let rtt = st.rttMs.map { " · \($0) \(tr("мс", "ms"))" } ?? ""
-                let label = "Frontier (\(st.targetLoc)\(rtt))"
+                let label = st.claudeLoggedIn == false
+                    ? tr("Claude Code · \(country) (нужен вход)", "Claude Code · \(country) (Sign in required)")
+                    : "Claude Code · \(country)"
                 btn.toolTip = label
                 btn.setAccessibilityLabel(label)
             } else if st.online {
@@ -1495,7 +1540,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             } else {
                 btn.image = symbolImage("bolt.slash")
                 btn.title = " \(st.targetLoc)"
-                let label = tr("Frontier: нет связи с сервером", "Frontier: server unreachable")
+                let label = tr("Claude Code · нет связи с сервером", "Claude Code · Server unreachable")
                 btn.toolTip = label
                 btn.setAccessibilityLabel(label)
             }
@@ -1588,7 +1633,88 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
-    // MARK: - Self-Explanatory Native macOS Menu (`menuNeedsUpdate`)
+    // MARK: - Self-Explanatory 4-State Native macOS Menu (`menuNeedsUpdate`)
+
+    func addDiagnosticsSection(to menu: NSMenu, status st: FrontierStatus?, projects: [FrontierProject], allDetails: [TmuxSessionDetail]) {
+        menu.addItem(NSMenuItem.separator())
+        if let st = st {
+            let rttText = st.rttMs.map { "\($0) \(tr("мс", "ms"))" } ?? "—"
+            let hygShort = st.hygieneOk ? tr("только IPv4", "IPv4 only") : tr("проверить защиту", "check hygiene")
+            addDisabled(menu, "\(st.targetIp) · \(rttText) · \(hygShort)")
+        }
+
+        let projMenu = NSMenu()
+        let hasVSCode = hasVSCodeInstalled()
+        let hasCursor = hasCursorInstalled()
+        if let st = st {
+            addDisabled(projMenu, localizeSyncStatus(st.mutagenStatus))
+            projMenu.addItem(NSMenuItem.separator())
+        }
+        for proj in projects {
+            let showIt = makeItem(displayTildePath(proj.local), action: #selector(openProjectFinder(_:)))
+            showIt.representedObject = proj.local
+            projMenu.addItem(showIt)
+
+            let rmIt = makeItem(tr("Отключить «\(proj.name)»…", "Stop Syncing “\(proj.name)”…"), action: #selector(removeProjectSync(_:)))
+            rmIt.representedObject = proj.name
+            rmIt.isAlternate = true
+            rmIt.keyEquivalentModifierMask = [.option]
+            projMenu.addItem(rmIt)
+
+            if hasVSCode {
+                let vIt = makeItem("  \(tr("VS Code", "VS Code"))", action: #selector(openProjectVSCode(_:)))
+                vIt.representedObject = proj.remote
+                projMenu.addItem(vIt)
+            }
+            if hasCursor {
+                let cIt = makeItem("  \(tr("Cursor", "Cursor"))", action: #selector(openProjectCursor(_:)))
+                cIt.representedObject = proj.remote
+                projMenu.addItem(cIt)
+            }
+        }
+        if !projects.isEmpty {
+            projMenu.addItem(NSMenuItem.separator())
+        }
+        projMenu.addItem(makeItem(tr("Добавить папку…", "Add Folder…"), action: #selector(addProjectFolder)))
+        let projParent = NSMenuItem(
+            title: "\(tr("Синхронизируемые папки", "Synced Folders")) (\(projects.count))",
+            action: nil,
+            keyEquivalent: ""
+        )
+        projParent.submenu = projMenu
+        menu.addItem(projParent)
+
+        if !allDetails.isEmpty {
+            let sessMenu = NSMenu()
+            for s in allDetails {
+                let title = formatOpenWindowTitle(session: s, projects: projects)
+                let openIt = makeItem(title, action: #selector(openTmuxSession(_:)))
+                openIt.representedObject = s.name
+                sessMenu.addItem(openIt)
+
+                let closeIt = makeItem(tr("Остановить «\(s.name)»", "Stop “\(s.name)”"), action: #selector(closeTmuxSession(_:)))
+                closeIt.representedObject = s.name
+                closeIt.isAlternate = true
+                closeIt.keyEquivalentModifierMask = [.option]
+                sessMenu.addItem(closeIt)
+            }
+            let sessParent = NSMenuItem(
+                title: "\(tr("Сессии сервера", "Server Sessions")) (\(allDetails.count))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            sessParent.submenu = sessMenu
+            menu.addItem(sessParent)
+        }
+
+        if st?.cuaInstalled == true {
+            let cuaItem = makeItem(tr("Computer Use на этом Mac", "Computer Use on This Mac"), action: #selector(toggleCuaBridge))
+            cuaItem.state = (st?.cuaBridgeEnabled ?? true) ? .on : .off
+            menu.addItem(cuaItem)
+        }
+
+        menu.addItem(makeItem(tr("Переподключить туннель", "Reconnect Tunnel"), action: #selector(forceReconnect)))
+    }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === mainMenu else { return }
@@ -1598,193 +1724,159 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         latest = st
         updateStatusBarAppearance()
 
-        // 1. Clean 2-line server status (plain human language, zero jargon)
-        if let st = st {
-            let region = localizedRegionTitle(st.targetLoc)
-            let rttText = st.rttMs.map { "\($0) \(tr("мс", "ms"))" } ?? "—"
-            let line1 = st.online
-                ? "\(region) · \(st.targetIp) · \(rttText)"
-                : "\(tr("Нет связи с сервером", "Server unreachable")) · \(st.targetIp)"
-            addDisabled(menu, line1)
-
-            let hasConflict = st.mutagenStatus.lowercased().contains("conflict")
-            if !st.online {
-                menu.addItem(makeItem(tr("Переподключить сейчас", "Reconnect Now"), action: #selector(forceReconnect)))
-            } else if !st.hygieneOk {
-                menu.addItem(makeItem(tr("Проверить защиту сервера…", "Check Server Hygiene…"), action: #selector(openHygieneCheck)))
-            } else if hasConflict {
-                menu.addItem(makeItem(tr("Конфликт синхронизации — показать…", "Sync Conflict — Inspect…"), action: #selector(openSyncConflicts)))
-            } else if st.localClaudeRunning == true {
-                menu.addItem(makeItem(tr("Остановить фоновый Claude на Mac", "Stop Background Claude on Mac"), action: #selector(enableMacQuarantine)))
-            } else {
-                addDisabled(menu, tr("Весь трафик Claude идёт через сервер", "All Claude traffic routes through server"))
-            }
-        } else {
-            addDisabled(menu, tr("Подключение к серверу…", "Connecting to server…"))
-        }
-
-        menu.addItem(NSMenuItem.separator())
-
-        // 2. Primary action
-        if let st = st, st.online, st.claudeLoggedIn == false {
-            menu.addItem(makeItem(tr("Войти в аккаунт Claude…", "Sign in to Claude…"), action: #selector(openLoginInTerminal)))
-            menu.addItem(makeItem(tr("Новый терминал сервера", "New Server Terminal"), action: #selector(openPrimaryTerminal)))
-            let moshAlt = makeItem(tr("Открыть через Mosh (роуминг)", "Open via Mosh (Roaming)"), action: #selector(openMoshTerminal))
-            moshAlt.isAlternate = true
-            moshAlt.keyEquivalentModifierMask = [.option]
-            menu.addItem(moshAlt)
-        } else {
-            menu.addItem(makeItem(tr("Новый терминал Claude Code", "New Claude Code Terminal"), action: #selector(openPrimaryTerminal)))
-            let moshAlt = makeItem(tr("Открыть через Mosh (роуминг)", "Open via Mosh (Roaming)"), action: #selector(openMoshTerminal))
-            moshAlt.isAlternate = true
-            moshAlt.keyEquivalentModifierMask = [.option]
-            menu.addItem(moshAlt)
-        }
-
-        // 3. Open server windows (human-readable local folder + state; 1-click attach, Option-click close)
-        let projects = loadProjects()
-        if let st = st, st.online {
-            let details: [TmuxSessionDetail] = {
-                if let d = st.tmuxSessionDetails, !d.isEmpty {
-                    return d.filter { isValidSessionName($0.name) }
-                }
-                return (st.tmuxSessions ?? [])
-                    .filter { isValidSessionName($0) }
-                    .map { TmuxSessionDetail(name: $0, attached: 0, cwd: "", command: "") }
-            }()
-            if !details.isEmpty {
-                let winMenu = NSMenu()
-                addDisabled(winMenu, tr("Клик — открыть окно · ⌥-клик — закрыть", "Click to open · Option-click to close"))
-                winMenu.addItem(NSMenuItem.separator())
-                for s in details {
-                    let title = formatOpenWindowTitle(session: s, projects: projects)
-                    let openIt = makeItem(title, action: #selector(openTmuxSession(_:)))
-                    openIt.representedObject = s.name
-                    winMenu.addItem(openIt)
-
-                    let closeIt = makeItem(tr("Закрыть «\(s.name)»", "Close “\(s.name)”"), action: #selector(closeTmuxSession(_:)))
-                    closeIt.representedObject = s.name
-                    closeIt.isAlternate = true
-                    closeIt.keyEquivalentModifierMask = [.option]
-                    winMenu.addItem(closeIt)
-                }
-                let winParent = NSMenuItem(
-                    title: "\(tr("Открытые окна", "Open Windows")) (\(details.count))",
-                    action: nil,
-                    keyEquivalent: ""
-                )
-                winParent.submenu = winMenu
-                menu.addItem(winParent)
-            }
-        }
-
-        // 4. Synced folders (real ~/... paths + self-explanatory auto-sync note)
-        let projMenu = NSMenu()
-        let hasVSCode = hasVSCodeInstalled()
-        let hasCursor = hasCursorInstalled()
-        if let st = st {
-            addDisabled(projMenu, localizeSyncStatus(st.mutagenStatus))
-            projMenu.addItem(NSMenuItem.separator())
-        }
-        for proj in projects {
-            let sub = NSMenu()
-
-            let tItem = makeItem(tr("Открыть Claude Code здесь", "Open Claude Code Here"), action: #selector(openProjectTerminal(_:)))
-            tItem.representedObject = proj.name
-            sub.addItem(tItem)
-
-            let mItem = makeItem(tr("Открыть через Mosh", "Open via Mosh"), action: #selector(openProjectMosh(_:)))
-            mItem.representedObject = proj.name
-            mItem.isAlternate = true
-            mItem.keyEquivalentModifierMask = [.option]
-            sub.addItem(mItem)
-
-            if hasVSCode {
-                let vItem = makeItem(tr("Открыть в VS Code (на сервере)", "Open in VS Code (Server)"), action: #selector(openProjectVSCode(_:)))
-                vItem.representedObject = proj.remote
-                sub.addItem(vItem)
-            }
-
-            if hasCursor {
-                let cItem = makeItem(tr("Открыть в Cursor (на сервере)", "Open in Cursor (Server)"), action: #selector(openProjectCursor(_:)))
-                cItem.representedObject = proj.remote
-                sub.addItem(cItem)
-            }
-
-            let fItem = makeItem(tr("Показать в Finder", "Show in Finder"), action: #selector(openProjectFinder(_:)))
-            fItem.representedObject = proj.local
-            sub.addItem(fItem)
-
-            sub.addItem(NSMenuItem.separator())
-            let rmItem = makeItem(tr("Остановить синхронизацию…", "Stop Syncing…"), action: #selector(removeProjectSync(_:)))
-            rmItem.representedObject = proj.name
-            sub.addItem(rmItem)
-
-            let pItem = NSMenuItem(title: displayTildePath(proj.local), action: nil, keyEquivalent: "")
-            pItem.submenu = sub
-            projMenu.addItem(pItem)
-        }
-        if !projects.isEmpty {
-            projMenu.addItem(NSMenuItem.separator())
-        }
-        addDisabled(projMenu, tr("Новые папки подключаются сами при запуске claude", "New folders sync automatically when you run claude"))
-        projMenu.addItem(makeItem(tr("Подключить папку вручную…", "Add Folder Manually…"), action: #selector(addProjectFolder)))
-
-        let projTitle = projects.isEmpty
-            ? tr("Папки Mac ↔ Сервер", "Synced Folders")
-            : "\(tr("Папки Mac ↔ Сервер", "Synced Folders")) (\(projects.count))"
-        let projParent = NSMenuItem(title: projTitle, action: nil, keyEquivalent: "")
-        projParent.submenu = projMenu
-        menu.addItem(projParent)
-
-        // 5. Real user dev-server ports ONLY (internal Claude/IDE ports are filtered out by inode owner)
-        if let st = st, !st.mirroredPorts.isEmpty {
-            let portsMenu = NSMenu()
-            for port in st.mirroredPorts {
-                let owner = st.portOwners?[String(port)]
-                let labelSuffix = owner.map { " (\($0))" } ?? ""
-                let openItem = makeItem(
-                    tr("Открыть localhost:\(port)\(labelSuffix)", "Open localhost:\(port)\(labelSuffix)"),
-                    action: #selector(openPortOnMac(_:))
-                )
-                openItem.tag = port
-                portsMenu.addItem(openItem)
-
-                let qrItem = makeItem(
-                    tr("На телефоне :\(port) (QR)…", "Open on Phone :\(port) (QR)…"),
-                    action: #selector(showPortQRPopover(_:))
-                )
-                qrItem.tag = port
-                portsMenu.addItem(qrItem)
-            }
-            let portsParent = NSMenuItem(
-                title: "\(tr("Сайты на сервере", "Server Web Ports")) (\(st.mirroredPorts.map { ":\($0)" }.joined(separator: ", ")))",
-                action: nil,
-                keyEquivalent: ""
-            )
-            portsParent.submenu = portsMenu
-            menu.addItem(portsParent)
-        }
-
-        menu.addItem(NSMenuItem.separator())
-
-        // 6. Focused daily tools (diagnostics & bridge toggles stay invisible unless Option is held, like macOS Wi-Fi)
+        let wrapEnabled = isWrapClaudeEnabled()
         let showDiagnostics = NSEvent.modifierFlags.contains(.option)
-        menu.addItem(makeItem(tr("Открыть claude.ai (через IP сервера)", "Open claude.ai (via Server IP)"), action: #selector(openAuthBrowser)))
+        let projects = loadProjects()
+        let country = localizedCountryName(st?.targetLoc ?? readTargetEnv()["CC_EXPECTED_CF_LOC"] ?? "VPS")
+        let allDetails: [TmuxSessionDetail] = {
+            guard let st = st, st.online else { return [] }
+            if let d = st.tmuxSessionDetails, !d.isEmpty {
+                return d.filter { isValidSessionName($0.name) }
+            }
+            return (st.tmuxSessions ?? [])
+                .filter { isValidSessionName($0) }
+                .map { TmuxSessionDetail(name: $0, attached: 0, cwd: "", command: "", hasClaude: false) }
+        }()
 
-        if st?.cuaInstalled == true && (showDiagnostics || st?.cuaBridgeEnabled == false) {
+        // State C: Routing turned OFF — honest local Mac state
+        if !wrapEnabled {
+            addDisabled(menu, tr("Claude Code · на этом Mac", "Claude Code · On This Mac"))
+            let toggleItem = makeItem(
+                tr("Работает через сервер (\(country))", "Run Through Server (\(country))"),
+                action: #selector(toggleServerRouting)
+            )
+            toggleItem.state = .off
+            menu.addItem(toggleItem)
+
+            if showDiagnostics {
+                addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
+            }
+            menu.addItem(NSMenuItem.separator())
+            addQuitItems(to: menu)
+            return
+        }
+
+        // State D: Routing ON, server unreachable — fail-closed
+        guard let st = st, st.online else {
+            addDisabled(menu, tr("Claude Code · нет связи с сервером", "Claude Code · Server Unreachable"))
+            let toggleItem = makeItem(tr("Работает через сервер", "Run Through Server"), action: #selector(toggleServerRouting))
+            toggleItem.state = .on
+            menu.addItem(toggleItem)
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(makeItem(tr("Переподключить", "Reconnect"), action: #selector(forceReconnect)))
+
+            if showDiagnostics {
+                addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
+            }
+            menu.addItem(NSMenuItem.separator())
+            addQuitItems(to: menu)
+            return
+        }
+
+        // Header + 1-click primary switch
+        addDisabled(menu, "Claude Code · \(country)")
+        let toggleItem = makeItem(tr("Работает через сервер", "Run Through Server"), action: #selector(toggleServerRouting))
+        toggleItem.state = .on
+        menu.addItem(toggleItem)
+
+        // State A: Online, sign-in required — single clear step, zero plumbing clutter
+        if st.claudeLoggedIn == false {
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(makeItem(tr("Войти в Claude…", "Sign in to Claude…"), action: #selector(openLoginInTerminal)))
+            if st.localClaudeRunning == true {
+                let qLabel = st.localClaudeAppRunning == true
+                    ? tr("Закрыть локальный Claude.app", "Quit Local Claude.app")
+                    : tr("Отключить расширение Claude в браузере", "Pause Browser Claude Extension")
+                menu.addItem(makeItem(qLabel, action: #selector(enableMacQuarantine)))
+            }
+            if showDiagnostics {
+                addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
+            }
+            menu.addItem(NSMenuItem.separator())
+            addQuitItems(to: menu)
+            return
+        }
+
+        // State B: Active daily work (signed in)
+        let hasConflict = st.mutagenStatus.lowercased().contains("conflict")
+        if !st.hygieneOk {
+            menu.addItem(makeItem(tr("Проверить защиту сервера…", "Check Server Hygiene…"), action: #selector(openHygieneCheck)))
+        } else if hasConflict {
+            menu.addItem(makeItem(tr("Конфликт файлов — показать…", "File Sync Conflict — Inspect…"), action: #selector(openSyncConflicts)))
+        }
+        if st.localClaudeRunning == true {
+            let qLabel = st.localClaudeAppRunning == true
+                ? tr("Закрыть локальный Claude.app", "Quit Local Claude.app")
+                : tr("Отключить расширение Claude в браузере", "Pause Browser Claude Extension")
+            menu.addItem(makeItem(qLabel, action: #selector(enableMacQuarantine)))
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        menu.addItem(makeItem(tr("Открыть Claude Code", "Open Claude Code"), action: #selector(openPrimaryTerminal)))
+        let moshAlt = makeItem(tr("Открыть через Mosh", "Open via Mosh"), action: #selector(openMoshTerminal))
+        moshAlt.isAlternate = true
+        moshAlt.keyEquivalentModifierMask = [.option]
+        menu.addItem(moshAlt)
+
+        menu.addItem(makeItem(tr("Открыть папку…", "Open Folder…"), action: #selector(openFolderInClaude)))
+        menu.addItem(makeItem(tr("Открыть claude.ai", "Open claude.ai"), action: #selector(openAuthBrowser)))
+
+        // Detached live background Claude tasks ONLY (never dead/empty bash shells)
+        let bgClaude = allDetails.filter { $0.attached == 0 && ($0.hasClaude ?? false) }
+        if !bgClaude.isEmpty {
+            menu.addItem(NSMenuItem.separator())
+            for s in bgClaude {
+                let place = mappedLocalDisplayPath(for: s.cwd, projects: projects)
+                let label = place.isEmpty ? s.name : place
+                let openIt = makeItem("\(tr("В фоне", "Background")): \(label)", action: #selector(openTmuxSession(_:)))
+                openIt.representedObject = s.name
+                menu.addItem(openIt)
+
+                let closeIt = makeItem(tr("Остановить «\(label)»", "Stop “\(label)”"), action: #selector(closeTmuxSession(_:)))
+                closeIt.representedObject = s.name
+                closeIt.isAlternate = true
+                closeIt.keyEquivalentModifierMask = [.option]
+                menu.addItem(closeIt)
+            }
+        }
+
+        // Live dev-server ports ONLY (direct 1-level submenu per port)
+        if !st.mirroredPorts.isEmpty {
+            menu.addItem(NSMenuItem.separator())
+            for port in st.mirroredPorts {
+                let portSub = NSMenu()
+                let openItem = makeItem(tr("Открыть в браузере", "Open in Browser"), action: #selector(openPortOnMac(_:)))
+                openItem.tag = port
+                portSub.addItem(openItem)
+
+                let qrItem = makeItem(tr("Открыть на телефоне (QR)…", "Open on Phone (QR)…"), action: #selector(showPortQRPopover(_:)))
+                qrItem.tag = port
+                portSub.addItem(qrItem)
+
+                let owner = st.portOwners?[String(port)]
+                let suffix = owner.map { " (\($0))" } ?? ""
+                let portParent = NSMenuItem(title: "localhost:\(port)\(suffix)", action: nil, keyEquivalent: "")
+                portParent.submenu = portSub
+                menu.addItem(portParent)
+            }
+        }
+
+        // Diagnostics & power-user controls strictly under Option (or if CUA bridge was explicitly paused)
+        if showDiagnostics {
+            addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
+        } else if st.cuaInstalled == true && st.cuaBridgeEnabled == false {
+            menu.addItem(NSMenuItem.separator())
             let cuaItem = makeItem(tr("Computer Use на этом Mac", "Computer Use on This Mac"), action: #selector(toggleCuaBridge))
-            cuaItem.state = (st?.cuaBridgeEnabled ?? true) ? .on : .off
+            cuaItem.state = .off
             menu.addItem(cuaItem)
         }
 
-        if showDiagnostics {
-            menu.addItem(makeItem(tr("Переподключить туннель", "Reconnect Tunnel"), action: #selector(forceReconnect)))
-        }
-
         menu.addItem(NSMenuItem.separator())
+        addQuitItems(to: menu)
+    }
 
-        // 7. Quit + Option-alternate Stop Services & Quit
+    func addQuitItems(to menu: NSMenu) {
         let quitItem = makeItem(tr("Выйти", "Quit Frontier"), action: #selector(quitApp))
         quitItem.keyEquivalent = "q"
         quitItem.keyEquivalentModifierMask = [.command]
@@ -1930,6 +2022,77 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     // MARK: - Actions
 
+    @objc func toggleServerRouting() {
+        let turnOn = !isWrapClaudeEnabled()
+        setTransientBadge("arrow.triangle.2.circlepath", text: turnOn ? statusLocSuffix() : "")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (rc, _) = runProcess(resolveHelper("frontier"), args: ["wrap", turnOn ? "on" : "off"], timeoutSec: 8.0)
+            if turnOn {
+                // Ensure interactive zsh sources Frontier's shell hook so `claude` works in new terminal tabs
+                let zshrc = "\(HOME)/.zshrc"
+                let initZsh = "\(FRONTIER_DIR)/shell/init.zsh"
+                if FileManager.default.isReadableFile(atPath: initZsh) {
+                    let existing = (try? String(contentsOfFile: zshrc, encoding: .utf8)) ?? ""
+                    if !existing.contains("# >>> frontier >>>") {
+                        let snippet = "\n# >>> frontier >>>\n[ -r \"\(initZsh)\" ] && . \"\(initZsh)\"\n# <<< frontier <<<\n"
+                        if let data = (existing + snippet).data(using: .utf8) {
+                            try? data.write(to: URL(fileURLWithPath: zshrc), options: .atomic)
+                        }
+                    }
+                }
+                if self?.latest?.online != true {
+                    _ = runProcess(resolveHelper("frontier-shell"), args: ["--reconnect"], timeoutSec: 12.0)
+                }
+            }
+            _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
+            let updated = loadCachedStatus(maxAgeSec: 60)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let u = updated { self.latest = u }
+                if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", text: turnOn ? self.statusLocSuffix() : "", tint: .systemGreen)
+                } else {
+                    self.clearTransientBadge()
+                }
+                self.updateStatusBarAppearance()
+            }
+        }
+    }
+
+    @objc func openFolderInClaude() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = tr("Выберите папку проекта", "Choose a Project Folder")
+        panel.prompt = tr("Открыть Claude Code", "Open Claude Code")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
+        let folderPath = folderURL.path
+        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (_, _) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folderPath], timeoutSec: 40.0)
+            let cmd = "cd \(shellQuote(folderPath)) && \(shellQuote(resolveHelper("frontier-shell")))"
+            let ok = openCommandInTerminal(cmd)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if ok {
+                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
+                    self.manualRefresh()
+                } else {
+                    self.clearTransientBadge()
+                    self.showNativeErrorAlert(
+                        tr("Не удалось открыть терминал", "Could Not Open Terminal"),
+                        tr("Перейдите в папку в терминале и выполните: claude", "Open the folder in Terminal and run: claude")
+                    )
+                }
+            }
+        }
+    }
+
     @objc func addProjectFolder() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
@@ -2008,6 +2171,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if action == "on" {
+                let runningClaude = NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop")
+                for app in runningClaude {
+                    _ = app.terminate()
+                }
+                if !runningClaude.isEmpty {
+                    let deadline = Date().addingTimeInterval(1.5)
+                    while Date() < deadline && runningClaude.contains(where: { !$0.isTerminated }) {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                }
+            }
             let (rc, out) = runProcess(resolveHelper("cc-mac-quarantine.sh"), args: [action], timeoutSec: 15.0)
             _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
             let updated = loadCachedStatus(maxAgeSec: 60)
@@ -2025,7 +2200,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 } else {
                     self.clearTransientBadge()
                     self.showNativeErrorAlert(
-                        tr("Не удалось переключить фоновый Claude", "Could Not Toggle Local Claude"),
+                        tr("Не удалось отключить локальный Claude", "Could Not Pause Local Claude"),
                         humanErrorMessage(out, fallbackRu: "Попробуйте выполнить в терминале: frontier quarantine on", fallbackEn: "Try running in Terminal: frontier quarantine on")
                     )
                 }

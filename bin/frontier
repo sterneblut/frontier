@@ -805,13 +805,35 @@ case "$cmd" in
     echo "$(t "Откройте новую вкладку терминала (или source ${RC_HINT}) и работайте: claude / cc." "Open a new terminal tab (or source ${RC_HINT}) and run 'claude' or 'cc' in any project folder.")"
     ;;
   on)
+    update_target_env "FRONTIER_WRAP_CLAUDE" "1"
+    if [[ "${FRONTIER_NO_SHELL_RC:-0}" != "1" ]]; then
+      for pair in "$HOME/.zshrc:$HOME/.frontier/shell/init.zsh" "$HOME/.bashrc:$HOME/.frontier/shell/init.bash"; do
+        rc_f="${pair%%:*}"; init_f="${pair#*:}"
+        if [[ -r "$init_f" && -f "$rc_f" ]] && ! grep -Fq "# >>> frontier >>>" "$rc_f" 2>/dev/null; then
+          {
+            printf '\n# >>> frontier >>>\n'
+            printf '[ -r "%s" ] && . "%s"\n' "$init_f" "$init_f"
+            printf '# <<< frontier <<<\n'
+          } >> "$rc_f"
+        fi
+      done
+    fi
     if [[ "$(uname -s)" == "Darwin" ]]; then
       DOMAIN="gui/$(id -u)"
       for label in com.frontier.mac-bridge com.frontier.cua-bridge com.frontier.vps-link com.frontier.port-watcher com.frontier.menubar; do
         plist="$HOME/Library/LaunchAgents/${label}.plist"
         if [[ -f "$plist" ]]; then
           launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
-          launchctl bootstrap "$DOMAIN" "$plist" 2>/dev/null || true
+          _i=0
+          while (( _i < 15 )); do
+            launchctl print "$DOMAIN/$label" >/dev/null 2>&1 || break
+            sleep 0.1
+            _i=$((_i + 1))
+          done
+          for _try in 1 2 3; do
+            launchctl bootstrap "$DOMAIN" "$plist" 2>/dev/null && break
+            sleep 0.3
+          done
         fi
       done
     elif command -v systemctl >/dev/null 2>&1; then
@@ -826,6 +848,7 @@ case "$cmd" in
     echo "$(t "Frontier включён." "Frontier started.")"
     ;;
   off)
+    update_target_env "FRONTIER_WRAP_CLAUDE" "0"
     if [[ -S "$HOME/.frontier/whisper.sock" ]]; then
       python3 "$(helper_bin cc-mlx-whisperd.py)" --shutdown 2>/dev/null || true
     fi
@@ -1235,7 +1258,7 @@ PY
         *frontier*|*mac/bin/cc) rm -f "$HOME/.local/bin/cc" ;;
       esac
     fi
-    for f in frontier frontier-shell cc-auth-browser cc-dictate cc-mlx-whisperd.py cc-smart-paste cc-pty-wrap.py cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-mac-quarantine.sh cc-mac-quarantine cc-port-watcher.py; do
+    for f in frontier frontier-shell cc-ssh-dial.py cc-auth-browser cc-dictate cc-mlx-whisperd.py cc-smart-paste cc-pty-wrap.py cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-mac-quarantine.sh cc-mac-quarantine cc-port-watcher.py; do
       rm -f "$HOME/.local/bin/$f"
     done
     echo "$(t "Клиент Frontier удалён. Проекты и бэкапы не тронуты." "Frontier client removed. Projects and backups were left untouched.")"

@@ -96,13 +96,26 @@ echo "=== [Deploy] Archive SHA-256: ${TREE_SHA256} -> ${ADMIN_USER}@${VPS_IP} ==
 
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
 SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=8 -o ServerAliveCountMax=2)
-# If direct port 22 is throttled/blackholed (e.g. mobile carrier DPI / split-VPN), fall back transparently
-# over the live `frontier-vps` ControlMaster (`127.0.0.1:22`, still verifying pinned host key + admin key).
+# If direct port 22 is throttled/blackholed (e.g. mobile carrier DPI / split-VPN), prefer Darwin
+# utun-binding cc-ssh-dial.py first, then fall back over the live `frontier-vps` ControlMaster.
 if ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
-  WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
-  if ssh -o BatchMode=yes -O check "$WARM_ALIAS" >/dev/null 2>&1; then
-    echo "=== [Deploy] Direct :22 unreachable; tunneling admin SSH over warm ${WARM_ALIAS} ==="
-    SSH_OPTS+=(-o "ProxyCommand=ssh -o BatchMode=yes -W 127.0.0.1:22 ${WARM_ALIAS}" -o "HostKeyAlias=${VPS_IP}")
+  DIAL_PY=""
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    if [[ -r "$HOME/.frontier/bin/cc-ssh-dial.py" ]]; then
+      DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
+    elif [[ -r "$REPO_ROOT/mac/bin/cc-ssh-dial.py" ]]; then
+      DIAL_PY="$REPO_ROOT/mac/bin/cc-ssh-dial.py"
+    fi
+  fi
+  if [[ -n "$DIAL_PY" ]] && ssh "${SSH_OPTS[@]}" -o "ProxyCommand=/usr/bin/python3 -I \"${DIAL_PY}\" %h %p" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
+    echo "=== [Deploy] Direct :22 unreachable; dialing admin SSH via cc-ssh-dial.py (active VPN utun) ==="
+    SSH_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I \"${DIAL_PY}\" %h %p")
+  else
+    WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+    if [[ "$WARM_ALIAS" =~ ^[A-Za-z0-9_.-]+$ ]] && ssh -o BatchMode=yes -O check -- "$WARM_ALIAS" >/dev/null 2>&1; then
+      echo "=== [Deploy] Direct :22 unreachable; tunneling admin SSH over warm ${WARM_ALIAS} ==="
+      SSH_OPTS+=(-o "ProxyCommand=ssh -o BatchMode=yes -W 127.0.0.1:22 -- ${WARM_ALIAS}" -o "HostKeyAlias=${VPS_IP}")
+    fi
   fi
 fi
 REMOTE_TAR=$(ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" 'umask 077 && mktemp "$HOME/.frontier-rel.XXXXXX.tar.gz"')
@@ -249,24 +262,34 @@ if [[ ! -x /usr/local/bin/cua-driver ]]; then
   fi
 fi
 CLAUDE_UID=$(id -u claude)
+SAFE_WRITE_BIN="$REL_DIR/iac/configs/cc-safe-write.py"
+[[ -f "$SAFE_WRITE_BIN" ]] || SAFE_WRITE_BIN="/usr/local/libexec/cc-safe-write"
 if [[ -f "$REL_DIR/iac/configs/cc-xvfb.service" ]]; then
-  sudo -u claude -H bash -lc '
-set -euo pipefail
-mkdir -p "$HOME/.config/systemd/user/default.target.wants"
-cat > "$HOME/.config/systemd/user/cc-xvfb.service"
-chmod 644 "$HOME/.config/systemd/user/cc-xvfb.service"
-ln -sf "$HOME/.config/systemd/user/cc-xvfb.service" "$HOME/.config/systemd/user/default.target.wants/cc-xvfb.service"
-' < "$REL_DIR/iac/configs/cc-xvfb.service"
+  /usr/bin/python3 -I "$SAFE_WRITE_BIN" "$REL_DIR/iac/configs/cc-xvfb.service" /home/claude ".config/systemd/user/cc-xvfb.service" 644 claude:claude --dir-uid-gid claude:claude
 fi
 if [[ -f "$REL_DIR/iac/configs/cc-openbox.service" ]]; then
-  sudo -u claude -H bash -lc '
-set -euo pipefail
-mkdir -p "$HOME/.config/systemd/user/default.target.wants"
-cat > "$HOME/.config/systemd/user/cc-openbox.service"
-chmod 644 "$HOME/.config/systemd/user/cc-openbox.service"
-ln -sf "$HOME/.config/systemd/user/cc-openbox.service" "$HOME/.config/systemd/user/default.target.wants/cc-openbox.service"
-' < "$REL_DIR/iac/configs/cc-openbox.service"
+  /usr/bin/python3 -I "$SAFE_WRITE_BIN" "$REL_DIR/iac/configs/cc-openbox.service" /home/claude ".config/systemd/user/cc-openbox.service" 644 claude:claude --dir-uid-gid claude:claude
 fi
+sudo -u claude -H python3 -I - <<'WANTS_PY'
+import os
+from pathlib import Path
+base = Path.home() / ".config" / "systemd" / "user"
+wants = base / "default.target.wants"
+if wants.is_symlink() or (wants.exists() and not wants.is_dir()):
+    try:
+        wants.unlink()
+    except OSError:
+        pass
+wants.mkdir(parents=True, exist_ok=True)
+for unit in ("cc-xvfb.service", "cc-openbox.service"):
+    src = base / unit
+    dst = wants / unit
+    if src.is_file() and not src.is_symlink():
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink(missing_ok=True)
+        if not dst.exists():
+            os.symlink(str(src), str(dst))
+WANTS_PY
 sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload 2>/dev/null || true
 sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now cc-xvfb.service cc-openbox.service 2>/dev/null || true
 # Upgrade running Xvfb resolution to 2560x1440x24 if still on old 1280x720x24
@@ -279,7 +302,7 @@ import json, os, tempfile
 from pathlib import Path
 
 p = Path.home() / ".claude.json"
-if p.is_symlink():
+if p.is_symlink() or (p.exists() and not p.is_file()):
     raise SystemExit(0)
 data = {}
 if p.is_file():
@@ -500,7 +523,7 @@ if not home.is_symlink():
         safe = True
         for part in (root_name, "data", "Machine"):
             cur = cur / part
-            if cur.is_symlink():
+            if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
                 safe = False
                 break
             if not cur.exists():
@@ -508,7 +531,7 @@ if not home.is_symlink():
         if not safe:
             continue
         cfg = cur / "settings.json"
-        if cfg.is_symlink():
+        if cfg.is_symlink() or (cfg.exists() and not cfg.is_file()):
             continue
         data = {}
         if cfg.is_file():

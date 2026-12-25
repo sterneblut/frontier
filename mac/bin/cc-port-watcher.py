@@ -80,9 +80,11 @@ for lf in glob.glob(os.path.expanduser("~/.claude/ide/*.lock")):
     if base.isdigit():
         ide_ports.add(int(base))
 
-# Map listening socket inodes -> (comm, exe, cmdline) & count claude processes in one /proc pass
+# Map listening socket inodes -> (comm, exe, cmdline), process tree & count claude processes in one /proc pass
 inode_owners = {}
 claude_procs = 0
+claude_pids = set()
+children_by_ppid = {}
 try:
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -92,13 +94,23 @@ try:
             st = os.stat(pdir)
             if st.st_uid != uid:
                 continue
+            pid_i = int(entry)
             comm = open(f"{pdir}/comm", encoding="utf-8", errors="ignore").read().strip()
+            try:
+                stat_txt = open(f"{pdir}/stat", encoding="utf-8", errors="ignore").read()
+                rp = stat_txt.rfind(")")
+                if rp != -1:
+                    ppid_i = int(stat_txt[rp + 2:].split()[1])
+                    children_by_ppid.setdefault(ppid_i, []).append(pid_i)
+            except (OSError, ValueError, IndexError):
+                pass
             try:
                 exe = os.readlink(f"{pdir}/exe")
             except OSError:
                 exe = ""
             if comm in ("claude", "claude-real") or "/usr/local/lib/frontier/" in exe:
                 claude_procs += 1
+                claude_pids.add(pid_i)
             try:
                 cmdline = open(f"{pdir}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "ignore")
             except OSError:
@@ -206,12 +218,27 @@ if os.path.isfile(pf):
     except OSError:
         pass
 
+def has_claude_descendant(root_pid):
+    if root_pid <= 0:
+        return False
+    stack = [root_pid]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        if cur in claude_pids:
+            return True
+        stack.extend(children_by_ppid.get(cur, ()))
+    return False
+
 tmux_sessions = []
 tmux_details = []
 tmux_clients = 0
 try:
     r = subprocess.run(
-        ["tmux", "list-sessions", "-F", "#{session_name}\t#{session_attached}\t#{pane_current_path}\t#{pane_current_command}"],
+        ["tmux", "list-sessions", "-F", "#{session_name}\t#{session_attached}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_pid}"],
         capture_output=True, text=True, timeout=2,
     )
     if r.returncode == 0:
@@ -226,19 +253,28 @@ try:
             att = int(cols[1]) if len(cols) > 1 and cols[1].isdigit() else 0
             cwd = cols[2].strip() if len(cols) > 2 else ""
             cmd = cols[3].strip() if len(cols) > 3 else ""
-            tmux_details.append({"name": sname, "attached": att, "cwd": cwd, "command": cmd})
+            pane_pid = int(cols[4]) if len(cols) > 4 and cols[4].isdigit() else 0
+            has_claude = (cmd in ("claude", "claude-real")) or has_claude_descendant(pane_pid)
+            tmux_details.append({"name": sname, "attached": att, "cwd": cwd, "command": cmd, "hasClaude": has_claude})
     rc = subprocess.run(["tmux", "list-clients", "-F", "#{client_tty}"], capture_output=True, text=True, timeout=2)
     if rc.returncode == 0:
         tmux_clients = len([c for c in rc.stdout.splitlines() if c.strip()])
 except Exception:
     pass
 
-def unit_state(name):
-    try:
-        r = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True, timeout=2)
-        return (r.stdout.strip() or "inactive")
-    except Exception:
-        return "unknown"
+arch_state, tg_state = "unknown", "unknown"
+try:
+    ru = subprocess.run(
+        ["systemctl", "is-active", "sapfir-architect.service", "sapfir-tg-proxy.service"],
+        capture_output=True, text=True, timeout=2,
+    )
+    ulines = [ln.strip() for ln in ru.stdout.splitlines() if ln.strip()]
+    if len(ulines) >= 1:
+        arch_state = ulines[0]
+    if len(ulines) >= 2:
+        tg_state = ulines[1]
+except Exception:
+    pass
 
 usage = shutil.disk_usage("/")
 load1 = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
@@ -261,8 +297,8 @@ print(json.dumps({
     "tmuxClientsCount": tmux_clients,
     "claudeProcesses": claude_procs,
     "claudeLoggedIn": claude_logged_in,
-    "architectState": unit_state("sapfir-architect.service"),
-    "tgProxyState": unit_state("sapfir-tg-proxy.service"),
+    "architectState": arch_state,
+    "tgProxyState": tg_state,
     "diskFreeGb": round(usage.free / (1024 ** 3), 1),
     "load1": round(load1, 2),
 }))
@@ -506,22 +542,47 @@ def local_mutagen_status() -> str:
         return "Stopped"
 
 
-def local_claude_process_running() -> bool:
+def measure_network_rtt_ms(target_ip: str) -> int | None:
+    """Measure real network ICMP RTT without sshd [preauth] noise or remote Python startup skew."""
+    if not target_ip or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", target_ip):
+        return None
+    ping_cmd = ["/sbin/ping", "-c", "1", "-t", "2", target_ip] if sys.platform == "darwin" else ["ping", "-4", "-c", "1", "-W", "2", target_ip]
+    try:
+        r = subprocess.run(ping_cmd, capture_output=True, text=True, timeout=2.5)
+        if r.returncode == 0:
+            m = re.search(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", r.stdout)
+            if m:
+                return max(1, int(round(float(m.group(1)))))
+    except Exception:
+        pass
+    return None
+
+
+def local_claude_channels() -> tuple[bool, bool]:
+    """Return (desktop_app_running, browser_ext_running) on the local client."""
+    app_running = False
+    ext_running = False
     try:
         r = subprocess.run(["ps", "auxww"], capture_output=True, text=True, timeout=2)
         if r.returncode == 0:
             for line in r.stdout.splitlines():
                 if "ssh" in line:
                     continue
+                if "/Applications/Claude.app/Contents/MacOS/Claude" in line:
+                    app_running = True
                 if (
                     "Claude.app/Contents/Helpers/chrome-native-host" in line
                     or ".claude/chrome/chrome-native-host" in line
-                    or "/Applications/Claude.app/Contents/MacOS/Claude" in line
                 ):
-                    return True
+                    ext_running = True
     except Exception:
         pass
-    return False
+    return app_running, ext_running
+
+
+def local_claude_process_running() -> bool:
+    app_running, ext_running = local_claude_channels()
+    return app_running or ext_running
 
 
 def local_cua_state(target_env: dict[str, str]) -> tuple[bool, bool, bool]:
@@ -647,7 +708,10 @@ def main() -> None:
     local_tick = 0
     mut_status = "Checking..."
     q_active = False
+    claude_app_running = False
+    claude_ext_running = False
     claude_local_running = False
+    net_rtt_ms: int | None = None
     cua_installed = False
     cua_enabled = True
     cua_live = False
@@ -720,9 +784,16 @@ def main() -> None:
 
         if once or local_tick % 5 == 0:
             mut_status = local_mutagen_status()
-            claude_local_running = local_claude_process_running()
+            claude_app_running, claude_ext_running = local_claude_channels()
+            claude_local_running = claude_app_running or claude_ext_running
             q_active = local_quarantine_active()
             cua_installed, cua_enabled, cua_live = local_cua_state(tenv)
+            if online and target_ip:
+                ping_ms = measure_network_rtt_ms(target_ip)
+                if ping_ms is not None:
+                    net_rtt_ms = ping_ms
+            elif not online:
+                net_rtt_ms = None
             err_log = FRONTIER_DIR / "vps-link.err.log"
             try:
                 if err_log.is_file() and err_log.stat().st_size > 262_144:
@@ -760,6 +831,7 @@ def main() -> None:
                 "attached": int(item.get("attached") or 0),
                 "cwd": str(item.get("cwd") or "")[:240],
                 "command": str(item.get("command") or "")[:64],
+                "hasClaude": bool(item.get("hasClaude", False)),
             })
         port_owners = {
             str(p): str(raw_owners.get(str(p), ""))[:32]
@@ -767,13 +839,14 @@ def main() -> None:
             if raw_owners.get(str(p))
         }
         now_ts = int(time.time())
+        reported_rtt = net_rtt_ms if (online and net_rtt_ms is not None) else (rtt_ms if online else None)
 
         atomic_write_json(PORTS_STATE_FILE, {"ports": sorted(forwarded), "ts": now_ts})
         atomic_write_json(
             RUNTIME_STATUS_FILE,
             {
                 "online": online,
-                "rttMs": rtt_ms,
+                "rttMs": reported_rtt,
                 "targetIp": target_ip or "—",
                 "targetLoc": target_loc,
                 "hygieneOk": hyg_ok,
@@ -781,6 +854,8 @@ def main() -> None:
                 "mutagenStatus": mut_status,
                 "quarantineActive": q_active,
                 "localClaudeRunning": claude_local_running,
+                "localClaudeAppRunning": claude_app_running,
+                "localBrowserExtRunning": claude_ext_running,
                 "cuaInstalled": cua_installed,
                 "cuaBridgeEnabled": cua_enabled,
                 "cuaBridgeLive": cua_live,

@@ -2078,8 +2078,10 @@ EXPECTED_SETTINGS_SHA256=""
                 text=True,
                 capture_output=True,
             )
-            self.assertNotEqual(p_sym.returncode, 0, "cc-safe-write must refuse symlinked .claude directory")
+            self.assertEqual(p_sym.returncode, 0, p_sym.stderr)
+            self.assertFalse((sym_home / ".claude").is_symlink(), "cc-safe-write must unlink symlinked .claude dir instead of following it")
             self.assertFalse((victim_dir / "settings.json").exists())
+            self.assertTrue((sym_home / ".claude" / "settings.json").is_file())
 
         # 3. vps/bin/code non-greedy GOTO_RE handles file:line:col accurately
         code_mod = load_mod("vps_code_wave5", REPO / "vps" / "bin" / "code")
@@ -2140,7 +2142,8 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIsNotNone(cua_mod.inspect_tool_call("bring_to_front", {"app": "Safari"}))
             self.assertIsNotNone(cua_mod.inspect_tool_call("click", {"app": "Safari", "delivery_mode": "foreground"}))
             self.assertIsNone(cua_mod.inspect_tool_call("get_screen_size", {}))
-            self.assertIsNone(cua_mod.inspect_tool_call("click", {"app": "Safari", "delivery_mode": "background"}))
+            self.assertIsNone(cua_mod.inspect_tool_call("invoke_menu", {"app": "Safari", "menu_path": ["File", "New Window"]}))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("click", {"app": "Safari", "delivery_mode": "background"}))
             # Instant kill-switch blocks even read-only tools via cua_policy_flags + inspect_jsonrpc_message
             os.environ["FRONTIER_CUA_ENABLED"] = "0"
             enabled_flag, _, _ = cua_mod.cua_policy_flags(env_map={})
@@ -2270,8 +2273,8 @@ EXPECTED_SETTINGS_SHA256=""
                 capture_output=True,
                 timeout=5,
             )
-            self.assertNotEqual(p_sym_un.returncode, 0)
-            self.assertTrue((victim / "keep.json").exists())
+            self.assertEqual(p_sym_un.returncode, 0, p_sym_un.stderr)
+            self.assertTrue((victim / "keep.json").exists(), "safe_unlink must never follow symlinked parent dir")
 
         # 4. frontier-shell atomic flock slot allocation, reconnect, and bin/frontier off order
         fshell_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
@@ -2309,6 +2312,7 @@ EXPECTED_SETTINGS_SHA256=""
             205: "CuaDriver /Applications/CuaDriver.app/Contents/MacOS/CuaDriver com.trycua.driver",
         }
         sess = cua_mod.CuaBridgeSession()
+        sess.remember_request(1, "list_windows", None)
         cua_mod.record_response_mappings(
             {"jsonrpc": "2.0", "id": 1, "result": {"windows": [{"window_id": 500, "pid": 101}, {"window_id": 600, "pid": 201}]}},
             sess,
@@ -2392,6 +2396,49 @@ EXPECTED_SETTINGS_SHA256=""
             finally:
                 usock.close()
 
+        # 1c. cc-safe-write.py self-heals user-planted intermediate symlink / regular file at parent dir (`.claude`)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "home"
+            base.mkdir()
+            decoy_dir = Path(td) / "decoy"
+            decoy_dir.mkdir()
+            src_f = Path(td) / "src.json"
+            src_f.write_text('{"wave": 67}\n', encoding="utf-8")
+            owner_spec = f"{os.getuid()}:{os.getgid()}"
+            # Symlink at intermediate `.claude` -> decoy_dir must be unlinked, never followed
+            os.symlink(str(decoy_dir), str(base / ".claude"))
+            p_sym = subprocess.run(
+                ["python3", "-I", str(REPO / "iac" / "configs" / "cc-safe-write.py"), str(src_f), str(base), ".claude/settings.json", "644", owner_spec],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(p_sym.returncode, 0, p_sym.stderr)
+            self.assertFalse((base / ".claude").is_symlink())
+            self.assertTrue((base / ".claude" / "settings.json").is_file())
+            self.assertEqual(os.listdir(decoy_dir), [], "symlink target dir must remain untouched")
+
+            # Regular file blocking intermediate `.config` must be unlinked and replaced with real dir
+            (base / ".config").write_text("blocker", encoding="utf-8")
+            p_reg = subprocess.run(
+                ["python3", "-I", str(REPO / "iac" / "configs" / "cc-safe-write.py"), str(src_f), str(base), ".config/systemd/user/cc-xvfb.service", "644", owner_spec],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(p_reg.returncode, 0, p_reg.stderr)
+            self.assertTrue((base / ".config" / "systemd" / "user" / "cc-xvfb.service").is_file())
+
+        # 1d. cc-ssh-dial.py loopback pump self-test
+        p_dial = subprocess.run(
+            ["python3", "-I", str(REPO / "mac" / "bin" / "cc-ssh-dial.py"), "--self-test"],
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(p_dial.returncode, 0, p_dial.stderr)
+        self.assertIn("CC_SSH_DIAL_SELF_TEST_OK", p_dial.stdout)
+
         # 2. Live Unix socket test: fail-closed JSON-RPC batch/parse error + zero-spawn frontier/status + cc-cua-mcp fallback
         with tempfile.TemporaryDirectory() as td:
             sock_p = Path(td) / "cua-test.sock"
@@ -2468,8 +2515,20 @@ EXPECTED_SETTINGS_SHA256=""
 
         # 4. FrontierApp.swift & cc-mac-bridge.py & IaC source invariants
         swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
-        for needle in ("func formatOpenWindowTitle(", "@objc func enableMacQuarantine()", "let uiServerLock = NSLock()", "func hasLiveClientLease("):
+        for needle in (
+            "func formatOpenWindowTitle(",
+            "@objc func enableMacQuarantine()",
+            "@objc func toggleServerRouting()",
+            "@objc func openFolderInClaude()",
+            "func localizedCountryName(",
+            "func isWrapClaudeEnabled()",
+            "let uiServerLock = NSLock()",
+            "func hasLiveClientLease(",
+        ):
             self.assertIn(needle, swift_src)
+        self.assertNotIn("Остановить фоновый Claude на Mac", swift_src)
+        self.assertNotIn("Новый терминал сервера", swift_src)
+        self.assertNotIn("Папки Mac ↔ Сервер", swift_src)
         bridge_src = (REPO / "mac" / "bin" / "cc-mac-bridge.py").read_text(encoding="utf-8")
         self.assertNotIn('return {"ok": True, "route": "mac-hud"}', bridge_src)
         for iac_f in ("bootstrap-vps.sh", "deploy-release.sh"):

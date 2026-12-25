@@ -94,7 +94,7 @@ install -m 755 "$INSTALL_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
 "$INSTALL_ROOT/bin/frontier" completion bash > "$HOME/.frontier/completions/frontier.bash" 2>/dev/null || true
 install -m 644 "$INSTALL_ROOT/mac/shell/init.zsh" "$HOME/.frontier/shell/init.zsh"
 install -m 644 "$INSTALL_ROOT/mac/shell/init.bash" "$HOME/.frontier/shell/init.bash"
-for f in frontier-shell cc-pty-wrap.py cc-auth-browser cc-dictate cc-mlx-whisperd.py cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
+for f in frontier-shell cc-ssh-dial.py cc-pty-wrap.py cc-auth-browser cc-dictate cc-mlx-whisperd.py cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
 done
@@ -136,21 +136,9 @@ else
 fi
 
 # 2. Merge target parameters safely into ~/.frontier/target.env (atomic 0600, shlex-quoted)
-# Default FRONTIER_WRAP_CLAUDE=1 on clean machines (preserve 0 if a local custom ANTHROPIC_BASE_URL gateway is active)
-DEFAULT_WRAP_CLAUDE=$(python3 - "$HOME/.claude/settings.json" <<'PY'
-import json, os, sys
-p = sys.argv[1]
-if os.path.isfile(p):
-    try:
-        env_map = (json.load(open(p, encoding="utf-8")).get("env") or {})
-        if isinstance(env_map, dict) and str(env_map.get("ANTHROPIC_BASE_URL") or "").strip():
-            print("0")
-            sys.exit(0)
-    except Exception:
-        pass
-print("1")
-PY
-)
+# Default FRONTIER_WRAP_CLAUDE=1 on install so `claude` works on the server right away
+# (toggling "Run Through Server" in Frontier.app or `frontier wrap off` switches cleanly back to local anytime).
+DEFAULT_WRAP_CLAUDE="1"
 python3 - "$TARGET_ENV" "$VPS_IP" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$REPO_FOR_ENV" "$ADMIN_USER" "$SSH_KEY" "$DEFAULT_WRAP_CLAUDE" <<'PY'
 import os, shlex, sys, tempfile
 path, ip, loc, tz, repo, admin, key, default_wrap = sys.argv[1:9]
@@ -244,12 +232,15 @@ fi
 
 SSH_CFG="$HOME/.ssh/config"
 touch "$SSH_CFG" && chmod 600 "$SSH_CFG"
-python3 - "$SSH_CFG" "$VPS_IP" "$SSH_KEY" "$KNOWN_HOSTS" "$ADMIN_USER" <<'PY'
+DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
+python3 - "$SSH_CFG" "$VPS_IP" "$SSH_KEY" "$KNOWN_HOSTS" "$ADMIN_USER" "$DIAL_PY" <<'PY'
 import re, sys
-cfg_path, ip, key, kh, admin = sys.argv[1:6]
+cfg_path, ip, key, kh, admin, dial_py = sys.argv[1:7]
+dial_escaped = dial_py.replace("%", "%%")
 text = open(cfg_path, encoding="utf-8").read()
 # OpenSSH ssh_config(5) is strictly first-match-wins: prepend BEFORE any user `Host *` block
-# and double-quote paths containing spaces.
+# and double-quote paths containing spaces. ProxyCommand is only invoked on cold TCP dials
+# (never when reusing an active ControlMaster socket).
 block = f"""# >>> FRONTIER VPS START >>>
 Host frontier-vps
     HostName {ip}
@@ -260,6 +251,7 @@ Host frontier-vps
     StrictHostKeyChecking yes
     ForwardAgent no
     AddressFamily inet
+    ProxyCommand /usr/bin/python3 -I "{dial_escaped}" %h %p
     SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
     ControlMaster auto
     ControlPath ~/.frontier/cm-%r@%h:%p
@@ -278,6 +270,7 @@ Host frontier-vps-admin
     StrictHostKeyChecking yes
     ForwardAgent no
     AddressFamily inet
+    ProxyCommand /usr/bin/python3 -I "{dial_escaped}" %h %p
     SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
     ServerAliveInterval 15
     ServerAliveCountMax 3
@@ -419,13 +412,28 @@ cat > "$MENU_PLIST" <<PLIST
 </dict></plist>
 PLIST
 
-launchctl bootout "$DOMAIN/com.frontier.mac-bridge" 2>/dev/null || true
-launchctl bootstrap "$DOMAIN" "$BRIDGE_PLIST"
-launchctl bootout "$DOMAIN/com.frontier.cua-bridge" 2>/dev/null || true
-launchctl bootstrap "$DOMAIN" "$CUA_BRIDGE_PLIST"
+rebootstrap_agent() {
+  local dom="$1" label="$2" plist="$3" i=0
+  launchctl bootout "${dom}/${label}" 2>/dev/null || true
+  while (( i < 15 )); do
+    launchctl print "${dom}/${label}" >/dev/null 2>&1 || break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  for i in 1 2 3; do
+    if launchctl bootstrap "$dom" "$plist" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.3
+  done
+  launchctl bootstrap "$dom" "$plist"
+}
+
+rebootstrap_agent "$DOMAIN" "com.frontier.mac-bridge" "$BRIDGE_PLIST"
+rebootstrap_agent "$DOMAIN" "com.frontier.cua-bridge" "$CUA_BRIDGE_PLIST"
 
 VPS_REACHABLE=0
-if ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no frontier-vps true 2>/dev/null; then
+if ssh -o BatchMode=yes -o ConnectTimeout=6 frontier-vps true 2>/dev/null; then
   VPS_REACHABLE=1
   launchctl bootout "$DOMAIN/com.frontier.vps-link" 2>/dev/null || true
   while IFS= read -r stale_pid; do
@@ -435,18 +443,17 @@ if ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no frontier-vps tru
   done < <(lsof -tiTCP:"${SOCKS_PORT}" -sTCP:LISTEN 2>/dev/null || true)
   sleep 1
   : > "$HOME/.frontier/vps-link.err.log"
-  launchctl bootstrap "$DOMAIN" "$LINK_PLIST"
+  rebootstrap_agent "$DOMAIN" "com.frontier.vps-link" "$LINK_PLIST"
   sleep 2
   ssh -o BatchMode=yes frontier-vps true >/dev/null 2>&1 || true
 
-  launchctl bootout "$DOMAIN/com.frontier.port-watcher" 2>/dev/null || true
-  launchctl bootstrap "$DOMAIN" "$PORT_PLIST"
+  rebootstrap_agent "$DOMAIN" "com.frontier.port-watcher" "$PORT_PLIST"
   sleep 1
 else
   echo "WARNING: frontier-vps (${VPS_IP}) is currently unreachable over SSH; run 'frontier on' once the server is online." >&2
 fi
 
-launchctl bootstrap "$DOMAIN" "$MENU_PLIST"
+rebootstrap_agent "$DOMAIN" "com.frontier.menubar" "$MENU_PLIST"
 
 # 9. Configure VS Code and Cursor Remote-SSH + pin anthropic.claude-code strictly to remote workspace (string-aware JSONC)
 for editor_dir in "$HOME/Library/Application Support/Code/User" "$HOME/Library/Application Support/Cursor/User"; do

@@ -843,6 +843,26 @@ describe("Wave-6.5 policy.ts Bash parser, systemctl & CUA hardening", () => {
     expect(classifyBash("curl file:///etc/foo/../architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
     expect(classifyBash("cd /etc && cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
     expect(classifyBash("echo x > /etc/foo/../architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    // Wave-6.7 bypass closures: 3-part brace ranges, 2-step RHS vars, glob/arith param ops, parent-dir globs, pushd/env -C, percent-encoded file://, effectiveCwd .env
+    expect(classifyBash("n{f..f..1}t list ruleset", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("cat /etc/architect-secret{s..s..1}/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("curl http://127.0.0.1:4730{1..1..1}/botX/getMe", vpsCtx).decision).toBe("deny");
+    expect(classifyBash('A=/etc/arch; B="${A}itect-secrets/hook.secret"; cat "$B"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('A=/etc; B="$A/architect-secrets/hook.secret"; cat "$B"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('U="http://127.0.0.1:"; P=47301; U+=$P; curl -s "$U/botx/getMe"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('A=/ETC/ARCHITECT-SECRETS/HOOK.SECRET; cat "${A,,*}"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('A=architectXXXsecrets/hook.secret; cat "/etc/${A/X*X/-}"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('A=architectX-secrets/hook.secret; cat "/etc/${A/X*-/-}"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('A=XXXarchitect-secrets/hook.secret; cat "/etc/${A##X*X}"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('A=XfooZarchitect-secrets/hook.secret; cat "/etc/${A#X*Z}"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('A=xarchitect-secrets/hook.secret; cat "/etc/${A:0+1}"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash("cat /?tc/architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("cat /[e]tc/architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("cat /{e,a,b,c,d,f,g,h,i,j,k,l,m,n,o,p,q}tc/architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("pushd /etc && cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("env -C /etc cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("curl file:///etc/architect%2dsecrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("cd /home/claude/other && echo x > .env", vpsCtx).decision).toBe("ask");
   });
 
   test("blocks expanded systemctl verbs & argument-taking flags", () => {
@@ -861,6 +881,15 @@ describe("Wave-6.5 policy.ts Bash parser, systemctl & CUA hardening", () => {
     expect(classifyTool("mcp__cua-driver__browser_download", { destination_root: "/tmp/dl" }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__launch_app", { bundle_id: "com.agilebits.onepassword7" }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Network.getAllCookies" }] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Runtime.evaluate", params: { expression: "1" } }] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__run_steps", { steps: [{ tool: "clipboard_read", args: {} }] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__run_steps", { steps: [{ kill_app: { pid: 1 } }] }, vpsCtx).decision).toBe("ask");
+    expect(classifyTool("mcp__cua-driver__apps", { launch: "Claude" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__launch_app", { name: "Claude" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser_prepare", { user_data_dir: "/Users/alice/Library" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-linux__browser", { steps: [{ cdp: "Page.navigate", params: { url: "file:///home/claude/.claude/.credentials.json" } }] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-linux__browser", { steps: [{ cdp: "Page.navigate", params: { url: "http://127.0.0.1:47301/botx/getMe" } }] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__install_ffmpeg", { confirm: true }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "https://console.anthropic.com" }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "https://clau.de/x" }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__launch_app", { name: "Passwords" }, vpsCtx).decision).toBe("deny");

@@ -23,10 +23,25 @@ fi
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid admin user: $ADMIN_USER" >&2; exit 2; }
 SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$HOME/.frontier/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=8 -o ServerAliveCountMax=2)
 if ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
-  WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
-  if ssh -o BatchMode=yes -O check "$WARM_ALIAS" >/dev/null 2>&1; then
-    echo "=== [Rollback] Direct :22 unreachable; tunneling admin SSH over warm ${WARM_ALIAS} ==="
-    SSH_OPTS+=(-o "ProxyCommand=ssh -o BatchMode=yes -W 127.0.0.1:22 ${WARM_ALIAS}" -o "HostKeyAlias=${VPS_IP}")
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+  DIAL_PY=""
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    if [[ -r "$HOME/.frontier/bin/cc-ssh-dial.py" ]]; then
+      DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
+    elif [[ -r "$REPO_ROOT/mac/bin/cc-ssh-dial.py" ]]; then
+      DIAL_PY="$REPO_ROOT/mac/bin/cc-ssh-dial.py"
+    fi
+  fi
+  if [[ -n "$DIAL_PY" ]] && ssh "${SSH_OPTS[@]}" -o "ProxyCommand=/usr/bin/python3 -I \"${DIAL_PY}\" %h %p" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
+    echo "=== [Rollback] Direct :22 unreachable; dialing admin SSH via cc-ssh-dial.py (active VPN utun) ==="
+    SSH_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I \"${DIAL_PY}\" %h %p")
+  else
+    WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+    if [[ "$WARM_ALIAS" =~ ^[A-Za-z0-9_.-]+$ ]] && ssh -o BatchMode=yes -O check -- "$WARM_ALIAS" >/dev/null 2>&1; then
+      echo "=== [Rollback] Direct :22 unreachable; tunneling admin SSH over warm ${WARM_ALIAS} ==="
+      SSH_OPTS+=(-o "ProxyCommand=ssh -o BatchMode=yes -W 127.0.0.1:22 -- ${WARM_ALIAS}" -o "HostKeyAlias=${VPS_IP}")
+    fi
   fi
 fi
 RB_ARGS_Q=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$ADMIN_USER")
@@ -76,28 +91,45 @@ else
   rm -f /usr/local/bin/cc-cua-mcp
 fi
 CLAUDE_UID=$(id -u claude)
-if [[ -f "$PREV_DIR/iac/configs/cc-xvfb.service" ]]; then
-  sudo -u claude -H bash -lc '
-set -euo pipefail
-mkdir -p "$HOME/.config/systemd/user/default.target.wants"
-cat > "$HOME/.config/systemd/user/cc-xvfb.service"
-chmod 644 "$HOME/.config/systemd/user/cc-xvfb.service"
-ln -sf "$HOME/.config/systemd/user/cc-xvfb.service" "$HOME/.config/systemd/user/default.target.wants/cc-xvfb.service"
-' < "$PREV_DIR/iac/configs/cc-xvfb.service"
+RB_SAFE_WRITE=""
+if [[ -x /usr/local/libexec/cc-safe-write ]]; then
+  RB_SAFE_WRITE="/usr/local/libexec/cc-safe-write"
+elif [[ -f "$PREV_DIR/iac/configs/cc-safe-write.py" ]]; then
+  RB_SAFE_WRITE="$PREV_DIR/iac/configs/cc-safe-write.py"
 fi
-if [[ -f "$PREV_DIR/iac/configs/cc-openbox.service" ]]; then
-  sudo -u claude -H bash -lc '
-set -euo pipefail
-mkdir -p "$HOME/.config/systemd/user/default.target.wants"
-cat > "$HOME/.config/systemd/user/cc-openbox.service"
-chmod 644 "$HOME/.config/systemd/user/cc-openbox.service"
-ln -sf "$HOME/.config/systemd/user/cc-openbox.service" "$HOME/.config/systemd/user/default.target.wants/cc-openbox.service"
-' < "$PREV_DIR/iac/configs/cc-openbox.service"
+if [[ -f "$PREV_DIR/iac/configs/cc-xvfb.service" && -n "$RB_SAFE_WRITE" ]]; then
+  /usr/bin/python3 -I "$RB_SAFE_WRITE" "$PREV_DIR/iac/configs/cc-xvfb.service" /home/claude ".config/systemd/user/cc-xvfb.service" 644 claude:claude --dir-uid-gid claude:claude
+fi
+if [[ -f "$PREV_DIR/iac/configs/cc-openbox.service" && -n "$RB_SAFE_WRITE" ]]; then
+  /usr/bin/python3 -I "$RB_SAFE_WRITE" "$PREV_DIR/iac/configs/cc-openbox.service" /home/claude ".config/systemd/user/cc-openbox.service" 644 claude:claude --dir-uid-gid claude:claude
+  sudo -u claude -H python3 -I - <<'RB_WANTS_PY'
+import os
+from pathlib import Path
+base = Path.home() / ".config" / "systemd" / "user"
+wants = base / "default.target.wants"
+if wants.is_symlink() or (wants.exists() and not wants.is_dir()):
+    try:
+        wants.unlink()
+    except OSError:
+        pass
+wants.mkdir(parents=True, exist_ok=True)
+for unit in ("cc-xvfb.service", "cc-openbox.service"):
+    src = base / unit
+    dst = wants / unit
+    if src.is_file() and not src.is_symlink():
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink(missing_ok=True)
+        if not dst.exists():
+            os.symlink(str(src), str(dst))
+RB_WANTS_PY
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload 2>/dev/null || true
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now cc-xvfb.service cc-openbox.service 2>/dev/null || true
 else
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user disable --now cc-openbox.service 2>/dev/null || true
-  sudo -u claude -H rm -f /home/claude/.config/systemd/user/cc-openbox.service /home/claude/.config/systemd/user/default.target.wants/cc-openbox.service 2>/dev/null || true
+  if [[ -n "$RB_SAFE_WRITE" ]]; then
+    /usr/bin/python3 -I "$RB_SAFE_WRITE" --unlink /home/claude ".config/systemd/user/cc-openbox.service" 2>/dev/null || true
+    /usr/bin/python3 -I "$RB_SAFE_WRITE" --unlink /home/claude ".config/systemd/user/default.target.wants/cc-openbox.service" 2>/dev/null || true
+  fi
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload 2>/dev/null || true
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user restart cc-xvfb.service 2>/dev/null || true
 fi
@@ -106,7 +138,7 @@ if [[ -f "$PREV_DIR/vps/bin/cc-cua-mcp" ]]; then
 import json, os, tempfile
 from pathlib import Path
 p = Path.home() / ".claude.json"
-if p.is_symlink():
+if p.is_symlink() or (p.exists() and not p.is_file()):
     raise SystemExit(0)
 data = {}
 if p.is_file():
