@@ -6,7 +6,9 @@
 set -euo pipefail
 
 SELF="${BASH_SOURCE[0]}"
-SELF_DIR="$(cd "$(dirname "$SELF")" && pwd -P)"
+SELF_PARENT="${SELF%/*}"
+[[ "$SELF_PARENT" == "$SELF" ]] && SELF_PARENT="."
+SELF_DIR="$(CDPATH="" cd -- "$SELF_PARENT" && pwd -P)"
 
 run_local_claude() {
   local clean_path="" entry real_entry
@@ -20,13 +22,15 @@ run_local_claude() {
     fi
     clean_path="${clean_path:+${clean_path}:}${entry}"
   done
-  local local_bin="" local_dir=""
+  local local_bin="" local_parent="" local_dir=""
   if [[ -n "$clean_path" ]]; then
     local_bin="$(PATH="$clean_path" command -v claude 2>/dev/null || true)"
     if [[ -n "$local_bin" && -x "$local_bin" ]]; then
-      local_dir="$(CDPATH="" cd -- "$(dirname -- "$local_bin")" 2>/dev/null && pwd -P || true)"
+      local_parent="${local_bin%/*}"
+      [[ "$local_parent" == "$local_bin" ]] && local_parent="."
+      local_dir="$(CDPATH="" cd -- "$local_parent" 2>/dev/null && pwd -P || true)"
       if [[ -n "$local_dir" && "$local_dir" != "$SELF_DIR" ]]; then
-        exec env PATH="$clean_path" "$local_bin" "$@"
+        PATH="$clean_path" exec "$local_bin" "$@"
       fi
     fi
   fi
@@ -41,10 +45,27 @@ fi
 TARGET_ENV="$HOME/.frontier/target.env"
 WRAP="0"
 if [[ -r "$TARGET_ENV" ]]; then
-  HAS_IP=$(awk -F= '/^CC_EXPECTED_IPV4=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print v; exit}' "$TARGET_ENV" 2>/dev/null || true)
+  HAS_IP=""
+  RAW_WRAP=""
+  while IFS= read -r _line || [[ -n "$_line" ]]; do
+    case "$_line" in
+      CC_EXPECTED_IPV4=*)
+        _v="${_line#CC_EXPECTED_IPV4=}"
+        _v="${_v//\"/}"; _v="${_v//\'/}"; _v="${_v//[[:space:]]/}"
+        [[ -z "$HAS_IP" ]] && HAS_IP="$_v"
+        ;;
+      FRONTIER_WRAP_CLAUDE=*)
+        _v="${_line#FRONTIER_WRAP_CLAUDE=}"
+        _v="${_v//\"/}"; _v="${_v//\'/}"; _v="${_v//[[:space:]]/}"
+        [[ -z "$RAW_WRAP" ]] && RAW_WRAP="$_v"
+        ;;
+    esac
+  done < "$TARGET_ENV"
   if [[ -n "$HAS_IP" ]]; then
-    WRAP=$(awk -F= '/^FRONTIER_WRAP_CLAUDE=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print tolower(v); exit}' "$TARGET_ENV" 2>/dev/null || true)
-    [[ -z "$WRAP" ]] && WRAP="1"
+    case "$RAW_WRAP" in
+      0|off|OFF|Off|false|FALSE|False|no|NO|No) WRAP="0" ;;
+      *) WRAP="1" ;;
+    esac
   fi
 fi
 
