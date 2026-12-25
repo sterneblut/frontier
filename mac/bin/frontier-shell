@@ -800,7 +800,7 @@ if (( SHELL_ONLY == 1 )); then
   TMUX_INNER=""
 else
   CLAUDE_INVOCATION="claude${QUOTED_CLAUDE_ARGS:+ ${QUOTED_CLAUDE_ARGS}}"
-  INNER_SCRIPT="export BROWSER=/usr/local/bin/xdg-open; source /opt/frontier/architect-linux/bin/claude-wrap.bash 2>/dev/null || true; ${CLAUDE_INVOCATION}; exit \$?"
+  INNER_SCRIPT="export BROWSER=/usr/local/bin/xdg-open; source /opt/frontier/architect-linux/bin/claude-wrap.bash 2>/dev/null || true; _ft0=\$SECONDS; ${CLAUDE_INVOCATION}; _frc=\$?; if [ \"\$_frc\" -ne 0 ] && [ \$(( SECONDS - _ft0 )) -lt 3 ] && [ -t 0 ]; then printf '\\n[claude exited with code %s — press Enter to close] ' \"\$_frc\"; read -r -t 15 _ || true; fi; exit \"\$_frc\""
   INNER_SCRIPT_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$INNER_SCRIPT")"
   TMUX_INNER=" bash -lc ${INNER_SCRIPT_Q}"
 fi
@@ -871,6 +871,7 @@ if [ -f "$TAB_FILE" ]; then
   rm -f "$TAB_FILE"
   exit 0
 fi
+{f'if [ -x /usr/local/bin/cc-hygiene ] && ! /usr/local/bin/cc-hygiene preflight; then _hrc=$?; rm -f "$TAB_FILE" 2>/dev/null || true; exit "$_hrc"; fi' if tmux_inner else ''}
 TGT="$(
   exec 9>"$LOCK_FILE"
   flock -w 5 9 || true
@@ -910,29 +911,26 @@ fi
 BACKOFF=1
 CONNECTED_ONCE=0
 [[ -f "$CLIENT_CONNECTED_FLAG" ]] && CONNECTED_ONCE=1
+PTY_WRAP_ACTIVE=0
+if [[ -t 0 && -t 1 && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" ]] && resolve_pty_wrapper >/dev/null; then
+  PTY_WRAP_ACTIVE=1
+fi
 while true; do
-  ATTEMPT_T0=$SECONDS
   set +e
   FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_cmd env TERM="$REMOTE_TERM" ssh -o ConnectTimeout=6 -t "$SSH_ALIAS" "$REMOTE_SESSION_CMD"
   RC=$?
   set -e
-  ELAPSED_ATTEMPT=$(( SECONDS - ATTEMPT_T0 ))
   if [[ -f "$CLIENT_CONNECTED_FLAG" ]] || (( RC != 255 )); then
     CONNECTED_ONCE=1
     BACKOFF=1
-  elif [[ "${FRONTIER_NO_PTY_WRAP:-0}" == "1" || -z "${PTY_WRAP_BIN:-}" || ! -x "${PTY_WRAP_BIN:-}" ]]; then
-    if (( ELAPSED_ATTEMPT >= 10 )); then
+  elif (( PTY_WRAP_ACTIVE == 0 )); then
+    if ! ssh -O check "$SSH_ALIAS" >/dev/null 2>&1; then
+      ssh -O exit "$SSH_ALIAS" >/dev/null 2>&1 || true
+      rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" 2>/dev/null || true
+    fi
+    if ssh -n -o BatchMode=yes -o ConnectTimeout=3 "$SSH_ALIAS" "test -f \"/run/user/\$(id -u)/frontier-tab-${CLIENT_TAB_TOKEN}\" || test -f \"/tmp/frontier-u\$(id -u)/frontier-tab-${CLIENT_TAB_TOKEN}\"" >/dev/null 2>&1; then
       CONNECTED_ONCE=1
       BACKOFF=1
-    else
-      if ! ssh -O check "$SSH_ALIAS" >/dev/null 2>&1; then
-        ssh -O exit "$SSH_ALIAS" >/dev/null 2>&1 || true
-        rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" 2>/dev/null || true
-      fi
-      if ssh -n -o BatchMode=yes -o ConnectTimeout=3 "$SSH_ALIAS" "test -f \"/run/user/\$(id -u)/frontier-tab-${CLIENT_TAB_TOKEN}\" || test -f \"/tmp/frontier-u\$(id -u)/frontier-tab-${CLIENT_TAB_TOKEN}\"" >/dev/null 2>&1; then
-        CONNECTED_ONCE=1
-        BACKOFF=1
-      fi
     fi
   fi
   if (( RC != 255 )); then

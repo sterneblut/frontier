@@ -809,12 +809,14 @@ case "$cmd" in
     if [[ "${FRONTIER_NO_SHELL_RC:-0}" != "1" ]]; then
       for pair in "$HOME/.zshrc:$HOME/.frontier/shell/init.zsh" "$HOME/.bashrc:$HOME/.frontier/shell/init.bash"; do
         rc_f="${pair%%:*}"; init_f="${pair#*:}"
-        if [[ -r "$init_f" && -f "$rc_f" ]] && ! grep -Fq "# >>> frontier >>>" "$rc_f" 2>/dev/null; then
-          {
-            printf '\n# >>> frontier >>>\n'
-            printf '[ -r "%s" ] && . "%s"\n' "$init_f" "$init_f"
-            printf '# <<< frontier <<<\n'
-          } >> "$rc_f"
+        if [[ -r "$init_f" ]] && { [[ -e "$rc_f" || -L "$rc_f" ]] || [[ "$(uname -s)" == "Darwin" && "$rc_f" == "$HOME/.zshrc" ]]; }; then
+          if ! grep -Fq "# >>> frontier >>>" "$rc_f" 2>/dev/null; then
+            {
+              printf '\n# >>> frontier >>>\n'
+              printf '[ -r "%s" ] && . "%s"\n' "$init_f" "$init_f"
+              printf '# <<< frontier <<<\n'
+            } >> "$rc_f"
+          fi
         fi
       done
     fi
@@ -848,6 +850,13 @@ case "$cmd" in
     echo "$(t "Frontier включён." "Frontier started.")"
     ;;
   off)
+    KEEP_MENUBAR=0
+    while (( $# > 0 )); do
+      case "$1" in
+        --keep-menubar) KEEP_MENUBAR=1; shift ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+      esac
+    done
     update_target_env "FRONTIER_WRAP_CLAUDE" "0"
     if [[ -S "$HOME/.frontier/whisper.sock" ]]; then
       python3 "$(helper_bin cc-mlx-whisperd.py)" --shutdown 2>/dev/null || true
@@ -861,8 +870,10 @@ case "$cmd" in
     rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" 2>/dev/null || true
     if [[ "$(uname -s)" == "Darwin" ]]; then
       DOMAIN="gui/$(id -u)"
-      # Boot out com.frontier.menubar LAST so Frontier.app's "Stop Services & Quit" never kills itself mid-teardown
-      for label in com.frontier.port-watcher com.frontier.vps-link com.frontier.cua-bridge com.frontier.mac-bridge com.frontier.menubar; do
+      # Boot out com.frontier.menubar LAST (or keep it alive when toggled from the menu bar switch)
+      LABELS=(com.frontier.port-watcher com.frontier.vps-link com.frontier.cua-bridge com.frontier.mac-bridge)
+      (( KEEP_MENUBAR == 0 )) && LABELS+=(com.frontier.menubar)
+      for label in "${LABELS[@]}"; do
         launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
       done
     elif command -v systemctl >/dev/null 2>&1; then
@@ -960,7 +971,8 @@ case "$cmd" in
     sub_wrap="${1:-status}"
     case "$sub_wrap" in
       status)
-        if [[ "${FRONTIER_WRAP_CLAUDE:-0}" == "1" || "${FRONTIER_WRAP_CLAUDE:-0}" == "on" ]]; then
+        _wrap_norm="$(printf '%s' "${FRONTIER_WRAP_CLAUDE:-}" | tr '[:upper:]' '[:lower:]')"
+        if [[ -n "${CC_EXPECTED_IPV4:-}" && "$_wrap_norm" != "0" && "$_wrap_norm" != "off" && "$_wrap_norm" != "false" && "$_wrap_norm" != "no" ]]; then
           echo "FRONTIER_WRAP_CLAUDE=1 (interactive 'claude' routes to the Linux server; use FRONTIER_LOCAL=1 claude for local)"
         else
           echo "FRONTIER_WRAP_CLAUDE=0 (interactive 'claude' runs locally; run 'frontier wrap on' to route to the server)"

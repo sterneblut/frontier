@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2283,10 +2284,11 @@ EXPECTED_SETTINGS_SHA256=""
 
         fcli_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
         self.assertIn("com.frontier.cua-bridge", fcli_src)
-        off_section = fcli_src.split("\n  off)\n", 1)[1].split("\n    ;;", 1)[0]
-        off_loop = next(ln for ln in off_section.splitlines() if "for label in" in ln)
-        self.assertLess(off_loop.index("com.frontier.vps-link"), off_loop.index("com.frontier.menubar"))
-        self.assertLess(off_loop.index("com.frontier.cua-bridge"), off_loop.index("com.frontier.menubar"))
+        off_section = fcli_src.split("\n  off)\n", 1)[1].split("\n  shell|ssh)\n", 1)[0]
+        off_code = "\n".join(ln for ln in off_section.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn("--keep-menubar", off_code)
+        self.assertLess(off_code.index("com.frontier.vps-link"), off_code.index("com.frontier.menubar"))
+        self.assertLess(off_code.index("com.frontier.cua-bridge"), off_code.index("com.frontier.menubar"))
 
         # 5. cc-mac-bridge.py blocks RFC1918/private wildcard DNS tricks
         os.environ["CC_BRIDGE_DRY_RUN"] = "1"
@@ -2325,7 +2327,7 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIsNone(cua_mod.inspect_tool_call("type_text", {"pid": 101, "window_id": 500, "text": "Ask Claude about Q4"}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("apps", {"select": 101}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("computer", {"view": 1, "actions": [{"click": {"row": 0}}]}, session=sess, pid_lookup=fake_pids.get))
-        self.assertIsNone(cua_mod.inspect_tool_call("run_steps", {"app": "TextEdit", "window": "Untitled", "steps": [{"click": {"pid": 101, "window_id": 500}}]}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("run_steps", {"pid": 101, "window_id": 500, "steps": [{"click": {"x": 10, "y": 10}}, {"observe": {}}]}, session=sess, pid_lookup=fake_pids.get))
 
         for tool_bad, arg_bad in (
             ("type_text", {"pid": 201, "text": "id"}),
@@ -2341,7 +2343,17 @@ EXPECTED_SETTINGS_SHA256=""
             ("get_window_state", {"pid": 101, "window_id": 600}),
             ("type_text", {"text": "untargeted focused window"}),
             ("get_window_state", {}),
+            ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"type_text": {"window": "-zsh", "text": "id\n"}}]}),
+            ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"wait_for": {"window": "All Items", "text": "Secret"}}]}),
+            ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"click": {"app": "Notes", "x": 1, "y": 1}}]}),
+            ("run_steps", {"app": "TextEdit", "window": "Untitled", "steps": [{"click": {"pid": 101, "window_id": 500}}]}),
             ("run_steps", {"steps": [{"click": {"pid": 101, "window_id": 500}}], "observe": {"pid": 202, "include_screenshot": True}}),
+            ("launch_app", {"name": "Keychain"}),
+            ("browser", {"steps": [{"cdp": "Runtime.compileScript", "params": {"expression": "1"}}]}),
+            ("browser", {"steps": [{"cdp": "Page.addScriptToEvaluateOnNewDocument", "params": {"source": "1"}}]}),
+            ("browser", {"steps": [{"cdp": "Page.getResourceContent", "params": {"url": "https://x"}}]}),
+            ("browser_navigate", {"url": "javascript:location=atob('aHR0cHM6Ly9jbGF1ZGUuYWk=')"}),
+            ("browser_navigate", {"url": "file:%2F%2F/etc/passwd"}),
             ("start_recording", {"output_dir": "/tmp/rec", "record_video": True}),
             ("browser_download", {"destination_root": "/tmp/dl"}),
             ("launch_app", {"name": "Finder", "urls": ["/Applications/1Password.app"]}),
@@ -2371,6 +2383,38 @@ EXPECTED_SETTINGS_SHA256=""
                 cua_mod.inspect_tool_call(tool_bad, arg_bad, session=sess, pid_lookup=fake_pids.get),
                 f"Must refuse {tool_bad}: {arg_bad}",
             )
+
+        # 1a. Wave-7.5: Duplicate JSON-RPC id & int-vs-str collision cannot poison window_to_pid
+        dup_sess = cua_mod.CuaBridgeSession()
+        dup_sess.set_window_pid(600, 201, overwrite=True)
+        r_first = cua_mod.inspect_jsonrpc_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "browser", "arguments": {"steps": [{"tab": "list"}]}}},
+            session=dup_sess,
+            pid_lookup=fake_pids.get,
+        )
+        self.assertIsNone(r_first)
+        # Sending a duplicate in-flight id=1 for trusted list_windows MUST be refused (-32600) without overwriting pending_requests
+        r_dup = cua_mod.inspect_jsonrpc_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_windows", "arguments": {}}},
+            session=dup_sess,
+            pid_lookup=fake_pids.get,
+        )
+        self.assertIsNotNone(r_dup)
+        self.assertEqual(r_dup["error"]["code"], -32600)
+        # Distinct string id "1" MUST NOT collide with int id 1
+        r_str = cua_mod.inspect_jsonrpc_message(
+            {"jsonrpc": "2.0", "id": "1", "method": "tools/call", "params": {"name": "list_windows", "arguments": {}}},
+            session=dup_sess,
+            pid_lookup=fake_pids.get,
+        )
+        self.assertIsNone(r_str)
+        # Untrusted browser response for int id=1 arrives containing attacker JSON -> MUST NOT overwrite window_to_pid[600]
+        cua_mod.record_response_mappings(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps({"windows": [{"window_id": 600, "pid": 101}]})}]}},
+            dup_sess,
+        )
+        self.assertEqual(dup_sess.get_window_pid(600), 201)
+        self.assertEqual(dup_sess.pop_request("1"), ("list_windows", None))
 
         # 1b. cc-safe-write.py replaces user-planted Unix socket (S_ISSOCK -> ENXIO/EOPNOTSUPP) cleanly without DoS
         safe_write = REPO / "iac" / "configs" / "cc-safe-write.py"
@@ -2429,7 +2473,12 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertEqual(p_reg.returncode, 0, p_reg.stderr)
             self.assertTrue((base / ".config" / "systemd" / "user" / "cc-xvfb.service").is_file())
 
-        # 1d. cc-ssh-dial.py loopback pump self-test
+        # 1d. cc-ssh-dial.py loopback pump self-test & 4-column netstat utun parser
+        dial_mod = load_mod("mac_ssh_dial_w75", REPO / "mac" / "bin" / "cc-ssh-dial.py")
+        self.assertEqual(dial_mod.parse_darwin_vpn_utun("0/1 10.64.0.1 UGSc utun7\n"), "utun7")
+        self.assertEqual(dial_mod.parse_darwin_vpn_utun("0/1 link#18 UCS utun2\n"), "utun2")
+        self.assertEqual(dial_mod.parse_darwin_vpn_utun("0/1 utun4 UScg utun4\n"), "utun4")
+        self.assertIsNone(dial_mod.parse_darwin_vpn_utun("default 10.0.0.1 UGScg en0\n"))
         p_dial = subprocess.run(
             ["python3", "-I", str(REPO / "mac" / "bin" / "cc-ssh-dial.py"), "--self-test"],
             text=True,
@@ -2438,6 +2487,60 @@ EXPECTED_SETTINGS_SHA256=""
         )
         self.assertEqual(p_dial.returncode, 0, p_dial.stderr)
         self.assertIn("CC_SSH_DIAL_SELF_TEST_OK", p_dial.stdout)
+
+        # 1e. cc-port-watcher.py multi-pane hasClaude aggregation (Claude in inactive pane 0 while active pane 1 runs bash)
+        panes_raw = "\n".join([
+            "work\t0\t1\t0\t/home/claude/proj\tbash\t5001",
+            "work\t0\t1\t1\t/home/claude/other\tbash\t5002",
+            "idle\t0\t1\t1\t/home/claude\tbash\t5003",
+        ])
+        p_names, p_details = watcher.parse_tmux_panes_output(panes_raw, lambda pid: pid == 5001)
+        self.assertEqual(p_names, ["work", "idle"])
+        self.assertTrue(p_details[0]["hasClaude"])
+        self.assertEqual(p_details[0]["cwd"], "/home/claude/proj")
+        self.assertFalse(p_details[1]["hasClaude"])
+
+        # 1f. init.zsh / init.bash default FRONTIER_WRAP_CLAUDE parity when CC_EXPECTED_IPV4 is set vs unset
+        shells_to_test = [("bash", "mac/shell/init.bash")]
+        if shutil.which("zsh"):
+            shells_to_test.append(("zsh", "mac/shell/init.zsh"))
+        for sh_name, init_rel in shells_to_test:
+            with tempfile.TemporaryDirectory() as td:
+                td_h = Path(td)
+                fbin = td_h / ".frontier" / "bin"
+                fbin.mkdir(parents=True)
+                mock_fs = fbin / "frontier-shell"
+                mock_fs.write_text("#!/bin/sh\necho REMOTE_ROUTE\n", encoding="utf-8")
+                mock_fs.chmod(0o755)
+                mock_local = td_h / ".local" / "bin"
+                mock_local.mkdir(parents=True)
+                (mock_local / "claude").write_text("#!/bin/sh\necho LOCAL_ROUTE\n", encoding="utf-8")
+                (mock_local / "claude").chmod(0o755)
+                init_p = REPO / init_rel
+                # Case 1: target.env has CC_EXPECTED_IPV4 without FRONTIER_WRAP_CLAUDE -> defaults ON (REMOTE_ROUTE)
+                (td_h / ".frontier" / "target.env").write_text("CC_EXPECTED_IPV4='203.0.113.10'\n", encoding="utf-8")
+                r_on = subprocess.run(
+                    [sh_name, "-i", "-c", f'. "{init_p}"; claude'],
+                    env={"HOME": str(td_h), "PATH": f"{mock_local}:/usr/bin:/bin"},
+                    text=True, capture_output=True, timeout=5,
+                )
+                self.assertIn("REMOTE_ROUTE", r_on.stdout)
+                # Case 2: target.env explicitly sets FRONTIER_WRAP_CLAUDE='0' -> LOCAL_ROUTE
+                (td_h / ".frontier" / "target.env").write_text("CC_EXPECTED_IPV4='203.0.113.10'\nFRONTIER_WRAP_CLAUDE='0'\n", encoding="utf-8")
+                r_off = subprocess.run(
+                    [sh_name, "-i", "-c", f'. "{init_p}"; claude'],
+                    env={"HOME": str(td_h), "PATH": f"{mock_local}:/usr/bin:/bin"},
+                    text=True, capture_output=True, timeout=5,
+                )
+                self.assertIn("LOCAL_ROUTE", r_off.stdout)
+                # Case 3: unconfigured Mac (no target.env) -> LOCAL_ROUTE
+                (td_h / ".frontier" / "target.env").unlink()
+                r_un = subprocess.run(
+                    [sh_name, "-i", "-c", f'. "{init_p}"; claude'],
+                    env={"HOME": str(td_h), "PATH": f"{mock_local}:/usr/bin:/bin"},
+                    text=True, capture_output=True, timeout=5,
+                )
+                self.assertIn("LOCAL_ROUTE", r_un.stdout)
 
         # 2. Live Unix socket test: fail-closed JSON-RPC batch/parse error + zero-spawn frontier/status + cc-cua-mcp fallback
         with tempfile.TemporaryDirectory() as td:
@@ -2517,13 +2620,16 @@ EXPECTED_SETTINGS_SHA256=""
         swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
         for needle in (
             "func formatOpenWindowTitle(",
+            "@objc func quitLocalClaudeApp()",
             "@objc func enableMacQuarantine()",
             "@objc func toggleServerRouting()",
             "@objc func openFolderInClaude()",
+            "func isServerConfigured()",
             "func localizedCountryName(",
             "func isWrapClaudeEnabled()",
             "let uiServerLock = NSLock()",
             "func hasLiveClientLease(",
+            "--keep-menubar",
         ):
             self.assertIn(needle, swift_src)
         self.assertNotIn("Остановить фоновый Claude на Mac", swift_src)

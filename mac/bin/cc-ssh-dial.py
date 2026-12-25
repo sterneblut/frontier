@@ -18,17 +18,33 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import re
+import select
 import selectors
-import signal
 import socket
 import struct
 import subprocess
 import sys
 import threading
+import time
 
 DARWIN_IP_BOUND_IF = 25
 CHUNK_SIZE = 65536
 HIGH_WATER = 262144
+UTUN_RE = re.compile(r"^utun\d+$")
+
+
+def parse_darwin_vpn_utun(netstat_output: str) -> str | None:
+    """Parse macOS `netstat -rn -f inet` (Destination Gateway Flags Netif Expire) for `0/1` utun."""
+    for line in netstat_output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "0/1":
+            if len(parts) >= 4 and UTUN_RE.match(parts[3]):
+                return parts[3]
+            for tok in parts[1:5]:
+                if UTUN_RE.match(tok):
+                    return tok
+    return None
 
 
 def detect_darwin_vpn_utun() -> str | None:
@@ -40,26 +56,35 @@ def detect_darwin_vpn_utun() -> str | None:
             ["/usr/sbin/netstat", "-rn", "-f", "inet"],
             text=True,
             stderr=subprocess.DEVNULL,
-            timeout=1.5,
+            timeout=0.8,
         )
     except Exception:
         return None
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] == "0/1" and parts[1].startswith("utun"):
-            return parts[1]
-    return None
+    return parse_darwin_vpn_utun(out)
 
 
-def _connect_ipv4(host: str, port: int, *, utun: str | None = None, timeout: float = 5.0) -> socket.socket:
+def _connect_ipv4(
+    host: str,
+    port: int,
+    *,
+    utun: str | None = None,
+    timeout: float = 2.8,
+    deadline: float | None = None,
+) -> socket.socket:
     infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
     last_err: OSError | None = None
     for family, socktype, proto, _, sockaddr in infos:
+        rem = timeout
+        if deadline is not None:
+            rem = min(rem, deadline - time.monotonic())
+            if rem <= 0.05:
+                break
         s = socket.socket(family, socktype, proto)
         try:
-            s.settimeout(timeout)
+            s.settimeout(rem)
             try:
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             except OSError:
                 pass
             if utun and sys.platform == "darwin":
@@ -79,13 +104,14 @@ def _connect_ipv4(host: str, port: int, *, utun: str | None = None, timeout: flo
 
 
 def dial(host: str, port: int) -> socket.socket:
+    total_deadline = time.monotonic() + 5.2
     utun = detect_darwin_vpn_utun()
     if utun:
         try:
-            return _connect_ipv4(host, port, utun=utun, timeout=4.0)
+            return _connect_ipv4(host, port, utun=utun, timeout=2.2, deadline=total_deadline - 1.5)
         except OSError:
             pass
-    return _connect_ipv4(host, port, utun=None, timeout=6.0)
+    return _connect_ipv4(host, port, utun=None, timeout=2.8, deadline=total_deadline)
 
 
 def pump(sock: socket.socket) -> int:
@@ -104,6 +130,13 @@ def pump(sock: socket.socket) -> int:
     in_eof = False
     sock_eof = False
     sock_shut_wr = False
+    half_closed_since: float | None = None
+    out_poll = select.poll() if hasattr(select, "poll") else None
+    if out_poll is not None:
+        try:
+            out_poll.register(out_fd, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+        except OSError:
+            out_poll = None
 
     def sync_reg() -> None:
         for obj in (in_fd, out_fd, sock):
@@ -127,11 +160,20 @@ def pump(sock: socket.socket) -> int:
         while True:
             if in_eof and not to_sock and not sock_shut_wr:
                 sock_shut_wr = True
+                half_closed_since = time.monotonic()
                 try:
                     sock.shutdown(socket.SHUT_WR)
                 except OSError:
                     pass
             if sock_eof and not to_out:
+                return 0
+            if out_poll is not None and not to_out:
+                try:
+                    if out_poll.poll(0):
+                        return 0
+                except OSError:
+                    return 0
+            if half_closed_since is not None and not to_out and (time.monotonic() - half_closed_since) > 8.0:
                 return 0
             sync_reg()
             if not sel.get_map():
@@ -164,6 +206,8 @@ def pump(sock: socket.socket) -> int:
                             sock_eof = True
                         elif data:
                             to_out.extend(data)
+                            if half_closed_since is not None:
+                                half_closed_since = time.monotonic()
                     if (mask & selectors.EVENT_WRITE) and to_sock:
                         try:
                             n = sock.send(to_sock)
@@ -231,8 +275,11 @@ def self_test() -> int:
 
 
 def main() -> int:
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    # Keep Python's default SIG_IGN for SIGPIPE so broken pipes raise BrokenPipeError cleanly
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        assert parse_darwin_vpn_utun("0/1 10.64.0.1 UGSc utun7\n") == "utun7"
+        assert parse_darwin_vpn_utun("0/1 link#18 UCS utun2\n") == "utun2"
+        assert parse_darwin_vpn_utun("0/1 utun4 UScg utun4\n") == "utun4"
         return self_test()
     if len(sys.argv) != 3:
         sys.stderr.write("Usage: cc-ssh-dial.py <host> <port>\n")

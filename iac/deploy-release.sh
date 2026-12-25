@@ -107,9 +107,13 @@ if ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
       DIAL_PY="$REPO_ROOT/mac/bin/cc-ssh-dial.py"
     fi
   fi
-  if [[ -n "$DIAL_PY" ]] && ssh "${SSH_OPTS[@]}" -o "ProxyCommand=/usr/bin/python3 -I \"${DIAL_PY}\" %h %p" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
+  DIAL_PY_PROXY=""
+  if [[ -n "$DIAL_PY" ]]; then
+    DIAL_PY_PROXY="$(/usr/bin/python3 -I -c 'import shlex,sys; print(shlex.quote(sys.argv[1]).replace("%", "%%"))' "$DIAL_PY")"
+  fi
+  if [[ -n "$DIAL_PY_PROXY" ]] && ssh "${SSH_OPTS[@]}" -o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
     echo "=== [Deploy] Direct :22 unreachable; dialing admin SSH via cc-ssh-dial.py (active VPN utun) ==="
-    SSH_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I \"${DIAL_PY}\" %h %p")
+    SSH_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p")
   else
     WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
     if [[ "$WARM_ALIAS" =~ ^[A-Za-z0-9_.-]+$ ]] && ssh -o BatchMode=yes -O check -- "$WARM_ALIAS" >/dev/null 2>&1; then

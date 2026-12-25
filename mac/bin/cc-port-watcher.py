@@ -237,25 +237,77 @@ tmux_sessions = []
 tmux_details = []
 tmux_clients = 0
 try:
-    r = subprocess.run(
-        ["tmux", "list-sessions", "-F", "#{session_name}\t#{session_attached}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_pid}"],
+    rp = subprocess.run(
+        ["tmux", "list-panes", "-a", "-F", "#{session_name}\t#{session_attached}\t#{window_active}\t#{pane_active}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_pid}"],
         capture_output=True, text=True, timeout=2,
     )
-    if r.returncode == 0:
-        for line in r.stdout.splitlines():
+    if rp.returncode == 0 and rp.stdout.strip():
+        by_sess = {}
+        order = []
+        for line in rp.stdout.splitlines():
             if not line.strip():
                 continue
             cols = line.split("\t")
             sname = cols[0].strip()
             if not sname:
                 continue
-            tmux_sessions.append(sname)
             att = int(cols[1]) if len(cols) > 1 and cols[1].isdigit() else 0
-            cwd = cols[2].strip() if len(cols) > 2 else ""
-            cmd = cols[3].strip() if len(cols) > 3 else ""
-            pane_pid = int(cols[4]) if len(cols) > 4 and cols[4].isdigit() else 0
-            has_claude = (cmd in ("claude", "claude-real")) or has_claude_descendant(pane_pid)
-            tmux_details.append({"name": sname, "attached": att, "cwd": cwd, "command": cmd, "hasClaude": has_claude})
+            w_act = cols[2].strip() == "1" if len(cols) > 2 else False
+            p_act = cols[3].strip() == "1" if len(cols) > 3 else False
+            cwd = cols[4].strip() if len(cols) > 4 else ""
+            cmd = cols[5].strip() if len(cols) > 5 else ""
+            pane_pid = int(cols[6]) if len(cols) > 6 and cols[6].isdigit() else 0
+            pane_has_claude = (cmd in ("claude", "claude-real")) or has_claude_descendant(pane_pid)
+            if sname not in by_sess:
+                order.append(sname)
+                by_sess[sname] = {
+                    "name": sname,
+                    "attached": att,
+                    "cwd": cwd,
+                    "command": cmd,
+                    "hasClaude": pane_has_claude,
+                    "_prio": (2 if (w_act and p_act) else (1 if w_act else 0)),
+                    "_claudePrio": (2 if (pane_has_claude and w_act and p_act) else (1 if pane_has_claude else 0)),
+                }
+            else:
+                cur = by_sess[sname]
+                cur["attached"] = max(cur["attached"], att)
+                c_prio = 2 if (pane_has_claude and w_act and p_act) else (1 if pane_has_claude else 0)
+                a_prio = 2 if (w_act and p_act) else (1 if w_act else 0)
+                if pane_has_claude:
+                    cur["hasClaude"] = True
+                    if c_prio > cur["_claudePrio"]:
+                        cur["_claudePrio"] = c_prio
+                        cur["cwd"] = cwd
+                        cur["command"] = cmd
+                elif cur["_claudePrio"] == 0 and a_prio > cur["_prio"]:
+                    cur["_prio"] = a_prio
+                    cur["cwd"] = cwd
+                    cur["command"] = cmd
+        for sname in order:
+            tmux_sessions.append(sname)
+            d = by_sess[sname]
+            tmux_details.append({"name": d["name"], "attached": d["attached"], "cwd": d["cwd"], "command": d["command"], "hasClaude": d["hasClaude"]})
+    else:
+        r = subprocess.run(
+            ["tmux", "list-sessions", "-F", "#{session_name}\t#{session_attached}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_pid}"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                if not line.strip():
+                    continue
+                cols = line.split("\t")
+                sname = cols[0].strip()
+                if not sname:
+                    continue
+                tmux_sessions.append(sname)
+                att = int(cols[1]) if len(cols) > 1 and cols[1].isdigit() else 0
+                cwd = cols[2].strip() if len(cols) > 2 else ""
+                cmd = cols[3].strip() if len(cols) > 3 else ""
+                pane_pid = int(cols[4]) if len(cols) > 4 and cols[4].isdigit() else 0
+                has_claude = (cmd in ("claude", "claude-real")) or has_claude_descendant(pane_pid)
+                tmux_details.append({"name": sname, "attached": att, "cwd": cwd, "command": cmd, "hasClaude": has_claude})
     rc = subprocess.run(["tmux", "list-clients", "-F", "#{client_tty}"], capture_output=True, text=True, timeout=2)
     if rc.returncode == 0:
         tmux_clients = len([c for c in rc.stdout.splitlines() if c.strip()])
@@ -542,19 +594,107 @@ def local_mutagen_status() -> str:
         return "Stopped"
 
 
+def parse_tmux_panes_output(raw: str, has_claude_fn) -> tuple[list[str], list[dict]]:
+    """Aggregate `tmux list-panes -a` lines into per-session summaries preserving multi-pane hasClaude."""
+    by_sess: dict[str, dict] = {}
+    order: list[str] = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        cols = line.split("\t")
+        sname = cols[0].strip()
+        if not sname:
+            continue
+        att = int(cols[1]) if len(cols) > 1 and cols[1].isdigit() else 0
+        w_act = cols[2].strip() == "1" if len(cols) > 2 else False
+        p_act = cols[3].strip() == "1" if len(cols) > 3 else False
+        cwd = cols[4].strip() if len(cols) > 4 else ""
+        cmd = cols[5].strip() if len(cols) > 5 else ""
+        pane_pid = int(cols[6]) if len(cols) > 6 and cols[6].isdigit() else 0
+        pane_has_claude = (cmd in ("claude", "claude-real")) or bool(has_claude_fn(pane_pid))
+        if sname not in by_sess:
+            order.append(sname)
+            by_sess[sname] = {
+                "name": sname,
+                "attached": att,
+                "cwd": cwd,
+                "command": cmd,
+                "hasClaude": pane_has_claude,
+                "_prio": (2 if (w_act and p_act) else (1 if w_act else 0)),
+                "_claudePrio": (2 if (pane_has_claude and w_act and p_act) else (1 if pane_has_claude else 0)),
+            }
+        else:
+            cur = by_sess[sname]
+            cur["attached"] = max(cur["attached"], att)
+            c_prio = 2 if (pane_has_claude and w_act and p_act) else (1 if pane_has_claude else 0)
+            a_prio = 2 if (w_act and p_act) else (1 if w_act else 0)
+            if pane_has_claude:
+                cur["hasClaude"] = True
+                if c_prio > cur["_claudePrio"]:
+                    cur["_claudePrio"] = c_prio
+                    cur["cwd"] = cwd
+                    cur["command"] = cmd
+            elif cur["_claudePrio"] == 0 and a_prio > cur["_prio"]:
+                cur["_prio"] = a_prio
+                cur["cwd"] = cwd
+                cur["command"] = cmd
+    details = [
+        {
+            "name": by_sess[s]["name"],
+            "attached": by_sess[s]["attached"],
+            "cwd": by_sess[s]["cwd"],
+            "command": by_sess[s]["command"],
+            "hasClaude": by_sess[s]["hasClaude"],
+        }
+        for s in order
+    ]
+    return order, details
+
+
+def _detect_darwin_vpn_utun() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.check_output(
+            ["/usr/sbin/netstat", "-rn", "-f", "inet"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.8,
+        )
+    except Exception:
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "0/1":
+            if len(parts) >= 4 and re.fullmatch(r"utun\d+", parts[3]):
+                return parts[3]
+            for tok in parts[1:5]:
+                if re.fullmatch(r"utun\d+", tok):
+                    return tok
+    return None
+
+
 def measure_network_rtt_ms(target_ip: str) -> int | None:
-    """Measure real network ICMP RTT without sshd [preauth] noise or remote Python startup skew."""
+    """Measure real network ICMP RTT along the active VPN utun (when split-VPN is active) or default path."""
     if not target_ip or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", target_ip):
         return None
-    ping_cmd = ["/sbin/ping", "-c", "1", "-t", "2", target_ip] if sys.platform == "darwin" else ["ping", "-4", "-c", "1", "-W", "2", target_ip]
-    try:
-        r = subprocess.run(ping_cmd, capture_output=True, text=True, timeout=2.5)
-        if r.returncode == 0:
-            m = re.search(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", r.stdout)
-            if m:
-                return max(1, int(round(float(m.group(1)))))
-    except Exception:
-        pass
+    cmds: list[list[str]] = []
+    if sys.platform == "darwin":
+        utun = _detect_darwin_vpn_utun()
+        if utun:
+            cmds.append(["/sbin/ping", "-c", "1", "-t", "2", "-b", utun, target_ip])
+        cmds.append(["/sbin/ping", "-c", "1", "-t", "2", target_ip])
+    else:
+        cmds.append(["ping", "-4", "-c", "1", "-W", "2", target_ip])
+    for ping_cmd in cmds:
+        try:
+            r = subprocess.run(ping_cmd, capture_output=True, text=True, timeout=2.5)
+            if r.returncode == 0:
+                m = re.search(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", r.stdout)
+                if m:
+                    return max(1, int(round(float(m.group(1)))))
+        except Exception:
+            continue
     return None
 
 

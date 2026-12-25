@@ -37,9 +37,14 @@ case "$-" in
       fi
       local wrap="0"
       if [[ -r "$HOME/.frontier/target.env" ]]; then
-        wrap=$(awk -F= '/^FRONTIER_WRAP_CLAUDE=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print v; exit}' "$HOME/.frontier/target.env" 2>/dev/null)
+        local has_ip
+        has_ip=$(awk -F= '/^CC_EXPECTED_IPV4=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print v; exit}' "$HOME/.frontier/target.env" 2>/dev/null)
+        if [[ -n "$has_ip" ]]; then
+          wrap=$(awk -F= '/^FRONTIER_WRAP_CLAUDE=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print tolower(v); exit}' "$HOME/.frontier/target.env" 2>/dev/null)
+          [[ -z "$wrap" ]] && wrap="1"
+        fi
       fi
-      if [[ "$wrap" == "1" || "$wrap" == "on" || "$wrap" == "true" ]]; then
+      if [[ "$wrap" != "0" && "$wrap" != "off" && "$wrap" != "false" && "$wrap" != "no" ]]; then
         if [[ ! -x "$HOME/.frontier/bin/frontier-shell" ]]; then
           echo "Frontier is not connected yet. Run: frontier connect <vps_ip> (or FRONTIER_LOCAL=1 claude)" >&2
           return 1
