@@ -48,7 +48,7 @@ jobs:
             iac/*.sh iac/configs/*.sh \
             linux/setup-linux-client.sh \
             mac/setup-mac.sh mac/app/build-apps.sh mac/shell/init.bash \
-            mac/bin/frontier-shell mac/bin/cc-auth-browser mac/bin/cc-dictate mac/bin/cc-smart-paste mac/bin/cc-mac-quarantine.sh \
+            mac/bin/claude-shim mac/bin/frontier-shell mac/bin/cc-auth-browser mac/bin/cc-dictate mac/bin/cc-smart-paste mac/bin/cc-mac-quarantine.sh \
             mac/bin/cc-push-clip-image mac/bin/cc-push-drop-file \
             vps/bin/pbpaste vps/bin/cc-visual-inspect vps/bin/cc-e2e-audit vps/bin/cc-whisper \
             tests/verify_live_vps.sh
@@ -73,9 +73,10 @@ jobs:
 
       - name: Python syntax & unit/security/race/hooks tests
         run: |
-          python3 -m py_compile mac/bin/cc-ssh-dial.py mac/bin/cc-mac-bridge.py mac/bin/cc-cua-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py mac/bin/cc-mlx-whisperd.py iac/configs/cc-safe-write.py vps/bin/cc-cua-mcp vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py tests/contracts/run_hurl_contracts.py tests/check_repo_hygiene.py
+          python3 -m py_compile mac/bin/cc-ssh-dial.py mac/bin/cc-mac-bridge.py mac/bin/cc-cua-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py mac/bin/cc-mlx-whisperd.py iac/configs/cc-safe-write.py vps/bin/cc-cua-mcp vps/bin/cc-x11-clip-sync.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py tests/contracts/run_hurl_contracts.py tests/check_repo_hygiene.py
           python3 mac/bin/cc-ssh-dial.py --self-test
           python3 mac/bin/cc-cua-bridge.py --self-test
+          python3 vps/bin/cc-x11-clip-sync.py --self-test
           python3 tests/test_stop_race.py
           python3 tests/test_hygiene_and_bridge.py
           python3 vps-stack/owner-mechanisms/tests/test_hooks.py
@@ -102,6 +103,8 @@ jobs:
           test -f "$TMP_HOME/.frontier/target.env"
           test -f "$TMP_HOME/.frontier/shell/init.bash"
           test -f "$TMP_HOME/.frontier/shell/init.zsh"
+          test -x "$TMP_HOME/.frontier/bin/claude"
+          test ! -e "$TMP_HOME/.local/bin/claude"
           test ! -e "$TMP_HOME/.local/bin/cc"
           test ! -e "$TMP_HOME/.frontier/bin/cc"
           grep -q "# >>> frontier >>>" "$TMP_HOME/.bashrc"

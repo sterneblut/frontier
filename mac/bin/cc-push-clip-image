@@ -49,13 +49,18 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" '
   CLIP_DIR="/run/user/$(id -u)/cc-clip"
   mkdir -p "$CLIP_DIR" && chmod 700 "$CLIP_DIR"
   TMP_REMOTE="$CLIP_DIR/.latest.png.$$"
+  TOKEN="$$-$(date +%s%N 2>/dev/null || date +%s)"
   cat > "$TMP_REMOTE"
   chmod 600 "$TMP_REMOTE"
   mv -f "$TMP_REMOTE" "$CLIP_DIR/latest.png"
+  printf "%s\n" "$TOKEN" > "$CLIP_DIR/.token"
+  chmod 600 "$CLIP_DIR/.token"
   pkill -u "$(id -u)" -x xclip 2>/dev/null || true
   DISPLAY=:99 setsid -f xclip -selection clipboard -t image/png -i "$CLIP_DIR/latest.png" </dev/null >/dev/null 2>&1
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
     if DISPLAY=:99 xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -q "image/png"; then
+      # Token-guarded 45s TTL reaper so stale screenshots never linger and attach hours later on Ctrl+V
+      setsid -f bash -c "sleep 45; if [ \"\$(cat \"$CLIP_DIR/.token\" 2>/dev/null || true)\" = \"$TOKEN\" ]; then pkill -u \"\$(id -u)\" -x xclip 2>/dev/null || true; rm -f \"$CLIP_DIR/latest.png\" 2>/dev/null || true; fi" </dev/null >/dev/null 2>&1
       exit 0
     fi
     sleep 0.02

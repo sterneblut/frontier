@@ -219,6 +219,7 @@ install -m 755 "$REL_DIR/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-ins
 install -m 755 "$REL_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$REL_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 [[ -f "$REL_DIR/vps/bin/cc-cua-mcp" ]] && install -m 755 "$REL_DIR/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
+[[ -f "$REL_DIR/vps/bin/cc-x11-clip-sync.py" ]] && install -m 755 "$REL_DIR/vps/bin/cc-x11-clip-sync.py" /usr/local/bin/cc-x11-clip-sync
 install -m 755 "$REL_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 [[ -f "$REL_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$REL_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
 [[ -f "$REL_DIR/iac/configs/cc-safe-write.py" ]] && install -m 755 -o root -g root "$REL_DIR/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
@@ -274,6 +275,26 @@ fi
 if [[ -f "$REL_DIR/iac/configs/cc-openbox.service" ]]; then
   /usr/bin/python3 -I "$SAFE_WRITE_BIN" "$REL_DIR/iac/configs/cc-openbox.service" /home/claude ".config/systemd/user/cc-openbox.service" 644 claude:claude --dir-uid-gid claude:claude
 fi
+if [[ -f "$REL_DIR/iac/configs/cc-x11-clip-sync.service" ]]; then
+  /usr/bin/python3 -I "$SAFE_WRITE_BIN" "$REL_DIR/iac/configs/cc-x11-clip-sync.service" /home/claude ".config/systemd/user/cc-x11-clip-sync.service" 644 claude:claude --dir-uid-gid claude:claude
+fi
+if [[ -f "$REL_DIR/iac/configs/tmux.conf" ]]; then
+  _T_TZ="UTC"
+  _T_LOC="VPS"
+  if [[ -r /etc/cc-hygiene/config.env ]]; then
+    _T_TZ=$(awk -F= '/^EXPECTED_TZ=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
+    _T_LOC=$(awk -F= '/^EXPECTED_CF_LOC=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
+    _T_TZ="${_T_TZ:-UTC}"
+    _T_LOC="${_T_LOC:-VPS}"
+  fi
+  sed \
+    -e "s|__CLAUDE_UID__|${CLAUDE_UID}|g" \
+    -e "s|__EXPECTED_CF_LOC__|${_T_LOC}|g" \
+    -e "s|__EXPECTED_TZ__|${_T_TZ}|g" \
+    "$REL_DIR/iac/configs/tmux.conf" > "$STAGE_DIR/tmux.conf"
+  /usr/bin/python3 -I "$SAFE_WRITE_BIN" "$STAGE_DIR/tmux.conf" /home/claude ".tmux.conf" 644 claude:claude --dir-uid-gid claude:claude
+  sudo -u claude tmux set-environment -g BROWSER "/usr/local/bin/xdg-open" 2>/dev/null || true
+fi
 sudo -u claude -H python3 -I - <<'WANTS_PY'
 import os
 from pathlib import Path
@@ -285,7 +306,7 @@ if wants.is_symlink() or (wants.exists() and not wants.is_dir()):
     except OSError:
         pass
 wants.mkdir(parents=True, exist_ok=True)
-for unit in ("cc-xvfb.service", "cc-openbox.service"):
+for unit in ("cc-xvfb.service", "cc-openbox.service", "cc-x11-clip-sync.service"):
     src = base / unit
     dst = wants / unit
     if src.is_file() and not src.is_symlink():
@@ -295,7 +316,10 @@ for unit in ("cc-xvfb.service", "cc-openbox.service"):
             os.symlink(str(src), str(dst))
 WANTS_PY
 sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload 2>/dev/null || true
-sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now cc-xvfb.service cc-openbox.service 2>/dev/null || true
+sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now cc-xvfb.service cc-openbox.service cc-x11-clip-sync.service 2>/dev/null || true
+if [[ -f "$REL_DIR/vps/bin/cc-x11-clip-sync.py" ]]; then
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user restart cc-x11-clip-sync.service 2>/dev/null || true
+fi
 # Upgrade running Xvfb resolution to 2560x1440x24 if still on old 1280x720x24
 if pgrep -u claude -a Xvfb 2>/dev/null | grep -q '1280x720x24'; then
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user restart cc-xvfb.service cc-openbox.service 2>/dev/null || true
@@ -322,6 +346,7 @@ if not isinstance(mcps, dict):
     data["mcpServers"] = mcps
 mcps["cua-driver"] = {"type": "stdio", "command": "/usr/local/bin/cc-cua-mcp", "args": ["--target", "auto"]}
 mcps["cua-linux"] = {"type": "stdio", "command": "/usr/local/bin/cc-cua-mcp", "args": ["--target", "vps"]}
+data.setdefault("theme", "dark")
 fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".claude.json.")
 try:
     os.fchmod(fd, 0o600)
@@ -375,9 +400,19 @@ if [[ -f "$REL_DIR/iac/configs/sapfir-architect.service" ]]; then
     "$REL_DIR/iac/configs/sapfir-architect.service" > /etc/systemd/system/sapfir-architect.service
   chmod 644 /etc/systemd/system/sapfir-architect.service
 fi
+SSH_PORT_443=1
+if ss -H -tlnp 'sport = :443' 2>/dev/null | grep -vqE 'sshd|systemd'; then
+  SSH_PORT_443=0
+fi
 if [[ -f "$REL_DIR/iac/configs/ssh-socket-ipv4.conf" ]]; then
   install -d -m 755 /etc/systemd/system/ssh.socket.d
-  install -m 644 "$REL_DIR/iac/configs/ssh-socket-ipv4.conf" /etc/systemd/system/ssh.socket.d/99-ipv4-only.conf
+  rm -f /etc/systemd/system/ssh.socket.d/99-ipv4-only.conf
+  if (( SSH_PORT_443 == 1 )); then
+    install -m 644 "$REL_DIR/iac/configs/ssh-socket-ipv4.conf" /etc/systemd/system/ssh.socket.d/zz-frontier-ipv4.conf
+  else
+    printf '[Socket]\nListenStream=\nListenStream=0.0.0.0:22\n' > /etc/systemd/system/ssh.socket.d/zz-frontier-ipv4.conf
+    chmod 644 /etc/systemd/system/ssh.socket.d/zz-frontier-ipv4.conf
+  fi
 fi
 systemctl daemon-reload
 systemctl reenable cc-ipv6-lock.service >/dev/null 2>&1 || true
@@ -439,11 +474,24 @@ if [[ -f "$REL_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
   if [[ -f /etc/ssh/sshd_config.d/00-frontier.conf ]]; then
     cp -p /etc/ssh/sshd_config.d/00-frontier.conf "$STAGE_DIR/00-frontier.conf.prev"
   fi
-  sed \
-    -e "s|__ADMIN_USER__|${ADMIN_USER}|g" \
-    -e "s|__PERMIT_ROOT_LOGIN__|${PERMIT_ROOT}|g" \
-    -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
-    "$REL_DIR/iac/configs/sshd-00-frontier.conf" > "$STAGE_DIR/00-frontier.conf.new"
+  SSH_PENALTIES=""
+  if sshd -t -o "PerSourcePenalties=no" >/dev/null 2>&1; then
+    SSH_PENALTIES="PerSourcePenalties no"
+  fi
+  python3 - "$REL_DIR/iac/configs/sshd-00-frontier.conf" "$STAGE_DIR/00-frontier.conf.new" "$ADMIN_USER" "$PERMIT_ROOT" "$CUR_TZ" "$SSH_PORT_443" "$SSH_PENALTIES" <<'PY'
+import sys
+src, dst, admin, permit, tz, p443, penalties = sys.argv[1:8]
+ports_blk = "Port 22\nPort 443" if p443 == "1" else "Port 22"
+txt = open(src, encoding="utf-8").read()
+txt = (
+    txt.replace("__SSH_PORTS__", ports_blk)
+       .replace("__SSH_PENALTIES__", penalties)
+       .replace("__ADMIN_USER__", admin)
+       .replace("__PERMIT_ROOT_LOGIN__", permit)
+       .replace("__EXPECTED_TZ__", tz)
+)
+open(dst, "w", encoding="utf-8").write(txt)
+PY
   install -m 644 "$STAGE_DIR/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
   rm -f /etc/ssh/sshd_config.d/99-frontier.conf
   for login_log in /var/log/wtmp /var/log/btmp /var/log/lastlog /run/utmp; do
@@ -458,6 +506,7 @@ if [[ -f "$REL_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
     fi
     exit 1
   fi
+  systemctl daemon-reload
   if systemctl is-active --quiet ssh.socket; then
     systemctl restart ssh.socket
   fi

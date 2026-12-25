@@ -167,8 +167,8 @@ fi
 verify_socks() {
   local port="$1"
   local trace
-  trace=$(curl -fsS --max-time 3 --socks5-hostname "127.0.0.1:${port}" https://api.anthropic.com/cdn-cgi/trace 2>/dev/null \
-    || curl -fsS --max-time 3 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null \
+  trace=$(curl -fsS --max-time 12 --socks5-hostname "127.0.0.1:${port}" https://api.anthropic.com/cdn-cgi/trace 2>/dev/null \
+    || curl -fsS --max-time 12 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null \
     || true)
   if [[ -z "$trace" ]]; then
     echo "FAIL-CLOSED: SOCKS5 127.0.0.1:${port} is unreachable (tunnel down). Refusing to launch browser." >&2
@@ -700,6 +700,38 @@ try:
         target_url,
     ]
     subprocess.Popen(phase2_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    # On macOS, spawning Chrome from a background LaunchAgent (mac-bridge during `frontier login` / `xdg-open`)
+    # can open the isolated window behind Terminal. Bring that exact isolated Chrome PID to front with zero TCC.
+    if platform.system() == "Darwin":
+        pb_bin = None
+        for cand in (
+            Path.home() / ".frontier" / "bin" / "cc-pasteboard",
+            Path.home() / ".local" / "bin" / "cc-pasteboard",
+        ):
+            if cand.is_file() and os.access(str(cand), os.X_OK):
+                pb_bin = str(cand)
+                break
+        if pb_bin:
+            lock_sym = prof / "SingletonLock"
+            act_deadline = time.monotonic() + 1.5
+            while time.monotonic() < act_deadline:
+                if lock_sym.is_symlink():
+                    try:
+                        target = os.readlink(lock_sym)
+                        m_pid = re.search(r"-(\d+)$", target)
+                        if m_pid:
+                            time.sleep(0.15)
+                            subprocess.run(
+                                [pb_bin, "--mode", "activate-pid", "--pid", m_pid.group(1)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=2.0,
+                            )
+                            break
+                    except Exception:
+                        break
+                time.sleep(0.05)
 finally:
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)

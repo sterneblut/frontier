@@ -17,5 +17,8 @@
 [pull]
 	ff = only
 
+[url "git@github.com:"]
+	pushInsteadOf = https://github.com/
+
 [include]
 	path = ~/.gitconfig.local

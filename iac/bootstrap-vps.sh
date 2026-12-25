@@ -340,21 +340,54 @@ done
 shopt -u nullglob
 PERMIT_ROOT="no"
 [[ "$ADMIN_USER" == "root" ]] && PERMIT_ROOT="prohibit-password"
-sed \
-  -e "s|__ADMIN_USER__|${ADMIN_USER}|g" \
-  -e "s|__PERMIT_ROOT_LOGIN__|${PERMIT_ROOT}|g" \
-  -e "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" \
-  "$STAGE/iac/configs/sshd-00-frontier.conf" > /etc/ssh/sshd_config.d/00-frontier.conf
-chmod 644 /etc/ssh/sshd_config.d/00-frontier.conf
-rm -f /etc/ssh/sshd_config.d/99-frontier.conf
-install -m 644 "$STAGE/iac/configs/ssh-socket-ipv4.conf" /etc/systemd/system/ssh.socket.d/99-ipv4-only.conf
+SSH_PORT_443=1
+if ss -H -tlnp 'sport = :443' 2>/dev/null | grep -vqE 'sshd|systemd'; then
+  SSH_PORT_443=0
+fi
+SSH_PENALTIES=""
+if sshd -t -o "PerSourcePenalties=no" >/dev/null 2>&1; then
+  SSH_PENALTIES="PerSourcePenalties no"
+fi
+if [[ -f /etc/ssh/sshd_config.d/00-frontier.conf ]]; then
+  cp -a /etc/ssh/sshd_config.d/00-frontier.conf "$TOOL_TMP/00-frontier.conf.prev"
+fi
+python3 - "$STAGE/iac/configs/sshd-00-frontier.conf" "$TOOL_TMP/00-frontier.conf.new" "$ADMIN_USER" "$PERMIT_ROOT" "$EXPECTED_TZ" "$SSH_PORT_443" "$SSH_PENALTIES" <<'PY'
+import sys
+src, dst, admin, permit, tz, p443, penalties = sys.argv[1:8]
+ports_blk = "Port 22\nPort 443" if p443 == "1" else "Port 22"
+txt = open(src, encoding="utf-8").read()
+txt = (
+    txt.replace("__SSH_PORTS__", ports_blk)
+       .replace("__SSH_PENALTIES__", penalties)
+       .replace("__ADMIN_USER__", admin)
+       .replace("__PERMIT_ROOT_LOGIN__", permit)
+       .replace("__EXPECTED_TZ__", tz)
+)
+open(dst, "w", encoding="utf-8").write(txt)
+PY
+install -m 644 "$TOOL_TMP/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
+rm -f /etc/ssh/sshd_config.d/99-frontier.conf /etc/systemd/system/ssh.socket.d/99-ipv4-only.conf
+install -d -m 755 /etc/systemd/system/ssh.socket.d
+if (( SSH_PORT_443 == 1 )); then
+  install -m 644 "$STAGE/iac/configs/ssh-socket-ipv4.conf" /etc/systemd/system/ssh.socket.d/zz-frontier-ipv4.conf
+else
+  printf '[Socket]\nListenStream=\nListenStream=0.0.0.0:22\n' > /etc/systemd/system/ssh.socket.d/zz-frontier-ipv4.conf
+  chmod 644 /etc/systemd/system/ssh.socket.d/zz-frontier-ipv4.conf
+fi
 for login_log in /var/log/wtmp /var/log/btmp /var/log/lastlog /run/utmp; do
   if [[ -f "$login_log" ]]; then
     chown root:utmp "$login_log" 2>/dev/null || true
     chmod 640 "$login_log" 2>/dev/null || true
   fi
 done
-sshd -t
+if ! sshd -t; then
+  if [[ -f "$TOOL_TMP/00-frontier.conf.prev" ]]; then
+    cp -a "$TOOL_TMP/00-frontier.conf.prev" /etc/ssh/sshd_config.d/00-frontier.conf
+  else
+    rm -f /etc/ssh/sshd_config.d/00-frontier.conf
+  fi
+  exit 1
+fi
 systemctl daemon-reload
 if systemctl is-active --quiet ssh.socket; then
   systemctl restart ssh.socket
@@ -660,6 +693,7 @@ install -m 755 "$STAGE/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-inspe
 install -m 755 "$STAGE/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$STAGE/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 install -m 755 "$STAGE/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
+[[ -f "$STAGE/vps/bin/cc-x11-clip-sync.py" ]] && install -m 755 "$STAGE/vps/bin/cc-x11-clip-sync.py" /usr/local/bin/cc-x11-clip-sync
 rm -f /etc/tmpfiles.d/frontier-inbox.conf
 if [[ ! -L /home/claude && ! -L /home/claude/.config && -d /home/claude/.config && "$(stat -c %u /home/claude/.config 2>/dev/null || echo 1)" == "0" ]]; then
   chown -R --no-dereference claude:claude /home/claude/.config
@@ -770,6 +804,7 @@ if not isinstance(mcps, dict):
     data["mcpServers"] = mcps
 mcps["cua-driver"] = {"type": "stdio", "command": "/usr/local/bin/cc-cua-mcp", "args": ["--target", "auto"]}
 mcps["cua-linux"] = {"type": "stdio", "command": "/usr/local/bin/cc-cua-mcp", "args": ["--target", "vps"]}
+data.setdefault("theme", "dark")
 fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".claude.json.")
 try:
     os.fchmod(fd, 0o600)
@@ -897,9 +932,19 @@ cat > "$HOME/.config/systemd/user/cc-openbox.service"
 chmod 644 "$HOME/.config/systemd/user/cc-openbox.service"
 ln -sf "$HOME/.config/systemd/user/cc-openbox.service" "$HOME/.config/systemd/user/default.target.wants/cc-openbox.service"
 ' < "$STAGE/iac/configs/cc-openbox.service"
+if [[ -f "$STAGE/iac/configs/cc-x11-clip-sync.service" ]]; then
+  sudo -u claude -H bash -lc '
+set -euo pipefail
+mkdir -p "$HOME/.config/systemd/user/default.target.wants"
+rm -f "$HOME/.config/systemd/user/cc-x11-clip-sync.service"
+cat > "$HOME/.config/systemd/user/cc-x11-clip-sync.service"
+chmod 644 "$HOME/.config/systemd/user/cc-x11-clip-sync.service"
+ln -sf "$HOME/.config/systemd/user/cc-x11-clip-sync.service" "$HOME/.config/systemd/user/default.target.wants/cc-x11-clip-sync.service"
+' < "$STAGE/iac/configs/cc-x11-clip-sync.service"
+fi
 systemctl start "user@${CLAUDE_UID}.service" || true
 sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload || true
-sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now cc-xvfb.service cc-openbox.service || true
+sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now cc-xvfb.service cc-openbox.service cc-x11-clip-sync.service || true
 sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now systemd-tmpfiles-clean.timer 2>/dev/null || true
 
 install -m 644 "$STAGE/iac/configs/cc-hygiene-monitor.service" /etc/systemd/system/cc-hygiene-monitor.service

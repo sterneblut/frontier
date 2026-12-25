@@ -111,12 +111,12 @@ var outPath = ""
 var i = 1
 while i < args.count {
     if args[i] == "-h" || args[i] == "--help" {
-        print("Usage: cc-pasteboard --mode [inspect|export-png|smart-paste] [--out path]")
+        print("Usage: cc-pasteboard --mode [inspect|export-png|smart-paste|activate-pid] [--out path|--pid pid]")
         exit(0)
     } else if args[i] == "--mode", i + 1 < args.count {
         mode = args[i + 1]
         i += 2
-    } else if args[i] == "--out", i + 1 < args.count {
+    } else if (args[i] == "--out" || args[i] == "--pid"), i + 1 < args.count {
         outPath = args[i + 1]
         i += 2
     } else {
@@ -127,6 +127,18 @@ while i < args.count {
 let pb = NSPasteboard.general
 
 switch mode {
+case "activate-pid":
+    if let pid = Int32(outPath), pid > 0, let targetApp = NSRunningApplication(processIdentifier: pid) {
+        let ok: Bool
+        if #available(macOS 14.0, *) {
+            ok = targetApp.activate(options: [.activateAllWindows])
+        } else {
+            ok = targetApp.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        }
+        exit(ok ? 0 : 1)
+    }
+    exit(1)
+
 case "inspect":
     if isConcealedOrTransient(pb) {
         print("{\"kind\":\"concealed\"}")
@@ -203,11 +215,13 @@ case "smart-paste":
                 exit(0)
             }
         }
+        print("IMAGE_FAILED")
+        exit(0)
     }
 
     print("TEXT")
 
 default:
-    fputs("Usage: cc-pasteboard --mode [inspect|export-png|smart-paste] [--out path]\n", stderr)
+    fputs("Usage: cc-pasteboard --mode [inspect|export-png|smart-paste|activate-pid] [--out path|--pid pid]\n", stderr)
     exit(2)
 }

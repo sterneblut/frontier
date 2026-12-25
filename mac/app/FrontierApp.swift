@@ -609,6 +609,44 @@ func isValidSessionName(_ name: String) -> Bool {
     return true
 }
 
+func extractVpsSessionFromTitle(_ title: String) -> String? {
+    guard let startRange = title.range(of: "[VPS"),
+          let closeBracket = title[startRange.upperBound...].firstIndex(of: "]") else {
+        return nil
+    }
+    let after = title[title.index(after: closeBracket)...].trimmingCharacters(in: .whitespaces)
+    guard !after.isEmpty else { return nil }
+    var tok = ""
+    for sc in after.unicodeScalars {
+        let v = sc.value
+        let ok = (v >= 0x30 && v <= 0x39)
+            || (v >= 0x41 && v <= 0x5A)
+            || (v >= 0x61 && v <= 0x7A)
+            || v == 0x5F || v == 0x2D
+        if ok {
+            tok.unicodeScalars.append(sc)
+        } else {
+            break
+        }
+    }
+    return isValidSessionName(tok) ? tok : nil
+}
+
+func queryActiveTerminalTabTitle(bundleId: String) -> String? {
+    let script: String
+    switch bundleId {
+    case "com.apple.Terminal":
+        script = "if application \"Terminal\" is running and (count of windows of application \"Terminal\") > 0 then tell application \"Terminal\" to return (custom title of selected tab of front window) & \" | \" & (name of front window)"
+    case "com.googlecode.iterm2":
+        script = "if application \"iTerm\" is running and (count of windows of application \"iTerm\") > 0 then tell application \"iTerm\" to return name of current session of current window"
+    default:
+        return nil
+    }
+    let (rc, out) = runProcess("/usr/bin/osascript", args: ["-e", script], timeoutSec: 0.45, mergeStderr: false)
+    guard rc == 0, !out.isEmpty else { return nil }
+    return out
+}
+
 func frontmostWindowTitle(pid: pid_t) -> String? {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return nil
@@ -1354,7 +1392,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             anyLive = true
             if let text = try? String(contentsOfFile: full, encoding: .utf8) {
                 let recorded = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if recorded == bid || recorded == "any" {
+                if recorded == bid {
                     matchedBundle = true
                 }
             }
@@ -1369,7 +1407,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
         let supported: Bool
         switch bid {
-        case "com.apple.Terminal", "com.mitchellh.ghostty", "com.googlecode.iterm2":
+        case "com.apple.Terminal", "com.mitchellh.ghostty", "com.googlecode.iterm2",
+             "net.kovidgoyal.kitty", "org.alacritty", "dev.warp.Warp-Stable",
+             "com.raphaelamorim.rio", "org.tabby":
             supported = true
         case "com.github.wez.wezterm":
             supported = !wezTermHasFrontierConfig()
@@ -1439,11 +1479,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             return
         }
         guard !isSmartPasting else { return }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication,
+              let frontBid = frontApp.bundleIdentifier else {
+            return
+        }
+        let frontPid = frontApp.processIdentifier
+        let cgTitle = frontmostWindowTitle(pid: frontPid)
         isSmartPasting = true
         setTransientBadge("arrow.triangle.2.circlepath")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (rc, _) = runProcess(resolveHelper("cc-smart-paste"), args: [], timeoutSec: 25.0)
+            let title = cgTitle ?? queryActiveTerminalTabTitle(bundleId: frontBid)
+            if let t = title, !t.isEmpty, !t.contains("[VPS") && !t.contains("frontier-vps") {
+                // Active tab in this terminal window is local — never inject into a background remote tab
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.isSmartPasting = false
+                    self.clearTransientBadge()
+                }
+                return
+            }
+            var args: [String] = []
+            if let t = title, let sess = extractVpsSessionFromTitle(t) {
+                args = ["--session", sess]
+            }
+            let (rc, _) = runProcess(resolveHelper("cc-smart-paste"), args: args, timeoutSec: 25.0)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.isSmartPasting = false
@@ -1912,7 +1972,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     func isProtectedPort(_ port: Int) -> Bool {
-        var blocked: Set<Int> = [9222, 9229, 10880, 47300, 47301]
+        var blocked: Set<Int> = [9222, 9229, 10880, 10881, 47300, 47301]
         if let raw = readTargetEnv()["FRONTIER_PROTECTED_PORTS"] {
             for tok in raw.split(whereSeparator: { $0 == "," || $0 == " " }) {
                 if let p = Int(tok) { blocked.insert(p) }

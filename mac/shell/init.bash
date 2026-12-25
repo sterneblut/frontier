@@ -1,11 +1,24 @@
 # managed-by: frontier
-# Interactive Bash integration for Frontier (sourced from ~/.bashrc).
-# Keeps /usr/bin/cc untouched for compilers/builds while making `claude` and `cc` native in interactive shells.
+# Bash integration for Frontier (sourced from ~/.bashrc).
+# Keeps /usr/bin/cc untouched for compilers/builds while routing both interactive and child-shell `claude` natively.
 
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) export PATH="$HOME/.local/bin:$PATH" ;;
 esac
+if [[ -d "$HOME/.frontier/bin" ]]; then
+  case "$PATH" in
+    "$HOME/.frontier/bin"|"$HOME/.frontier/bin:"*) ;;
+    *)
+      _frontier_clean_path=":$PATH:"
+      _frontier_clean_path="${_frontier_clean_path//:$HOME\/.frontier\/bin:/:}"
+      _frontier_clean_path="${_frontier_clean_path#:}"
+      _frontier_clean_path="${_frontier_clean_path%:}"
+      export PATH="$HOME/.frontier/bin${_frontier_clean_path:+:$_frontier_clean_path}"
+      unset _frontier_clean_path
+      ;;
+  esac
+fi
 
 if [[ -r "$HOME/.frontier/completions/frontier.bash" ]]; then
   # shellcheck disable=SC1091

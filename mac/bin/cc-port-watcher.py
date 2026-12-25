@@ -25,6 +25,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -34,9 +35,9 @@ PORTS_STATE_FILE = FRONTIER_DIR / "mirrored-ports.json"
 RUNTIME_STATUS_FILE = FRONTIER_DIR / "runtime-status.json"
 TARGET_ENV_FILE = FRONTIER_DIR / "target.env"
 CUA_SOCK_FILE = FRONTIER_DIR / "cua-mcp.sock"
-POLL_SEC = float(os.environ.get("CC_PORT_POLL_SEC") or "2.0")
+POLL_SEC = float(os.environ.get("CC_PORT_POLL_SEC") or "3.0")
 
-DEFAULT_PROTECTED_PORTS = {9222, 9229, 10880, 47300, 47301}
+DEFAULT_PROTECTED_PORTS = {9222, 9229, 10880, 10881, 47300, 47301}
 IPV4_BIND_HEX = ("0100007F", "00000000")
 IPV6_DUAL_BIND_HEX = (
     "00000000000000000000000000000000",
@@ -338,9 +339,25 @@ try:
 except OSError:
     claude_logged_in = False
 
+bridge_sock_present = False
+bsock_path = f"/run/user/{uid}/mac-bridge.sock"
+if os.path.exists(bsock_path):
+    try:
+        import socket as _sk
+        with _sk.socket(_sk.AF_UNIX, _sk.SOCK_STREAM) as _s:
+            _s.settimeout(0.8)
+            _s.connect(bsock_path)
+            _s.sendall(b'{"action":"ping"}\n')
+            _s.shutdown(_sk.SHUT_WR)
+            _resp = _s.recv(512)
+            bridge_sock_present = b'"ok": true' in _resp or b'"ok":true' in _resp
+    except OSError:
+        bridge_sock_present = False
+
 print(json.dumps({
     "ports": sorted(port_owners.keys()),
     "portOwners": {str(k): v for k, v in sorted(port_owners.items()) if v},
+    "bridgeSockPresent": bridge_sock_present,
     "hygieneOk": hyg_ok,
     "hygieneLine": hyg_line,
     "hygieneAgeSec": hyg_age,
@@ -540,11 +557,11 @@ def run_remote_probe() -> tuple[bool, int | None, dict]:
     t0 = time.perf_counter()
     try:
         r = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", SSH_ALIAS, "python3 -"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SSH_ALIAS, "python3 -"],
             input=REMOTE_PROBE_PY,
             capture_output=True,
             text=True,
-            timeout=6,
+            timeout=14,
         )
         rtt_ms = int((time.perf_counter() - t0) * 1000)
         if r.returncode != 0 or not r.stdout.strip():
@@ -840,6 +857,41 @@ def load_initial_forwarded() -> set[int]:
     return set()
 
 
+def _safe_int_port(raw: str | None, default: int) -> int:
+    if not raw:
+        return default
+    try:
+        v = int(raw.strip())
+        return v if 1024 <= v <= 65535 else default
+    except ValueError:
+        return default
+
+
+def _restart_service_bg(darwin_label: str, linux_unit: str) -> None:
+    def _run() -> None:
+        try:
+            if sys.platform == "darwin":
+                subprocess.run(
+                    ["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{darwin_label}"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            elif shutil.which("systemctl"):
+                subprocess.run(
+                    ["systemctl", "--user", "restart", linux_unit],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def main() -> None:
     forwarded: set[int] = load_initial_forwarded()
     once = "--once" in sys.argv
@@ -855,16 +907,32 @@ def main() -> None:
     cua_live = False
     consecutive_failures = 0
     last_heal_ts = -1e9
+    last_vps_link_kick_ts = -1e9
+    last_mac_bridge_kick_ts = -1e9
 
     while True:
         tenv = load_target_env()
         target_ip = tenv.get("CC_EXPECTED_IPV4", "")
         target_loc = tenv.get("CC_EXPECTED_CF_LOC", "VPS")
         protected = load_protected_ports(tenv)
+        socks_port = _safe_int_port(tenv.get("CC_AUTH_SOCKS_PORT") or os.environ.get("CC_AUTH_SOCKS_PORT"), 10880)
+        upstream_socks_port = _safe_int_port(
+            tenv.get("CC_UPSTREAM_SOCKS_PORT") or os.environ.get("CC_UPSTREAM_SOCKS_PORT"),
+            socks_port + 1,
+        )
 
         online, rtt_ms, data = run_remote_probe()
         if online:
             consecutive_failures = 0
+            now_mono = time.monotonic()
+            bridge_ok = bool(data.get("bridgeSockPresent", True))
+            upstream_ok = is_loopback_listening(upstream_socks_port)
+            if not once and not is_loopback_listening(socks_port) and (now_mono - last_mac_bridge_kick_ts) >= 12.0:
+                last_mac_bridge_kick_ts = now_mono
+                _restart_service_bg("com.frontier.mac-bridge", "frontier-mac-bridge.service")
+            if not once and (not bridge_ok or not upstream_ok) and (now_mono - last_vps_link_kick_ts) >= 12.0:
+                last_vps_link_kick_ts = now_mono
+                _restart_service_bg("com.frontier.vps-link", "frontier-vps-link.service")
         else:
             consecutive_failures += 1
             now_mono = time.monotonic()
@@ -878,7 +946,7 @@ def main() -> None:
                             [str(shell_bin), "--reconnect", "--no-restart-watcher"],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
-                            timeout=14,
+                            timeout=18,
                         )
                     except (subprocess.TimeoutExpired, OSError):
                         pass
@@ -1016,7 +1084,8 @@ def main() -> None:
 
         if once:
             break
-        time.sleep(POLL_SEC)
+        sleep_s = POLL_SEC if online else min(10.0, POLL_SEC + consecutive_failures * 2.0)
+        time.sleep(sleep_s)
 
 
 if __name__ == "__main__":

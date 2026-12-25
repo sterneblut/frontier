@@ -13,6 +13,7 @@
     "PLAYWRIGHT_BROWSERS_PATH": "/opt/frontier/playwright-browsers",
     "HF_HOME": "/opt/frontier/whisper-cache",
     "DISPLAY": ":99",
+    "BROWSER": "/usr/local/bin/xdg-open",
     "TZ": "__EXPECTED_TZ__"
   },
   "attribution": {

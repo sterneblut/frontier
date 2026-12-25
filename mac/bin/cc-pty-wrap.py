@@ -39,7 +39,11 @@ from typing import Callable
 
 BRACKET_START = b"\x1b[200~"
 BRACKET_END = b"\x1b[201~"
-CONNECTED_OSC_MARKER = b"\x1b]0;[VPS \xc2\xb7"
+CONNECTED_OSC_MARKERS = (
+    b"\x1b]0;[VPS \xc2\xb7",
+    b"\x1b]1;[VPS \xc2\xb7",
+    b"\x1b]2;[VPS \xc2\xb7",
+)
 MAX_DROP_PASTE_BYTES = 65536
 ESC_HOLD_TIMEOUT_S = 0.03
 DROP_PASTE_TIMEOUT_S = 0.25
@@ -139,10 +143,20 @@ def classify_dropped_files(
         return None
     if len(stripped) > 16384:
         return None
-    try:
-        tokens = shlex.split(stripped)
-    except ValueError:
-        return None
+    tokens: list[str] | None = None
+    # Handle single unquoted local paths with spaces or apostrophes (e.g. Finder Opt+Cmd+C / Copy Path)
+    if not stripped.startswith("-") and (stripped.startswith("/") or stripped.startswith("~/")):
+        direct_cand = Path(os.path.expanduser(stripped))
+        try:
+            if not direct_cand.is_symlink() and direct_cand.is_file():
+                tokens = [stripped]
+        except OSError:
+            pass
+    if tokens is None:
+        try:
+            tokens = shlex.split(stripped)
+        except ValueError:
+            return None
     if not tokens or len(tokens) > 20:
         return None
 
@@ -310,6 +324,9 @@ def handle_ctrl_v(enqueue: Callable[[bytes], None], master_fd: int | None = None
             send_ui_hud("success", "Скриншот вставлен" if ru else "Screenshot pasted")
             enqueue(b"\x16")
             return
+        if out == "IMAGE_FAILED":
+            send_ui_hud("warning", "Не удалось вставить скриншот" if ru else "Screenshot paste failed")
+            return
         if out.startswith("FILES:"):
             paths = out[6:].strip()
             if paths:
@@ -386,7 +403,7 @@ def sync_winsize(src_fd: int, dst_fd: int) -> None:
         pass
 
 
-def run_pty(cmd: list[str]) -> int:
+def run_pty(cmd: list[str], connect_timeout_s: float | None = None) -> int:
     if not (os.isatty(0) and os.isatty(1)):
         os.execvp(cmd[0], cmd)
 
@@ -399,6 +416,8 @@ def run_pty(cmd: list[str]) -> int:
             sys.stderr.write(f"cc-pty-wrap: exec failed: {exc}\n")
             os._exit(127)
 
+    # Never keep Mosh session key in parent env (would leak into helper subprocesses)
+    os.environ.pop("MOSH_KEY", None)
     sync_winsize(0, master_fd)
     os.set_blocking(master_fd, False)
 
@@ -423,6 +442,8 @@ def run_pty(cmd: list[str]) -> int:
     prev_term = signal.signal(signal.SIGTERM, _on_term)
     prev_hup = signal.signal(signal.SIGHUP, _on_term)
     child_status: int | None = None
+    start_mono = time.monotonic()
+    connect_timed_out = False
 
     connected_flag_path = (os.environ.get("FRONTIER_CONNECTED_FLAG") or "").strip()
     connected_marked = False
@@ -430,19 +451,22 @@ def run_pty(cmd: list[str]) -> int:
 
     def check_connected_marker(chunk: bytes) -> None:
         nonlocal connected_marked, connected_tail
-        if connected_marked or not connected_flag_path or not chunk:
+        if connected_marked or not chunk:
+            return
+        if not connected_flag_path and connect_timeout_s is None:
             return
         combined = connected_tail + chunk
-        if CONNECTED_OSC_MARKER in combined:
+        if any(m in combined for m in CONNECTED_OSC_MARKERS):
             connected_marked = True
             connected_tail = b""
-            try:
-                Path(connected_flag_path).parent.mkdir(parents=True, exist_ok=True)
-                Path(connected_flag_path).write_text("1\n", encoding="utf-8")
-            except OSError:
-                pass
+            if connected_flag_path:
+                try:
+                    Path(connected_flag_path).parent.mkdir(parents=True, exist_ok=True)
+                    Path(connected_flag_path).write_text("1\n", encoding="utf-8")
+                except OSError:
+                    pass
         else:
-            keep = len(CONNECTED_OSC_MARKER) - 1
+            keep = max(len(m) for m in CONNECTED_OSC_MARKERS) - 1
             connected_tail = combined[-keep:] if len(combined) >= keep else combined
 
     tx_buf = bytearray()
@@ -581,6 +605,29 @@ def run_pty(cmd: list[str]) -> int:
                 break
 
             now = time.monotonic()
+            if connect_timeout_s is not None and not connected_marked and (now - start_mono) >= connect_timeout_s:
+                connect_timed_out = True
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                kill_deadline = time.monotonic() + 0.25
+                while time.monotonic() < kill_deadline:
+                    try:
+                        wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+                        if wpid == pid:
+                            child_status = wstatus
+                            break
+                    except ChildProcessError:
+                        child_status = 0
+                        break
+                    time.sleep(0.02)
+                if child_status is None:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                break
             if pending_esc and (now - esc_ts) >= ESC_HOLD_TIMEOUT_S:
                 flush_pending_esc()
             if in_paste and (now - paste_start_ts) >= DROP_PASTE_TIMEOUT_S:
@@ -672,6 +719,10 @@ def run_pty(cmd: list[str]) -> int:
         _, status = os.waitpid(pid, 0)
     else:
         status = child_status
+    if connect_timed_out:
+        # Leave any alternate screen buffer cleanly before caller falls back to TCP SSH
+        write_all(1, b"\x1b[?1049l\x1b[?25h")
+        return 75
     if os.WIFEXITED(status):
         return os.WEXITSTATUS(status)
     if os.WIFSIGNALED(status):
@@ -741,16 +792,27 @@ def self_test() -> int:
 def main() -> int:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: cc-pty-wrap.py [--self-test] -- <command> [args...]")
+        print("Usage: cc-pty-wrap.py [--self-test] [--connect-timeout <sec>] -- <command> [args...]")
         return 0
     if args[0] == "--self-test":
         return self_test()
-    if args[0] == "--":
+    connect_timeout_s: float | None = None
+    while args and args[0] != "--":
+        if args[0] == "--connect-timeout" and len(args) >= 2:
+            try:
+                connect_timeout_s = max(0.2, float(args[1]))
+            except ValueError:
+                print(f"Invalid --connect-timeout: {args[1]}", file=sys.stderr)
+                return 2
+            args = args[2:]
+        else:
+            break
+    if args and args[0] == "--":
         args = args[1:]
     if not args:
-        print("Usage: cc-pty-wrap.py -- <command> [args...]", file=sys.stderr)
+        print("Usage: cc-pty-wrap.py [--connect-timeout <sec>] -- <command> [args...]", file=sys.stderr)
         return 2
-    return run_pty(args)
+    return run_pty(args, connect_timeout_s=connect_timeout_s)
 
 
 if __name__ == "__main__":

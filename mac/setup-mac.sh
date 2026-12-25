@@ -98,6 +98,8 @@ for f in frontier-shell cc-ssh-dial.py cc-pty-wrap.py cc-auth-browser cc-dictate
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
 done
+# Install non-interactive `claude` executable shim strictly inside ~/.frontier/bin (never replacing ~/.local/bin/claude)
+install -m 755 "$INSTALL_ROOT/mac/bin/claude-shim" "$HOME/.frontier/bin/claude"
 rm -f "$HOME/.frontier/bin/cc"
 install -m 755 "$INSTALL_ROOT/iac/backup-logs.sh" "$HOME/.frontier/bin/cc-backup-logs"
 ln -sf "$INSTALL_ROOT/mac/bin/cc-mac-quarantine.sh" "$HOME/.local/bin/cc-mac-quarantine"
@@ -256,7 +258,8 @@ Host frontier-vps
     ControlMaster auto
     ControlPath ~/.frontier/cm-%r@%h:%p
     ControlPersist 24h
-    ServerAliveInterval 10
+    ConnectTimeout 14
+    ServerAliveInterval 15
     ServerAliveCountMax 3
     TCPKeepAlive yes
     IPQoS ef
@@ -272,6 +275,7 @@ Host frontier-vps-admin
     AddressFamily inet
     ProxyCommand /usr/bin/python3 -I "{dial_escaped}" %h %p
     SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+    ConnectTimeout 14
     ServerAliveInterval 15
     ServerAliveCountMax 3
     IPQoS ef
@@ -283,8 +287,9 @@ new_text = block + ("\n" + rest if rest else "")
 open(cfg_path, "w", encoding="utf-8").write(new_text)
 PY
 
-CLAUDE_UID=$(ssh -o BatchMode=yes -o ConnectTimeout=5 frontier-vps 'id -u' 2>/dev/null || echo "1001")
+CLAUDE_UID=$(ssh -o BatchMode=yes -o ConnectTimeout=10 frontier-vps 'id -u' 2>/dev/null || echo "1001")
 SOCKS_PORT="${CC_AUTH_SOCKS_PORT:-10880}"
+UPSTREAM_SOCKS_PORT="${CC_UPSTREAM_SOCKS_PORT:-$((SOCKS_PORT + 1))}"
 LAUNCH_PATH="${HOME}/.frontier/bin:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 # 5. LaunchAgent 1: Push-only client bridge daemon
@@ -332,7 +337,7 @@ cat > "$CUA_BRIDGE_PLIST" <<PLIST
 </dict></plist>
 PLIST
 
-# 6. LaunchAgent 2: Direct-SSH reverse bridges (mac-bridge + cua-mcp) + SOCKS5 127.0.0.1:10880
+# 6. LaunchAgent 2: Direct-SSH reverse bridges (mac-bridge + cua-mcp) + upstream SOCKS5 (supervised by mac-bridge on :10880)
 LINK_PLIST="$HOME/Library/LaunchAgents/com.frontier.vps-link.plist"
 cat > "$LINK_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -345,14 +350,14 @@ cat > "$LINK_PLIST" <<PLIST
     <string>-o</string><string>BatchMode=yes</string>
     <string>-o</string><string>ControlMaster=no</string>
     <string>-o</string><string>ControlPath=none</string>
-    <string>-o</string><string>ConnectTimeout=8</string>
+    <string>-o</string><string>ConnectTimeout=14</string>
     <string>-o</string><string>LogLevel=ERROR</string>
-    <string>-o</string><string>ServerAliveInterval=10</string>
-    <string>-o</string><string>ServerAliveCountMax=3</string>
+    <string>-o</string><string>ServerAliveInterval=5</string>
+    <string>-o</string><string>ServerAliveCountMax=2</string>
     <string>-o</string><string>ExitOnForwardFailure=yes</string>
     <string>-R</string><string>/run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock</string>
     <string>-R</string><string>/run/user/${CLAUDE_UID}/cua-mcp.sock:${HOME}/.frontier/cua-mcp.sock</string>
-    <string>-D</string><string>127.0.0.1:${SOCKS_PORT}</string>
+    <string>-D</string><string>127.0.0.1:${UPSTREAM_SOCKS_PORT}</string>
     <string>frontier-vps</string>
   </array>
   <key>EnvironmentVariables</key><dict>
@@ -361,7 +366,7 @@ cat > "$LINK_PLIST" <<PLIST
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>ThrottleInterval</key><integer>3</integer>
+  <key>ThrottleInterval</key><integer>1</integer>
   <key>StandardOutPath</key><string>${HOME}/.frontier/vps-link.out.log</string>
   <key>StandardErrorPath</key><string>${HOME}/.frontier/vps-link.err.log</string>
 </dict></plist>
@@ -433,14 +438,16 @@ rebootstrap_agent "$DOMAIN" "com.frontier.mac-bridge" "$BRIDGE_PLIST"
 rebootstrap_agent "$DOMAIN" "com.frontier.cua-bridge" "$CUA_BRIDGE_PLIST"
 
 VPS_REACHABLE=0
-if ssh -o BatchMode=yes -o ConnectTimeout=6 frontier-vps true 2>/dev/null; then
+if ssh -o BatchMode=yes -o ConnectTimeout=10 frontier-vps true 2>/dev/null; then
   VPS_REACHABLE=1
   launchctl bootout "$DOMAIN/com.frontier.vps-link" 2>/dev/null || true
-  while IFS= read -r stale_pid; do
-    if [[ -n "$stale_pid" ]] && ps -p "$stale_pid" -o command= 2>/dev/null | grep -Eq "ssh.*(frontier-vps|${SOCKS_PORT})"; then
-      kill "$stale_pid" 2>/dev/null || true
-    fi
-  done < <(lsof -tiTCP:"${SOCKS_PORT}" -sTCP:LISTEN 2>/dev/null || true)
+  for _sp in "${SOCKS_PORT}" "${UPSTREAM_SOCKS_PORT}"; do
+    while IFS= read -r stale_pid; do
+      if [[ -n "$stale_pid" ]] && ps -p "$stale_pid" -o command= 2>/dev/null | grep -Eq "ssh.*(frontier-vps|${_sp})"; then
+        kill "$stale_pid" 2>/dev/null || true
+      fi
+    done < <(lsof -tiTCP:"${_sp}" -sTCP:LISTEN 2>/dev/null || true)
+  done
   sleep 1
   : > "$HOME/.frontier/vps-link.err.log"
   rebootstrap_agent "$DOMAIN" "com.frontier.vps-link" "$LINK_PLIST"

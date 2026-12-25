@@ -64,13 +64,40 @@ def detect_darwin_vpn_utun() -> str | None:
     return parse_darwin_vpn_utun(out)
 
 
+def _verify_ssh_banner(sock: socket.socket, timeout: float = 2.5) -> bool:
+    """Non-destructively verify peer emits an `SSH-2.0-` banner via MSG_PEEK without consuming bytes."""
+    deadline = time.monotonic() + max(0.2, timeout)
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        try:
+            r, _, _ = select.select([sock], [], [], rem)
+        except OSError:
+            return False
+        if not r:
+            return False
+        try:
+            peek = sock.recv(8, socket.MSG_PEEK)
+        except OSError:
+            return False
+        if not peek:
+            return False
+        if len(peek) >= 8:
+            return peek.startswith(b"SSH-2.0-")
+        if not b"SSH-2.0-".startswith(peek):
+            return False
+        time.sleep(0.02)
+
+
 def _connect_ipv4(
     host: str,
     port: int,
     *,
     utun: str | None = None,
-    timeout: float = 2.8,
+    timeout: float = 3.8,
     deadline: float | None = None,
+    verify_banner: bool = True,
 ) -> socket.socket:
     infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
     last_err: OSError | None = None
@@ -92,6 +119,14 @@ def _connect_ipv4(
                 ifindex = socket.if_nametoindex(utun)
                 s.setsockopt(socket.IPPROTO_IP, DARWIN_IP_BOUND_IF, struct.pack("I", ifindex))
             s.connect(sockaddr)
+            if verify_banner:
+                banner_rem = 2.0
+                if deadline is not None:
+                    banner_rem = min(banner_rem, deadline - time.monotonic())
+                    if banner_rem <= 0.05:
+                        raise OSError("deadline exhausted before SSH banner")
+                if not _verify_ssh_banner(s, timeout=banner_rem):
+                    raise OSError(f"Peer on {host}:{port} did not emit SSH-2.0 banner")
             return s
         except OSError as exc:
             last_err = exc
@@ -105,14 +140,51 @@ def _connect_ipv4(
 
 
 def dial(host: str, port: int) -> socket.socket:
-    total_deadline = time.monotonic() + 5.2
+    total_deadline = time.monotonic() + 12.0
     utun = detect_darwin_vpn_utun()
+    utun_ports = [22, 443, 22] if port == 22 else [port, port]
+    fallback_ports = [443, 22] if port == 22 else [port]
+
     if utun:
+        # Give active VPN utun a full budget across [22, 443, 22] so 1 lost cellular SYN or VPN NAT rotation
+        # tries both VPN ports cleanly before ever touching a carrier TSPU-throttled physical interface.
+        utun_deadline = total_deadline - 3.5
+        for attempt_idx, cand_port in enumerate(utun_ports):
+            if time.monotonic() >= utun_deadline - 0.15:
+                break
+            if attempt_idx == 2:
+                time.sleep(0.25)
+            try:
+                return _connect_ipv4(
+                    host,
+                    cand_port,
+                    utun=utun,
+                    timeout=3.0 if attempt_idx < 2 else 2.5,
+                    deadline=utun_deadline,
+                    verify_banner=True,
+                )
+            except OSError:
+                continue
+
+    last_err: OSError | None = None
+    for cand_port in fallback_ports:
+        if time.monotonic() >= total_deadline - 0.1:
+            break
         try:
-            return _connect_ipv4(host, port, utun=utun, timeout=2.2, deadline=total_deadline - 1.5)
-        except OSError:
-            pass
-    return _connect_ipv4(host, port, utun=None, timeout=2.8, deadline=total_deadline)
+            return _connect_ipv4(
+                host,
+                cand_port,
+                utun=None,
+                timeout=2.8,
+                deadline=total_deadline,
+                verify_banner=True,
+            )
+        except OSError as exc:
+            last_err = exc
+            continue
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"Could not connect to SSH on {host}:{port}")
 
 
 def pump(sock: socket.socket) -> int:
@@ -249,6 +321,7 @@ def pump(sock: socket.socket) -> int:
 
 
 def self_test() -> int:
+    banner = b"SSH-2.0-FrontierSelfTest\r\n"
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
@@ -258,6 +331,7 @@ def self_test() -> int:
     def echo_worker() -> None:
         conn, _ = srv.accept()
         with conn:
+            conn.sendall(banner)
             while True:
                 buf = conn.recv(65536)
                 if not buf:
@@ -275,10 +349,37 @@ def self_test() -> int:
             timeout=10,
             check=True,
         )
-        assert hashlib.sha256(proc.stdout).hexdigest() == hashlib.sha256(payload).hexdigest()
+        expected = banner + payload
+        assert hashlib.sha256(proc.stdout).hexdigest() == hashlib.sha256(expected).hexdigest()
     finally:
         srv.close()
         t.join(timeout=3)
+
+    # Non-SSH peer (e.g. HTTP server on :443) must be rejected cleanly by MSG_PEEK banner check
+    bad_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    bad_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    bad_srv.bind(("127.0.0.1", 0))
+    bad_port = bad_srv.getsockname()[1]
+    bad_srv.listen(1)
+
+    def http_worker() -> None:
+        conn, _ = bad_srv.accept()
+        with conn:
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+
+    t2 = threading.Thread(target=http_worker, daemon=True)
+    t2.start()
+    try:
+        try:
+            s = _connect_ipv4("127.0.0.1", bad_port, utun=None, timeout=2.0, verify_banner=True)
+            s.close()
+            raise AssertionError("Non-SSH peer unexpectedly passed banner verification")
+        except OSError:
+            pass
+    finally:
+        bad_srv.close()
+        t2.join(timeout=3)
+
     print("CC_SSH_DIAL_SELF_TEST_OK")
     return 0
 

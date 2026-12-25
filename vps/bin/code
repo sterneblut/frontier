@@ -14,6 +14,7 @@ import os
 import re
 import socket
 import sys
+import time
 from pathlib import Path
 
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
@@ -22,23 +23,45 @@ GOTO_RE = re.compile(r"^(.*?):(\d+)(?::(\d+))?$")
 VALUE_FLAGS = {"--user-data-dir", "--extensions-dir", "--locale", "--log", "-a", "--add", "--profile"}
 
 
+def _retry_budget_s() -> float:
+    raw = os.environ.get("CC_BRIDGE_RETRY_SEC")
+    if raw is not None:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 0.0
+    return 4.5 if SOCK_PATH.startswith("/run/user/") else 0.3
+
+
 def send_request(payload: dict) -> dict:
-    if not os.path.exists(SOCK_PATH):
-        raise RuntimeError(f"Client bridge socket unavailable at {SOCK_PATH}")
     raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(12.0)
-        s.connect(SOCK_PATH)
-        s.sendall(raw)
-        s.shutdown(socket.SHUT_WR)
-        chunks = []
-        while True:
-            buf = s.recv(65536)
-            if not buf:
+    deadline = time.monotonic() + _retry_budget_s()
+    last_err: Exception | None = None
+    while True:
+        try:
+            if not os.path.exists(SOCK_PATH):
+                raise FileNotFoundError(f"Client bridge socket unavailable at {SOCK_PATH}")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(12.0)
+                s.connect(SOCK_PATH)
+                s.sendall(raw)
+                s.shutdown(socket.SHUT_WR)
+                chunks = []
+                while True:
+                    buf = s.recv(65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+            resp_text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            if not resp_text:
+                raise ConnectionResetError("empty response from client bridge")
+            return json.loads(resp_text)
+        except OSError as exc:
+            last_err = exc
+            if time.monotonic() >= deadline:
                 break
-            chunks.append(buf)
-    resp_text = b"".join(chunks).decode("utf-8", errors="replace").strip()
-    return json.loads(resp_text) if resp_text else {"ok": False, "error": "empty response"}
+            time.sleep(0.25)
+    raise RuntimeError(str(last_err or f"Client bridge socket unavailable at {SOCK_PATH}"))
 
 
 def parse_target(raw: str, goto_mode: bool) -> tuple[str, int | None, int | None]:
@@ -99,8 +122,31 @@ def resolve_checked(raw_target: str, editor: str) -> Path:
     return resolved
 
 
+def maybe_exec_remote_cli(editor: str) -> None:
+    """Inside a live VS Code / Cursor Remote-SSH terminal, delegate to native remote-cli so `--wait` works."""
+    ipc_hook = os.environ.get("VSCODE_IPC_HOOK_CLI")
+    if not ipc_hook or not os.path.exists(ipc_hook):
+        return
+    self_real = os.path.realpath(__file__)
+    for raw_dir in os.environ.get("PATH", "").split(os.pathsep):
+        if not raw_dir:
+            continue
+        cand = os.path.join(raw_dir, editor)
+        if not (os.path.isfile(cand) and os.access(cand, os.X_OK)):
+            continue
+        try:
+            cand_real = os.path.realpath(cand)
+        except OSError:
+            continue
+        if cand_real == self_real:
+            continue
+        if "/remote-cli/" in cand or "/.vscode-server/" in cand_real or "/.cursor-server/" in cand_real:
+            os.execv(cand, [cand, *sys.argv[1:]])
+
+
 def main() -> int:
     editor = "cursor" if os.path.basename(sys.argv[0]) == "cursor" else "code"
+    maybe_exec_remote_cli(editor)
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
         print(f"Usage: {editor} [path...] | {editor} -g <file[:line[:col]]> | {editor} -d <file1> <file2>")
         return 0

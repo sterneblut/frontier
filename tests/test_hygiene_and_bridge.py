@@ -2693,6 +2693,562 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIn("cc-openbox.service", rb_txt)
         self.assertIn("MCP_PRUNE_PY", rb_txt)
 
+    def test_wave8_mutagen_slugs_transactional_sync_nfd_and_drop_paths(self):
+        import unicodedata as _ud
+
+        # 1. Mutagen-safe slugs (no '.' or '_'), Cyrillic transliteration, CJK hash fallback,
+        #    and transactional rollback when `mutagen sync create` fails.
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_bin = td_p / ".frontier" / "bin"
+            fake_bin.mkdir(parents=True)
+            mut_log = td_p / "mutagen.log"
+
+            fake_ssh = fake_bin / "ssh"
+            fake_ssh.write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+            fake_ssh.chmod(0o755)
+            fake_mut = fake_bin / "mutagen"
+            fake_mut.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, re, sys\n"
+                "if len(sys.argv) >= 3 and sys.argv[1] == 'sync' and sys.argv[2] == 'create':\n"
+                "    name_arg = next((a.split('=', 1)[1] for a in sys.argv[3:] if a.startswith('--name=')), '')\n"
+                "    if os.environ.get('FAIL_MUTAGEN') == '1':\n"
+                "        sys.stderr.write('simulated mutagen create failure\\n')\n"
+                "        sys.exit(1)\n"
+                "    if not re.fullmatch(r'[A-Za-z0-9-]+', name_arg):\n"
+                "        sys.stderr.write(f'invalid mutagen name: {name_arg}\\n')\n"
+                "        sys.exit(1)\n"
+                "    with open(os.environ['FAKE_MUT_LOG'], 'a', encoding='utf-8') as f:\n"
+                "        f.write(json.dumps({'name': name_arg, 'argv': sys.argv[1:]}) + '\\n')\n",
+                encoding="utf-8",
+            )
+            fake_mut.chmod(0o755)
+
+            env = {
+                **os.environ,
+                "HOME": str(td_p),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "FAKE_MUT_LOG": str(mut_log),
+            }
+
+            # 1a. Failed mutagen create must NOT poison projects.json
+            bad_proj = td_p / "fail_me"
+            bad_proj.mkdir()
+            p_fail = subprocess.run(
+                ["bash", str(REPO / "bin" / "frontier"), "sync", "add", str(bad_proj)],
+                env={**env, "FAIL_MUTAGEN": "1"},
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(p_fail.returncode, 0)
+            pf = td_p / ".frontier" / "projects.json"
+            self.assertEqual(json.loads(pf.read_text(encoding="utf-8")).get("projects"), [])
+
+            # 1b. Underscore, dot, Cyrillic, and CJK folders all produce valid Mutagen names (no '.'/'_')
+            cases = [
+                ("my_api", "my-api"),
+                ("next.js-app", "next-js-app"),
+                ("лендос сапфир", "lendos-sapfir"),
+                ("日本語プロジェクト", None),
+            ]
+            for folder_name, expected_slug in cases:
+                d = td_p / folder_name
+                d.mkdir()
+                p_ok = subprocess.run(
+                    ["bash", str(REPO / "bin" / "frontier"), "sync", "add", str(d)],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(p_ok.returncode, 0, f"{folder_name}: {p_ok.stderr}")
+            projs = json.loads(pf.read_text(encoding="utf-8"))["projects"]
+            names = [p["name"] for p in projs]
+            self.assertEqual(names[:3], ["my-api", "next-js-app", "lendos-sapfir"])
+            self.assertTrue(names[3].startswith("proj-"), names[3])
+            for p_entry in projs:
+                self.assertRegex(p_entry["mutagen"], r"^frontier-[A-Za-z0-9-]+$")
+
+            # 1c. Invalid --name with underscore or dot rejected cleanly with exit 2
+            p_bad_name = subprocess.run(
+                ["bash", str(REPO / "bin" / "frontier"), "sync", "add", str(bad_proj), "--name", "bad_name.1"],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(p_bad_name.returncode, 2)
+
+        # 2. macOS APFS NFD normalization in cc-mac-bridge.py open_push_file & cc-push-drop-file
+        bridge = load_mod("cc_mac_bridge_w8", REPO / "mac" / "bin" / "cc-mac-bridge.py")
+        nfd_name = _ud.normalize("NFD", "отчёт 2026 й.pdf")
+        with tempfile.TemporaryDirectory() as td:
+            prev_cache = bridge.CACHE_DIR
+            bridge.CACHE_DIR = Path(td)
+            try:
+                res = bridge.handle_payload({
+                    "action": "open_push_file",
+                    "filename": nfd_name,
+                    "data_b64": base64.b64encode(b"%PDF-1.4\n").decode("ascii"),
+                    "dry_run": True,
+                })
+                self.assertTrue(res["ok"], res)
+                self.assertIn("отчёт_2026_й.pdf", res["path"])
+                self.assertNotIn("отче_т", res["path"])
+            finally:
+                bridge.CACHE_DIR = prev_cache
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_bin = td_p / ".frontier" / "bin"
+            fake_bin.mkdir(parents=True)
+            (fake_bin / "ssh").write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+            (fake_bin / "ssh").chmod(0o755)
+            nfd_file = td_p / nfd_name
+            nfd_file.write_bytes(b"hello")
+            r_drop = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "cc-push-drop-file"), "--", str(nfd_file)],
+                env={**os.environ, "HOME": str(td_p), "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"},
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(r_drop.returncode, 0, r_drop.stderr)
+            self.assertIn("отчёт_2026_й.pdf", r_drop.stdout)
+
+        # 3. cc-pty-wrap.py accepts unquoted single file paths with spaces and apostrophes
+        pty_mod = load_mod("cc_pty_wrap_w8", REPO / "mac" / "bin" / "cc-pty-wrap.py")
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            (home / "Desktop").mkdir()
+            f_space = home / "Desktop" / "отчёт 2026.pdf"
+            f_apos = home / "Desktop" / "O'Reilly guide.pdf"
+            f_space.write_bytes(b"a")
+            f_apos.write_bytes(b"b")
+            self.assertEqual(pty_mod.classify_dropped_files(str(f_space), home_dir=home, synced_roots=[]), [f_space])
+            self.assertEqual(pty_mod.classify_dropped_files(str(f_apos), home_dir=home, synced_roots=[]), [f_apos])
+
+    def test_wave8_subdir_mode_tmux_picker_claude_shim_auto_shell_and_vscode_remote_cli(self):
+        # 1. Subdirectory + mode-aware tmux session selection
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td).resolve()
+            api_dir = td_p / "packages" / "api"
+            web_dir = td_p / "packages" / "web"
+            api_dir.mkdir(parents=True)
+            web_dir.mkdir(parents=True)
+            tmux_list = f"monorepo\t0\t{api_dir}\tclaude\n"
+
+            # Same dir & same mode -> reattach
+            r_same = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--pick-tmux-session-v2", "monorepo", str(api_dir), "claude"],
+                input=tmux_list, text=True, capture_output=True,
+            )
+            self.assertEqual(r_same.returncode, 0, r_same.stderr)
+            self.assertEqual(r_same.stdout.strip(), "attach monorepo")
+
+            # Different subdir -> allocate fresh slot
+            r_diff_dir = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--pick-tmux-session-v2", "monorepo", str(web_dir), "claude"],
+                input=tmux_list, text=True, capture_output=True,
+            )
+            self.assertEqual(r_diff_dir.returncode, 0, r_diff_dir.stderr)
+            self.assertEqual(r_diff_dir.stdout.strip(), "new monorepo-2")
+
+            # Same dir but --shell requested while detached claude TUI sits there -> allocate fresh slot
+            r_diff_mode = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--pick-tmux-session-v2", "monorepo", str(api_dir), "shell"],
+                input=tmux_list, text=True, capture_output=True,
+            )
+            self.assertEqual(r_diff_mode.returncode, 0, r_diff_mode.stderr)
+            self.assertEqual(r_diff_mode.stdout.strip(), "new monorepo-2")
+
+        # 2. Non-interactive `claude` shim (~/.frontier/bin/claude) respects FRONTIER_WRAP_CLAUDE & FRONTIER_LOCAL=1
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fbin = td_p / ".frontier" / "bin"
+            lbin = td_p / ".local" / "bin"
+            fbin.mkdir(parents=True)
+            lbin.mkdir(parents=True)
+            shim = fbin / "claude"
+            shim.write_text((REPO / "mac" / "bin" / "claude-shim").read_text(encoding="utf-8"), encoding="utf-8")
+            shim.chmod(0o755)
+            (fbin / "frontier-shell").write_text("#!/bin/sh\necho \"SHIM_REMOTE:$*\"\n", encoding="utf-8")
+            (fbin / "frontier-shell").chmod(0o755)
+            (lbin / "claude").write_text("#!/bin/sh\necho \"SHIM_LOCAL:$*\"\n", encoding="utf-8")
+            (lbin / "claude").chmod(0o755)
+            tenv = td_p / ".frontier" / "target.env"
+            tenv.write_text("CC_EXPECTED_IPV4='203.0.113.10'\nFRONTIER_WRAP_CLAUDE='1'\n", encoding="utf-8")
+            base_env = {"HOME": str(td_p), "PATH": f"{fbin}:{lbin}:/usr/bin:/bin"}
+
+            # Non-interactive `sh -c 'claude -p hi'` routes to frontier-shell --claude
+            r_rem = subprocess.run(["/bin/sh", "-c", "claude -p hi"], env=base_env, text=True, capture_output=True)
+            self.assertEqual(r_rem.returncode, 0, r_rem.stderr)
+            self.assertEqual(r_rem.stdout.strip(), "SHIM_REMOTE:--claude -p hi")
+
+            # FRONTIER_LOCAL=1 bypasses shim to local ~/.local/bin/claude without recursion
+            r_loc = subprocess.run(["/bin/sh", "-c", "FRONTIER_LOCAL=1 claude --version"], env=base_env, text=True, capture_output=True)
+            self.assertEqual(r_loc.returncode, 0, r_loc.stderr)
+            self.assertEqual(r_loc.stdout.strip(), "SHIM_LOCAL:--version")
+
+            # FRONTIER_WRAP_CLAUDE=0 delegates to local ~/.local/bin/claude
+            tenv.write_text("CC_EXPECTED_IPV4='203.0.113.10'\nFRONTIER_WRAP_CLAUDE='0'\n", encoding="utf-8")
+            r_off = subprocess.run(["/bin/sh", "-c", "claude --version"], env=base_env, text=True, capture_output=True)
+            self.assertEqual(r_off.returncode, 0, r_off.stderr)
+            self.assertEqual(r_off.stdout.strip(), "SHIM_LOCAL:--version")
+
+            # Also verify init.bash moves ~/.frontier/bin AHEAD of ~/.local/bin even if ~/.frontier/bin appeared later
+            init_b = REPO / "mac" / "shell" / "init.bash"
+            r_order = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", f'. "{init_b}"; command -v claude'],
+                env={"HOME": str(td_p), "PATH": f"{lbin}:{fbin}:/usr/bin:/bin"},
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r_order.returncode, 0, r_order.stderr)
+            self.assertEqual(r_order.stdout.strip(), str(shim))
+
+            # 3. frontier-shell --auto-shell / FRONTIER_AUTO_SHELL=1 drops into local $SHELL,
+            #    preserves local LANG, and unsets FRONTIER_AUTO_SHELL so explicit `cc` still works
+            fake_shell = td_p / "fake-shell"
+            fake_shell.write_text("#!/bin/sh\necho \"LOCAL_LOGIN_SHELL:$*|AUTO=${FRONTIER_AUTO_SHELL:-UNSET}|LANG=${LANG:-}\"\n", encoding="utf-8")
+            fake_shell.chmod(0o755)
+            r_auto = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "frontier-shell")],
+                env={
+                    "HOME": str(td_p),
+                    "SHELL": str(fake_shell),
+                    "LANG": "ru_RU.UTF-8",
+                    "FRONTIER_AUTO_SHELL": "1",
+                    "PATH": "/usr/bin:/bin",
+                },
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
+            self.assertEqual(r_auto.stdout.strip(), "LOCAL_LOGIN_SHELL:-l|AUTO=UNSET|LANG=ru_RU.UTF-8")
+
+            # 3b. claude-shim never recurses infinitely when PATH contains only SELF_DIR and PWD == SELF_DIR
+            r_norec = subprocess.run(
+                ["/bin/bash", str(shim), "--version"],
+                cwd=str(fbin),
+                env={"HOME": str(td_p), "PATH": str(fbin)},
+                text=True, capture_output=True, timeout=5,
+            )
+            self.assertEqual(r_norec.returncode, 127)
+            self.assertIn("Local claude binary not found", r_norec.stderr)
+
+        # 4. vps/bin/code delegates to VS Code remote-cli ONLY when VSCODE_IPC_HOOK_CLI exists
+        with tempfile.TemporaryDirectory() as td:
+            rcli_dir = Path(td) / ".vscode-server" / "bin" / "abc" / "bin" / "remote-cli"
+            rcli_dir.mkdir(parents=True)
+            fake_rcli = rcli_dir / "code"
+            fake_rcli.write_text("#!/bin/sh\necho \"VSCODE_REMOTE_CLI:$*\"\n", encoding="utf-8")
+            fake_rcli.chmod(0o755)
+            ipc_sock = Path(td) / "vscode-ipc.sock"
+            ipc_sock.write_text("", encoding="utf-8")
+            r_ide = subprocess.run(
+                [sys.executable, str(REPO / "vps" / "bin" / "code"), "--wait", "COMMIT_EDITMSG"],
+                env={
+                    **os.environ,
+                    "VSCODE_IPC_HOOK_CLI": str(ipc_sock),
+                    "PATH": f"{rcli_dir}:{os.environ.get('PATH', '')}",
+                },
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r_ide.returncode, 0, r_ide.stderr)
+            self.assertEqual(r_ide.stdout.strip(), "VSCODE_REMOTE_CLI:--wait COMMIT_EDITMSG")
+
+            # Stale (unlinked) VSCODE_IPC_HOOK_CLI must NOT exec remote-cli (falls through to bridge/help)
+            ipc_sock.unlink()
+            r_stale = subprocess.run(
+                [sys.executable, str(REPO / "vps" / "bin" / "code"), "--help"],
+                env={
+                    **os.environ,
+                    "VSCODE_IPC_HOOK_CLI": str(ipc_sock),
+                    "PATH": f"{rcli_dir}:{os.environ.get('PATH', '')}",
+                },
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
+            self.assertIn("Usage: code", r_stale.stdout)
+
+    def test_wave85_sla_dialer_socks5_supervisor_pty_timeout_and_x11_clip_sync(self):
+        import pty
+        import select as _sel
+        import socket as _sock
+        import threading
+        import time
+
+        # 1. cc-ssh-dial.py --self-test (MSG_PEEK SSH-2.0 banner check passes SSH, rejects HTTP)
+        r_dial = subprocess.run(
+            [sys.executable, "-I", str(REPO / "mac" / "bin" / "cc-ssh-dial.py"), "--self-test"],
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(r_dial.returncode, 0, r_dial.stderr)
+        self.assertIn("CC_SSH_DIAL_SELF_TEST_OK", r_dial.stdout)
+
+        # 2. cc-x11-clip-sync.py --self-test (image filter, pbcopy SHA dedup, delayed socket push)
+        r_x11 = subprocess.run(
+            [sys.executable, "-I", str(REPO / "vps" / "bin" / "cc-x11-clip-sync.py"), "--self-test"],
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(r_x11.returncode, 0, r_x11.stderr)
+        self.assertIn("CC_X11_CLIP_SYNC_SELF_TEST_OK", r_x11.stdout)
+
+        # 3. Fail-closed SOCKS5 supervisor: blocks IPv6 ATYP=0x04, heals & recovers across upstream restart,
+        #    and fails closed if upstream never comes back
+        # Reserve an unused ephemeral port for upstream so supervisor starts while upstream is DOWN
+        probe_s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        probe_s.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+        probe_s.bind(("127.0.0.1", 0))
+        up_port = probe_s.getsockname()[1]
+        probe_s.close()
+
+        heals = []
+        up_stop = threading.Event()
+        up_ready = threading.Event()
+
+        def mock_upstream() -> None:
+            up_ready.wait(timeout=3.0)
+            srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            srv.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", up_port))
+            srv.listen(4)
+            srv.settimeout(0.3)
+            try:
+                while not up_stop.is_set():
+                    try:
+                        c, _ = srv.accept()
+                    except _sock.timeout:
+                        continue
+                    with c:
+                        g = c.recv(16)
+                        if not g.startswith(b"\x05"):
+                            continue
+                        c.sendall(b"\x05\x00")
+                        req = c.recv(256)
+                        if not req.startswith(b"\x05\x01\x00"):
+                            continue
+                        c.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+                        payload = c.recv(64)
+                        c.sendall(b"ECHO:" + payload)
+            finally:
+                srv.close()
+
+        def heal_cb() -> None:
+            heals.append(1)
+            threading.Timer(0.2, up_ready.set).start()
+
+        sup_stop = threading.Event()
+        up_thread = threading.Thread(target=mock_upstream, daemon=True)
+        up_thread.start()
+        sup_thread, listen_port = bridge.start_socks5_supervisor(
+            0, up_port, stop_event=sup_stop, total_deadline_s=4.0, reply_timeout_s=1.5, heal_cb=heal_cb,
+        )
+        self.assertIsNotNone(listen_port)
+        try:
+            # 3a. IPv6 ATYP=0x04 AND literal IPv6 in ATYP=0x03 must be rejected immediately with REP=0x08 (fail-closed)
+            with _sock.create_connection(("127.0.0.1", listen_port), timeout=2.0) as cs:
+                cs.sendall(b"\x05\x01\x00")
+                self.assertEqual(cs.recv(2), b"\x05\x00")
+                cs.sendall(b"\x05\x01\x00\x04" + (b"\x00" * 15 + b"\x01") + b"\x01\xbb")
+                rep = cs.recv(10)
+                self.assertEqual(rep[:2], b"\x05\x08")
+
+            with _sock.create_connection(("127.0.0.1", listen_port), timeout=2.0) as cs:
+                cs.sendall(b"\x05\x01\x00")
+                self.assertEqual(cs.recv(2), b"\x05\x00")
+                v6_lit = b"2606:4700:4700::1111"
+                cs.sendall(b"\x05\x01\x00\x03" + bytes([len(v6_lit)]) + v6_lit + b"\x01\xbb")
+                rep = cs.recv(10)
+                self.assertEqual(rep[:2], b"\x05\x08")
+
+            # 3b. CONNECT while upstream :up_port is initially DOWN triggers heal_cb and succeeds seamlessly!
+            with _sock.create_connection(("127.0.0.1", listen_port), timeout=4.0) as cs:
+                cs.settimeout(4.0)
+                cs.sendall(b"\x05\x01\x00")
+                self.assertEqual(cs.recv(2), b"\x05\x00")
+                host_b = b"claude.ai"
+                cs.sendall(b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + b"\x01\xbb")
+                rep = cs.recv(10)
+                self.assertEqual(rep[:2], b"\x05\x00")
+                cs.sendall(b"PING")
+                self.assertEqual(cs.recv(16), b"ECHO:PING")
+            self.assertGreaterEqual(len(heals), 1)
+        finally:
+            sup_stop.set()
+            up_stop.set()
+            up_ready.set()
+            sup_thread.join(timeout=2.0)
+            up_thread.join(timeout=2.0)
+
+        # 3c. Slow remote destination timeout on a healthy upstream MUST NOT invoke heal_cb (never kills vps-link!)
+        slow_stop = threading.Event()
+        slow_srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        slow_srv.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+        slow_srv.bind(("127.0.0.1", 0))
+        slow_port = slow_srv.getsockname()[1]
+        slow_srv.listen(2)
+        slow_srv.settimeout(0.3)
+
+        def slow_upstream() -> None:
+            try:
+                while not slow_stop.is_set():
+                    try:
+                        c, _ = slow_srv.accept()
+                    except _sock.timeout:
+                        continue
+                    with c:
+                        if c.recv(16).startswith(b"\x05"):
+                            c.sendall(b"\x05\x00")
+                            _ = c.recv(256)
+                            # Stall Phase B CONNECT reply past reply_timeout_s
+                            slow_stop.wait(timeout=2.0)
+            finally:
+                slow_srv.close()
+
+        slow_heals = []
+        st_thr = threading.Thread(target=slow_upstream, daemon=True)
+        st_thr.start()
+        sup_stop_slow = threading.Event()
+        sup_t_slow, lp_slow = bridge.start_socks5_supervisor(
+            0, slow_port, stop_event=sup_stop_slow, total_deadline_s=2.0, reply_timeout_s=0.4, heal_cb=lambda: slow_heals.append(1),
+        )
+        self.assertIsNotNone(lp_slow)
+        try:
+            with _sock.create_connection(("127.0.0.1", lp_slow), timeout=3.0) as cs:
+                cs.settimeout(3.0)
+                cs.sendall(b"\x05\x01\x00")
+                self.assertEqual(cs.recv(2), b"\x05\x00")
+                cs.sendall(b"\x05\x01\x00\x01\x01\x01\x01\x01\x01\xbb")
+                rep = cs.recv(10)
+                self.assertEqual(rep[:2], b"\x05\x04")
+            self.assertEqual(slow_heals, [])
+        finally:
+            sup_stop_slow.set()
+            slow_stop.set()
+            sup_t_slow.join(timeout=2.0)
+            st_thr.join(timeout=2.0)
+
+        # 3d. Fail-closed when upstream stays dead (never falls back to direct internet)
+        dead_s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        dead_s.bind(("127.0.0.1", 0))
+        dead_port = dead_s.getsockname()[1]
+        dead_s.close()
+        sup_stop2 = threading.Event()
+        sup_t2, lp2 = bridge.start_socks5_supervisor(
+            0, dead_port, stop_event=sup_stop2, total_deadline_s=0.6, reply_timeout_s=0.3, heal_cb=lambda: None,
+        )
+        self.assertIsNotNone(lp2)
+        try:
+            with _sock.create_connection(("127.0.0.1", lp2), timeout=3.0) as cs:
+                cs.settimeout(3.0)
+                cs.sendall(b"\x05\x01\x00")
+                self.assertEqual(cs.recv(2), b"\x05\x00")
+                cs.sendall(b"\x05\x01\x00\x01\x01\x01\x01\x01\x01\xbb")
+                rep = cs.recv(10)
+                self.assertEqual(rep[:2], b"\x05\x01")
+        finally:
+            sup_stop2.set()
+            sup_t2.join(timeout=2.0)
+
+        # 4. cc-pty-wrap.py --connect-timeout returns 75 if OSC marker never arrives, and 0 on OSC 0/1/2 (Mosh!)
+        def run_pty_in_pseudo_tty(cmd: list[str]) -> int:
+            pid, mfd = pty.fork()
+            if pid == 0:
+                os.execv(cmd[0], cmd)
+            deadline = time.monotonic() + 8.0
+            rc_out: int | None = None
+            while time.monotonic() < deadline:
+                r, _, _ = _sel.select([mfd], [], [], 0.1)
+                if r:
+                    try:
+                        if not os.read(mfd, 4096):
+                            break
+                    except OSError:
+                        break
+                wpid, st = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    rc_out = os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st)
+                    break
+            if rc_out is None:
+                wait_dl = time.monotonic() + 2.0
+                while time.monotonic() < wait_dl:
+                    wpid, st = os.waitpid(pid, os.WNOHANG)
+                    if wpid == pid:
+                        rc_out = os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st)
+                        break
+                    time.sleep(0.02)
+            if rc_out is None:
+                os.kill(pid, 9)
+                _, st = os.waitpid(pid, 0)
+                rc_out = 128 + os.WTERMSIG(st) if os.WIFSIGNALED(st) else -1
+            os.close(mfd)
+            return rc_out
+
+        rc_to = run_pty_in_pseudo_tty([
+            sys.executable, str(REPO / "mac" / "bin" / "cc-pty-wrap.py"),
+            "--connect-timeout", "0.5", "--", "/bin/sh", "-c", "sleep 3",
+        ])
+        self.assertEqual(rc_to, 75)
+
+        for osc_code in ("0", "1", "2"):
+            rc_ok = run_pty_in_pseudo_tty([
+                sys.executable, str(REPO / "mac" / "bin" / "cc-pty-wrap.py"),
+                "--connect-timeout", "2.0", "--",
+                "/bin/sh", "-c", rf"printf '\033]{osc_code};[VPS · SG] test\007'; sleep 0.25; exit 0",
+            ])
+            self.assertEqual(rc_ok, 0, f"OSC {osc_code} should satisfy connect marker")
+
+        # 5. vps/bin/{xdg-open,pbcopy,code} retry transparently when mac-bridge.sock appears 0.4s later
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td).resolve()
+            sock = td_p / "delayed-bridge.sock"
+            seen_actions: list[str] = []
+
+            def delayed_bridge() -> None:
+                time.sleep(0.4)
+                srv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+                srv.bind(str(sock))
+                srv.listen(4)
+                srv.settimeout(4.0)
+                try:
+                    for _ in range(3):
+                        conn, _ = srv.accept()
+                        with conn:
+                            raw = conn.recv(65536).decode("utf-8").strip()
+                            seen_actions.append(json.loads(raw)["action"])
+                            conn.sendall(b'{"ok": true}\n')
+                finally:
+                    srv.close()
+
+            bt = threading.Thread(target=delayed_bridge, daemon=True)
+            bt.start()
+            cli_env = {
+                **os.environ,
+                "CC_MAC_BRIDGE_SOCK": str(sock),
+                "CC_BRIDGE_RETRY_SEC": "2.5",
+                "FRONTIER_IDE_ALLOW_ROOT": str(td_p),
+            }
+            cli_env.pop("DISPLAY", None)
+            cli_env.pop("VSCODE_IPC_HOOK_CLI", None)
+            p1 = subprocess.run([sys.executable, str(REPO / "vps" / "bin" / "xdg-open"), "https://example.com"], env=cli_env, capture_output=True, text=True, timeout=6)
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            p2 = subprocess.run([sys.executable, str(REPO / "vps" / "bin" / "pbcopy")], input=b"retry-ok", env=cli_env, capture_output=True, timeout=6)
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            sample_f = td_p / "a.txt"
+            sample_f.write_text("hi\n", encoding="utf-8")
+            p3 = subprocess.run([sys.executable, str(REPO / "vps" / "bin" / "code"), str(sample_f)], env=cli_env, capture_output=True, text=True, timeout=6)
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            bt.join(timeout=4.0)
+            self.assertEqual(seen_actions, ["open_url", "set_clipboard", "open_ide"])
+
+        # 6. sshd-00-frontier.conf templates PerSourcePenalties (OpenSSH >= 9.8 safe) & dual-port;
+        #    nftables.conf allows TCP { 22, 443 } and UDP 60000-60050
+        sshd_cfg = (REPO / "iac" / "configs" / "sshd-00-frontier.conf").read_text(encoding="utf-8")
+        self.assertIn("__SSH_PENALTIES__", sshd_cfg)
+        self.assertIn("__SSH_PORTS__", sshd_cfg)
+        self.assertIn("PerSourcePenalties=no", (REPO / "iac" / "deploy-release.sh").read_text(encoding="utf-8"))
+        nft_cfg = (REPO / "iac" / "configs" / "nftables.conf").read_text(encoding="utf-8")
+        self.assertIn("tcp dport { 22, 443 }", nft_cfg)
+        self.assertIn("udp dport 60000-60050", nft_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

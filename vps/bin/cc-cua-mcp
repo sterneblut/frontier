@@ -22,6 +22,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 
 UID = os.getuid()
 CLIENT_SOCK = os.environ.get("FRONTIER_CUA_CLIENT_SOCK") or f"/run/user/{UID}/cua-mcp.sock"
@@ -42,45 +43,57 @@ def _read_one_line(sock: socket.socket, max_bytes: int = 65536) -> bytes:
     return bytes(buf)
 
 
-def probe_client_bridge(timeout_s: float = 2.0) -> tuple[socket.socket | None, dict]:
+def probe_client_bridge(timeout_s: float = 2.0, retry_s: float = 0.0) -> tuple[socket.socket | None, dict]:
     """Connect to client Unix socket and run zero-spawn `frontier/status`.
 
     Returns `(open_socket_if_ready, meta)`. When `ready` is True, the returned socket stays
     connected and ready for MCP `initialize` with zero extra roundtrip; otherwise it is closed.
     """
-    if not os.path.exists(CLIENT_SOCK):
-        return None, {"socketLive": False, "ready": False, "installed": False, "enabled": False}
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        s.settimeout(timeout_s)
-        s.connect(CLIENT_SOCK)
-        s.sendall(b'{"jsonrpc":"2.0","id":"frontier-probe","method":"frontier/status"}\n')
-        raw = _read_one_line(s)
-        if not raw:
-            s.close()
-            return None, {"socketLive": True, "ready": False, "installed": False, "enabled": False}
-        resp = json.loads(raw.decode("utf-8", errors="replace"))
-        res = resp.get("result") if isinstance(resp, dict) else None
-        if not isinstance(res, dict):
-            s.close()
-            return None, {"socketLive": True, "ready": False, "installed": False, "enabled": False}
-        meta = {
-            "socketLive": True,
-            "ready": bool(res.get("ready")),
-            "installed": bool(res.get("installed")),
-            "enabled": bool(res.get("enabled")),
-        }
-        if meta["ready"]:
-            s.settimeout(None)
-            return s, meta
-        s.close()
-        return None, meta
-    except (OSError, ValueError):
+    deadline = time.monotonic() + max(0.0, retry_s)
+    last_meta = {"socketLive": False, "ready": False, "installed": False, "enabled": False}
+    while True:
+        if not os.path.exists(CLIENT_SOCK):
+            if time.monotonic() >= deadline:
+                return None, last_meta
+            time.sleep(0.25)
+            continue
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
+            s.settimeout(timeout_s)
+            s.connect(CLIENT_SOCK)
+            s.sendall(b'{"jsonrpc":"2.0","id":"frontier-probe","method":"frontier/status"}\n')
+            raw = _read_one_line(s)
+            if not raw:
+                s.close()
+                last_meta = {"socketLive": True, "ready": False, "installed": False, "enabled": False}
+                if time.monotonic() >= deadline:
+                    return None, last_meta
+                time.sleep(0.25)
+                continue
+            resp = json.loads(raw.decode("utf-8", errors="replace"))
+            res = resp.get("result") if isinstance(resp, dict) else None
+            if not isinstance(res, dict):
+                s.close()
+                return None, {"socketLive": True, "ready": False, "installed": False, "enabled": False}
+            meta = {
+                "socketLive": True,
+                "ready": bool(res.get("ready")),
+                "installed": bool(res.get("installed")),
+                "enabled": bool(res.get("enabled")),
+            }
+            if meta["ready"]:
+                s.settimeout(None)
+                return s, meta
             s.close()
-        except OSError:
-            pass
-        return None, {"socketLive": False, "ready": False, "installed": False, "enabled": False}
+            return None, meta
+        except (OSError, ValueError):
+            try:
+                s.close()
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                return None, last_meta
+            time.sleep(0.25)
 
 
 def resolve_vps_cua_bin() -> str | None:
@@ -195,7 +208,14 @@ def main() -> int:
     if target == "vps":
         return exec_vps_cua_mcp()
 
-    sock, meta = probe_client_bridge()
+    retry_s = 2.5 if target == "client" else (1.2 if os.path.exists(CLIENT_SOCK) else 0.0)
+    raw_retry = os.environ.get("FRONTIER_CUA_RETRY_SEC")
+    if raw_retry is not None:
+        try:
+            retry_s = max(0.0, float(raw_retry))
+        except ValueError:
+            retry_s = 0.0
+    sock, meta = probe_client_bridge(retry_s=retry_s)
     if sock is not None:
         return bridge_stdio_socket(sock)
 

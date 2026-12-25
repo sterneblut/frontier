@@ -89,6 +89,8 @@ for f in frontier-shell cc-pty-wrap.py cc-auth-browser cc-dictate cc-smart-paste
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
 done
+# Install non-interactive `claude` executable shim strictly inside ~/.frontier/bin (never replacing ~/.local/bin/claude)
+install -m 755 "$INSTALL_ROOT/mac/bin/claude-shim" "$HOME/.frontier/bin/claude"
 rm -f "$HOME/.frontier/bin/cc"
 install -m 755 "$INSTALL_ROOT/iac/backup-logs.sh" "$HOME/.frontier/bin/cc-backup-logs"
 ln -sf "$INSTALL_ROOT/mac/bin/cc-mac-quarantine.sh" "$HOME/.local/bin/cc-mac-quarantine"
@@ -104,7 +106,7 @@ if (( NO_SHELL_RC == 0 )); then
     if [[ -f "$rc_f" ]] && grep -Fq "# >>> frontier >>>" "$rc_f" 2>/dev/null; then
       continue
     fi
-    if [[ ! -f "$rc_f" && "$(basename "$rc_f")" != ".bashrc" ]]; then
+    if [[ ! -f "$rc_f" ]] && ! [[ ! -e "$rc_f" && ! -L "$rc_f" && "$(basename "$rc_f")" == ".bashrc" ]]; then
       continue
     fi
     {
@@ -116,20 +118,9 @@ if (( NO_SHELL_RC == 0 )); then
 fi
 
 # 2. Merge target parameters safely into ~/.frontier/target.env (atomic 0600, shlex-quoted)
-DEFAULT_WRAP_CLAUDE=$(python3 - "$HOME/.claude/settings.json" <<'PY'
-import json, os, sys
-p = sys.argv[1]
-if os.path.isfile(p):
-    try:
-        env_map = (json.load(open(p, encoding="utf-8")).get("env") or {})
-        if isinstance(env_map, dict) and str(env_map.get("ANTHROPIC_BASE_URL") or "").strip():
-            print("0")
-            sys.exit(0)
-    except Exception:
-        pass
-print("1")
-PY
-)
+# Default FRONTIER_WRAP_CLAUDE=1 on install so `claude` works on the server right away
+# (running `frontier off` or `frontier wrap off` switches back to local anytime).
+DEFAULT_WRAP_CLAUDE="1"
 python3 - "$TARGET_ENV" "$VPS_IP" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$REPO_FOR_ENV" "$ADMIN_USER" "$SSH_KEY" "$DEFAULT_WRAP_CLAUDE" <<'PY'
 import os, shlex, sys, tempfile
 path, ip, loc, tz, repo, admin, key, default_wrap = sys.argv[1:9]
@@ -254,7 +245,8 @@ Host frontier-vps
     ControlMaster auto
     ControlPath ~/.frontier/cm-%r@%h:%p
     ControlPersist 24h
-    ServerAliveInterval 10
+    ConnectTimeout 14
+    ServerAliveInterval 15
     ServerAliveCountMax 3
     TCPKeepAlive yes
     IPQoS ef
@@ -269,6 +261,7 @@ Host frontier-vps-admin
     ForwardAgent no
     AddressFamily inet
     SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+    ConnectTimeout 14
     ServerAliveInterval 15
     ServerAliveCountMax 3
     IPQoS ef
@@ -282,9 +275,10 @@ PY
 
 CLAUDE_UID="1001"
 if (( DRY_RUN == 0 )); then
-  CLAUDE_UID=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no frontier-vps 'id -u' 2>/dev/null || echo "1001")
+  CLAUDE_UID=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=no frontier-vps 'id -u' 2>/dev/null || echo "1001")
 fi
 SOCKS_PORT="${CC_AUTH_SOCKS_PORT:-10880}"
+UPSTREAM_SOCKS_PORT="${CC_UPSTREAM_SOCKS_PORT:-$((SOCKS_PORT + 1))}"
 UNIT_DIR="$HOME/.config/systemd/user"
 LAUNCH_PATH="${HOME}/.frontier/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
 
@@ -325,16 +319,16 @@ UNIT
 
 cat > "$UNIT_DIR/frontier-vps-link.service" <<UNIT
 [Unit]
-Description=Frontier VPS Reverse Bridges & SOCKS5 Tunnel
+Description=Frontier VPS Reverse Bridges & Upstream SOCKS5 Tunnel
 After=network-online.target frontier-mac-bridge.service frontier-cua-bridge.service
 Wants=frontier-mac-bridge.service frontier-cua-bridge.service
 
 [Service]
 Type=simple
 Environment=PATH=${LAUNCH_PATH}
-ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o LogLevel=ERROR -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -R /run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock -R /run/user/${CLAUDE_UID}/cua-mcp.sock:${HOME}/.frontier/cua-mcp.sock -D 127.0.0.1:${SOCKS_PORT} frontier-vps
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=14 -o LogLevel=ERROR -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ExitOnForwardFailure=yes -R /run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock -R /run/user/${CLAUDE_UID}/cua-mcp.sock:${HOME}/.frontier/cua-mcp.sock -D 127.0.0.1:${UPSTREAM_SOCKS_PORT} frontier-vps
 Restart=always
-RestartSec=3
+RestartSec=1
 
 [Install]
 WantedBy=default.target

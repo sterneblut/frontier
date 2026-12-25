@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -53,23 +54,45 @@ def load_synced_projects() -> list[tuple[str, Path]]:
     return out
 
 
+def _retry_budget_s() -> float:
+    raw = os.environ.get("CC_BRIDGE_RETRY_SEC")
+    if raw is not None:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 0.0
+    return 4.5 if SOCK_PATH.startswith("/run/user/") else 0.3
+
+
 def send_request(payload: dict) -> dict:
-    if not os.path.exists(SOCK_PATH):
-        raise RuntimeError(f"Client bridge socket unavailable at {SOCK_PATH} (check com.frontier.vps-link)")
     raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(40.0)
-        s.connect(SOCK_PATH)
-        s.sendall(raw)
-        s.shutdown(socket.SHUT_WR)
-        chunks = []
-        while True:
-            buf = s.recv(65536)
-            if not buf:
+    deadline = time.monotonic() + _retry_budget_s()
+    last_err: Exception | None = None
+    while True:
+        try:
+            if not os.path.exists(SOCK_PATH):
+                raise FileNotFoundError(f"Client bridge socket unavailable at {SOCK_PATH} (check com.frontier.vps-link)")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(40.0)
+                s.connect(SOCK_PATH)
+                s.sendall(raw)
+                s.shutdown(socket.SHUT_WR)
+                chunks = []
+                while True:
+                    buf = s.recv(65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+            resp_text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            if not resp_text:
+                raise ConnectionResetError("empty response from client bridge")
+            return json.loads(resp_text)
+        except OSError as exc:
+            last_err = exc
+            if time.monotonic() >= deadline:
                 break
-            chunks.append(buf)
-    resp_text = b"".join(chunks).decode("utf-8", errors="replace").strip()
-    return json.loads(resp_text) if resp_text else {"ok": False, "error": "empty response"}
+            time.sleep(0.25)
+    raise RuntimeError(str(last_err or f"Client bridge socket unavailable at {SOCK_PATH}"))
 
 
 def unwrap_file_uri(arg: str) -> tuple[str | None, str | None]:

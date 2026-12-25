@@ -8,34 +8,81 @@ mirrors to local DISPLAY=:99 xclip when available.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import time
 
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
+PBCOPY_SHA_PATH = f"/run/user/{os.getuid()}/cc-pbcopy.sha256"
 MAX_BYTES = 2 * 1024 * 1024
 
 
+def _retry_budget_s() -> float:
+    raw = os.environ.get("CC_BRIDGE_RETRY_SEC")
+    if raw is not None:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 0.0
+    return 4.5 if SOCK_PATH.startswith("/run/user/") else 0.3
+
+
+def _record_pbcopy_sha(data: bytes) -> None:
+    try:
+        parent = os.path.dirname(PBCOPY_SHA_PATH)
+        if not os.path.isdir(parent):
+            return
+        digest = hashlib.sha256(data).hexdigest()
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=".cc-pbcopy-sha.")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(digest + "\n")
+            os.replace(tmp, PBCOPY_SHA_PATH)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def send_clipboard(text: str) -> dict:
-    if not os.path.exists(SOCK_PATH):
-        raise RuntimeError(f"Client bridge socket unavailable at {SOCK_PATH}")
     raw = (json.dumps({"action": "set_clipboard", "text": text}, ensure_ascii=False) + "\n").encode("utf-8")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(10.0)
-        s.connect(SOCK_PATH)
-        s.sendall(raw)
-        s.shutdown(socket.SHUT_WR)
-        chunks = []
-        while True:
-            buf = s.recv(65536)
-            if not buf:
+    deadline = time.monotonic() + _retry_budget_s()
+    last_err: Exception | None = None
+    while True:
+        try:
+            if not os.path.exists(SOCK_PATH):
+                raise FileNotFoundError(f"Client bridge socket unavailable at {SOCK_PATH}")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(10.0)
+                s.connect(SOCK_PATH)
+                s.sendall(raw)
+                s.shutdown(socket.SHUT_WR)
+                chunks = []
+                while True:
+                    buf = s.recv(65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+            resp_text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            if not resp_text:
+                raise ConnectionResetError("empty response from client bridge")
+            return json.loads(resp_text)
+        except OSError as exc:
+            last_err = exc
+            if time.monotonic() >= deadline:
                 break
-            chunks.append(buf)
-    resp_text = b"".join(chunks).decode("utf-8", errors="replace").strip()
-    return json.loads(resp_text) if resp_text else {"ok": False, "error": "empty response"}
+            time.sleep(0.25)
+    raise RuntimeError(str(last_err or f"Client bridge socket unavailable at {SOCK_PATH}"))
 
 
 def main() -> int:
@@ -47,6 +94,7 @@ def main() -> int:
 
     # Best-effort mirror to local Xvfb :99 clipboard even when DISPLAY is unset (e.g. non-tmux SSH)
     if shutil.which("xclip"):
+        _record_pbcopy_sha(data)
         try:
             xenv = {**os.environ, "DISPLAY": os.environ.get("DISPLAY") or ":99"}
             subprocess.run(

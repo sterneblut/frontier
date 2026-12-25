@@ -16,8 +16,10 @@ Security boundaries:
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import concurrent.futures
+import errno
 import ipaddress
 import json
 import os
@@ -48,8 +50,11 @@ MAX_FILE_AGE_S = 24 * 3600
 MAX_FRAME_BYTES = 70 * 1024 * 1024  # 70 MiB JSON frame cap
 MAX_CLIPBOARD_BYTES = 2 * 1024 * 1024  # 2 MiB UTF-8 clipboard push cap
 CONN_DEADLINE_S = 15.0
-DEFAULT_PROTECTED_PORTS = {9222, 9229, 10880, 47300, 47301}
+DEFAULT_PROTECTED_PORTS = {9222, 9229, 10880, 10881, 47300, 47301}
 SHAREABLE_TOP_DIRS = ("Desktop", "Downloads", "Documents", "Pictures", "Movies")
+
+SOCKS_HEAL_LOCK = threading.Lock()
+_LAST_VPS_LINK_HEAL_TS = -1e9
 
 CONFIRM_PUSH_LOCK = threading.Lock()
 CONFIRM_COOLDOWN_SEC = 3.0
@@ -486,6 +491,9 @@ def handle_payload(req: dict) -> dict:
     dry_run = bool(req.get("dry_run")) or os.environ.get("CC_BRIDGE_DRY_RUN") == "1"
     protected_ports = load_protected_ports()
 
+    if action == "ping":
+        return {"ok": True, "pong": True}
+
     if action == "open_url":
         url = str(req.get("url") or "").strip()
         try:
@@ -580,7 +588,8 @@ def handle_payload(req: dict) -> dict:
         return {"ok": True, "route": "open-synced-dir", "path": str(target)}
 
     if action == "open_push_file":
-        raw_obj = Path(Path(str(req.get("filename") or "file.bin")).name)
+        norm_filename = unicodedata.normalize("NFC", str(req.get("filename") or "file.bin"))
+        raw_obj = Path(Path(norm_filename).name)
         raw_ext = re.sub(r"[^A-Za-z0-9.]+", "", raw_obj.suffix.lower())[:10]
         raw_stem = re.sub(r"[^A-Za-z0-9._\-\u0400-\u04FF]+", "_", raw_obj.stem)[:110].strip("._") or "file"
         safe_name = f"{raw_stem}{raw_ext}" if raw_ext else raw_stem
@@ -891,8 +900,413 @@ def hydrate_linux_graphical_env() -> None:
             os.environ[k] = v
 
 
+def _load_target_env_map() -> dict[str, str]:
+    out: dict[str, str] = {}
+    if TARGET_ENV_FILE.is_file():
+        for raw in TARGET_ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if "=" in s and not s.startswith("#"):
+                k, v = s.split("=", 1)
+                v = v.strip()
+                try:
+                    toks = shlex.split(v)
+                    val = toks[0] if len(toks) == 1 else v.strip("\"'")
+                except ValueError:
+                    val = v.strip("\"'")
+                out[k.strip()] = val
+    return out
+
+
+def _is_ipv6_literal(host_bytes: bytes) -> bool:
+    try:
+        h = host_bytes.decode("ascii", errors="strict").strip()
+    except UnicodeDecodeError:
+        return False
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if ":" not in h:
+        return False
+    try:
+        return isinstance(ipaddress.ip_address(h.split("%", 1)[0]), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def trigger_vps_link_heal(min_interval_s: float = 6.0) -> bool:
+    """Debounced non-blocking restart of vps-link when upstream SOCKS5 is genuinely down."""
+    global _LAST_VPS_LINK_HEAL_TS
+    with SOCKS_HEAL_LOCK:
+        now = time.monotonic()
+        if (now - _LAST_VPS_LINK_HEAL_TS) < min_interval_s:
+            return False
+        _LAST_VPS_LINK_HEAL_TS = now
+
+    def _run() -> None:
+        try:
+            if sys.platform == "darwin":
+                subprocess.run(
+                    ["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.frontier.vps-link"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            elif shutil.which("systemctl"):
+                subprocess.run(
+                    ["systemctl", "--user", "restart", "frontier-vps-link.service"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+    return True
+
+
+async def _async_read_socks5_reply(reader: asyncio.StreamReader, timeout: float) -> tuple[int, bytes]:
+    hdr = await asyncio.wait_for(reader.readexactly(4), timeout=timeout)
+    if hdr[0] != 0x05:
+        raise OSError(f"invalid SOCKS5 reply version: {hdr[0]}")
+    rep = hdr[1]
+    atyp = hdr[3]
+    if atyp == 0x01:
+        rest = await asyncio.wait_for(reader.readexactly(6), timeout=timeout)
+    elif atyp == 0x03:
+        alen = await asyncio.wait_for(reader.readexactly(1), timeout=timeout)
+        rest = alen + await asyncio.wait_for(reader.readexactly(alen[0] + 2), timeout=timeout)
+    elif atyp == 0x04:
+        rest = await asyncio.wait_for(reader.readexactly(18), timeout=timeout)
+    else:
+        raise OSError(f"invalid SOCKS5 reply atyp: {atyp}")
+    return rep, hdr + rest
+
+
+async def _pipe_one_way(
+    src: asyncio.StreamReader,
+    dst: asyncio.StreamWriter,
+    last_activity: list[float],
+    idle_timeout_s: float = 300.0,
+) -> None:
+    try:
+        while True:
+            try:
+                chunk = await asyncio.wait_for(src.read(65536), timeout=30.0)
+            except asyncio.TimeoutError:
+                if (time.monotonic() - last_activity[0]) >= idle_timeout_s:
+                    break
+                continue
+            if not chunk:
+                break
+            last_activity[0] = time.monotonic()
+            dst.write(chunk)
+            await dst.drain()
+    except (ConnectionError, OSError, asyncio.CancelledError):
+        pass
+    finally:
+        try:
+            if dst.can_write_eof():
+                dst.write_eof()
+        except (OSError, RuntimeError):
+            pass
+
+
+async def _handle_socks5_stream(
+    c_reader: asyncio.StreamReader,
+    c_writer: asyncio.StreamWriter,
+    upstream_host: str,
+    upstream_port: int,
+    *,
+    sem: asyncio.Semaphore,
+    total_deadline_s: float = 14.0,
+    reply_timeout_s: float = 12.0,
+    idle_timeout_s: float = 300.0,
+    heal_cb=None,
+) -> None:
+    """Fail-closed asyncio SOCKS5 gateway (`127.0.0.1:10880` -> `127.0.0.1:10881`).
+
+    Never connects directly to any external network.
+    Separates local tunnel failures (Phase A: upstream refused/closed/unresponsive) from remote
+    destination latency (Phase B: slow third-party host), so one slow site NEVER kills healthy vps-link.
+    """
+    u_writer: asyncio.StreamWriter | None = None
+    try:
+        async with sem:
+            sock = c_writer.get_extra_info("socket")
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
+            # 1. SOCKS5 client greeting
+            hdr = await asyncio.wait_for(c_reader.readexactly(2), timeout=5.0)
+            if hdr[0] != 0x05:
+                return
+            nmethods = hdr[1]
+            if nmethods > 0:
+                methods = await asyncio.wait_for(c_reader.readexactly(nmethods), timeout=5.0)
+                if 0x00 not in methods:
+                    c_writer.write(b"\x05\xff")
+                    await c_writer.drain()
+                    return
+            c_writer.write(b"\x05\x00")
+            await c_writer.drain()
+
+            # 2. Read single SOCKS5 request header
+            req_hdr = await asyncio.wait_for(c_reader.readexactly(4), timeout=5.0)
+            if req_hdr[0] != 0x05:
+                return
+            cmd = req_hdr[1]
+            atyp = req_hdr[3]
+            if atyp == 0x01:
+                req_rest = await asyncio.wait_for(c_reader.readexactly(6), timeout=5.0)
+            elif atyp == 0x03:
+                alen = await asyncio.wait_for(c_reader.readexactly(1), timeout=5.0)
+                host_and_port = await asyncio.wait_for(c_reader.readexactly(alen[0] + 2), timeout=5.0)
+                if _is_ipv6_literal(host_and_port[:alen[0]]):
+                    # Fail-closed IPv6 literal rejection at the gateway
+                    c_writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                    await c_writer.drain()
+                    return
+                req_rest = alen + host_and_port
+            elif atyp == 0x04:
+                _ = await asyncio.wait_for(c_reader.readexactly(18), timeout=5.0)
+                # Fail-closed IPv6 rejection at the gateway
+                c_writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                await c_writer.drain()
+                return
+            else:
+                c_writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                await c_writer.drain()
+                return
+
+            if cmd != 0x01:
+                c_writer.write(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+                await c_writer.drain()
+                return
+
+            raw_connect_req = req_hdr + req_rest
+
+            # 3. Connect strictly to local upstream SSH SOCKS5 (`127.0.0.1:10881`)
+            deadline = time.monotonic() + max(0.5, total_deadline_s)
+            healed_once = False
+            raw_reply: bytes | None = None
+            rep_code = 0x01
+            u_reader: asyncio.StreamReader | None = None
+
+            while time.monotonic() < deadline:
+                rem = deadline - time.monotonic()
+                if rem <= 0.05:
+                    break
+                cand_r: asyncio.StreamReader | None = None
+                cand_w: asyncio.StreamWriter | None = None
+                # Phase A: local tunnel connect + local SOCKS5 greeting (proves vps-link process is up)
+                try:
+                    cand_r, cand_w = await asyncio.wait_for(
+                        asyncio.open_connection(upstream_host, upstream_port),
+                        timeout=min(1.5, rem),
+                    )
+                    usock = cand_w.get_extra_info("socket")
+                    if usock is not None:
+                        try:
+                            usock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError:
+                            pass
+                    cand_w.write(b"\x05\x01\x00")
+                    await cand_w.drain()
+                    ack = await asyncio.wait_for(cand_r.readexactly(2), timeout=min(2.0, rem))
+                    if ack != b"\x05\x00":
+                        raise OSError("upstream SOCKS5 rejected no-auth")
+                except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+                    if cand_w is not None:
+                        cand_w.close()
+                        try:
+                            await cand_w.wait_closed()
+                        except Exception:
+                            pass
+                    if heal_cb is not None and not healed_once:
+                        healed_once = True
+                        try:
+                            heal_cb()
+                        except Exception:
+                            pass
+                    sleep_for = min(0.25, max(0.0, deadline - time.monotonic()))
+                    if sleep_for > 0:
+                        await asyncio.sleep(sleep_for)
+                    continue
+
+                # Phase B: send CONNECT through live local upstream to VPS
+                try:
+                    cand_w.write(raw_connect_req)
+                    await cand_w.drain()
+                    rep_code, raw_reply = await _async_read_socks5_reply(
+                        cand_r,
+                        timeout=min(reply_timeout_s, max(0.3, deadline - time.monotonic())),
+                    )
+                    u_reader, u_writer = cand_r, cand_w
+                    break
+                except asyncio.TimeoutError:
+                    # Remote destination timed out while local vps-link socket stayed open:
+                    # NEVER kill healthy vps-link (would sever all tabs, mac-bridge & cua-mcp).
+                    cand_w.close()
+                    try:
+                        await cand_w.wait_closed()
+                    except Exception:
+                        pass
+                    raw_reply = b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00"
+                    rep_code = 0x04
+                    break
+                except (OSError, asyncio.IncompleteReadError):
+                    # Upstream vps-link closed/reset mid-CONNECT (tunnel just died): heal & retry
+                    cand_w.close()
+                    try:
+                        await cand_w.wait_closed()
+                    except Exception:
+                        pass
+                    if heal_cb is not None and not healed_once:
+                        healed_once = True
+                        try:
+                            heal_cb()
+                        except Exception:
+                            pass
+                    sleep_for = min(0.25, max(0.0, deadline - time.monotonic()))
+                    if sleep_for > 0:
+                        await asyncio.sleep(sleep_for)
+
+            if raw_reply is None:
+                c_writer.write(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
+                await c_writer.drain()
+                return
+
+            c_writer.write(raw_reply)
+            await c_writer.drain()
+            if rep_code != 0x00 or u_reader is None or u_writer is None:
+                return
+
+            last_act = [time.monotonic()]
+            t1 = asyncio.create_task(_pipe_one_way(c_reader, u_writer, last_act, idle_timeout_s=idle_timeout_s))
+            t2 = asyncio.create_task(_pipe_one_way(u_reader, c_writer, last_act, idle_timeout_s=idle_timeout_s))
+            await asyncio.gather(t1, t2, return_exceptions=True)
+    except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError, asyncio.CancelledError):
+        pass
+    finally:
+        for w in (u_writer, c_writer):
+            if w is not None:
+                w.close()
+                try:
+                    await w.wait_closed()
+                except Exception:
+                    pass
+
+
+def start_socks5_supervisor(
+    listen_port: int,
+    upstream_port: int,
+    *,
+    stop_event: threading.Event | None = None,
+    total_deadline_s: float = 14.0,
+    reply_timeout_s: float = 12.0,
+    idle_timeout_s: float = 300.0,
+    heal_cb=None,
+) -> tuple[threading.Thread, int | None]:
+    """Start fail-closed asyncio SOCKS5 supervisor on `127.0.0.1:<listen_port>` -> `127.0.0.1:<upstream_port>`."""
+    bound_port: list[int | None] = [None]
+    ready_ev = threading.Event()
+
+    def _run() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        async def _serve_loop() -> None:
+            server = None
+            sem = asyncio.Semaphore(256)
+            cb = heal_cb if heal_cb is not None else trigger_vps_link_heal
+            while stop_event is None or not stop_event.is_set():
+                try:
+                    server = await asyncio.start_server(
+                        lambda r, w: _handle_socks5_stream(
+                            r,
+                            w,
+                            "127.0.0.1",
+                            upstream_port,
+                            sem=sem,
+                            total_deadline_s=total_deadline_s,
+                            reply_timeout_s=reply_timeout_s,
+                            idle_timeout_s=idle_timeout_s,
+                            heal_cb=cb,
+                        ),
+                        host="127.0.0.1",
+                        port=listen_port,
+                        reuse_address=True,
+                        backlog=128,
+                    )
+                    actual_port = server.sockets[0].getsockname()[1] if server.sockets else listen_port
+                    bound_port[0] = actual_port
+                    ready_ev.set()
+                    print(
+                        f"cc-mac-bridge SOCKS5 supervisor listening on 127.0.0.1:{actual_port} -> 127.0.0.1:{upstream_port}",
+                        flush=True,
+                    )
+                    break
+                except OSError as exc:
+                    if exc.errno == errno.EADDRINUSE:
+                        await asyncio.sleep(0.4)
+                        continue
+                    ready_ev.set()
+                    return
+            if server is None:
+                ready_ev.set()
+                return
+            try:
+                async with server:
+                    while stop_event is None or not stop_event.is_set():
+                        await asyncio.sleep(0.15)
+            finally:
+                server.close()
+                try:
+                    await asyncio.wait_for(server.wait_closed(), timeout=1.0)
+                except Exception:
+                    pass
+
+        try:
+            loop.run_until_complete(_serve_loop())
+        finally:
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.close()
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    ready_ev.wait(timeout=2.0)
+    return t, bound_port[0]
+
+
 def serve() -> None:
     hydrate_linux_graphical_env()
+    enable_socks = os.environ.get("CC_MAC_BRIDGE_DISABLE_SOCKS") != "1" and (
+        os.environ.get("CC_MAC_BRIDGE_ENABLE_SOCKS") == "1"
+        or (os.environ.get("CC_BRIDGE_DRY_RUN") != "1" and not os.environ.get("CC_MAC_BRIDGE_LOCAL_SOCK"))
+    )
+    if enable_socks:
+        try:
+            tenv = _load_target_env_map()
+            listen_port = int(os.environ.get("CC_AUTH_SOCKS_PORT") or tenv.get("CC_AUTH_SOCKS_PORT") or "10880")
+            upstream_port = int(
+                os.environ.get("CC_UPSTREAM_SOCKS_PORT")
+                or tenv.get("CC_UPSTREAM_SOCKS_PORT")
+                or str(listen_port + 1)
+            )
+            if 1024 <= listen_port <= 65535 and 1024 <= upstream_port <= 65535 and listen_port != upstream_port:
+                start_socks5_supervisor(listen_port, upstream_port)
+        except ValueError:
+            pass
+
     SOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     if SOCK_PATH.parent.resolve() == FRONTIER_DIR.resolve():
         os.chmod(SOCK_PATH.parent, 0o700)

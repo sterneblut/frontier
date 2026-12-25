@@ -218,11 +218,53 @@ PY
       raw_name="${explicit_name:-$(basename -- "$local_dir")}"
       parent_name="$(basename -- "$(dirname -- "$local_dir")")"
       slug="$(python3 - "$projects_file" "$local_dir" "$raw_name" "$parent_name" "$explicit_name" <<'PY'
-import json, os, re, sys
+import hashlib, json, os, re, sys, unicodedata
 pf, loc, raw_name, parent_name, explicit = sys.argv[1:6]
-def clean(s):
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-._") or "project"
-slug = clean(raw_name)
+
+CYR_MAP = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    "і": "i", "ї": "yi", "є": "ye", "ґ": "g", "ў": "u",
+}
+
+def translit(s: str) -> str:
+    s = unicodedata.normalize("NFKC", s)
+    out = []
+    for ch in s:
+        low = ch.lower()
+        if low in CYR_MAP:
+            rep = CYR_MAP[low]
+            if ch.isupper() and rep:
+                rep = rep[0].upper() + rep[1:]
+            out.append(rep)
+        else:
+            out.append(ch)
+    folded = unicodedata.normalize("NFKD", "".join(out)).encode("ascii", "ignore").decode("ascii")
+    return folded
+
+def clean(s: str, fallback_seed: str = "") -> str:
+    # Mutagen session names only allow letters, digits, and hyphens (no '.' or '_')
+    ascii_s = translit(s)
+    res = re.sub(r"[^A-Za-z0-9-]+", "-", ascii_s).strip("-")
+    res = re.sub(r"-{2,}", "-", res)[:48].strip("-")
+    if res:
+        return res
+    seed = fallback_seed or s
+    if seed:
+        return "proj-" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8]
+    return "project"
+
+if explicit:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,47}", explicit):
+        print(f"ERROR: invalid --name '{explicit}' (allowed: letters, digits, and hyphens only, e.g. my-app).", file=sys.stderr)
+        sys.exit(2)
+    slug = explicit
+else:
+    slug = clean(raw_name, fallback_seed=raw_name)
+
 if os.path.exists(pf):
     try:
         projs = json.load(open(pf, encoding="utf-8")).get("projects") or []
@@ -232,10 +274,12 @@ if os.path.exists(pf):
             if explicit:
                 print(f"ERROR: project name '{slug}' is already registered for {taken[slug]}; pick another --name or run 'frontier sync rm {slug}' first.", file=sys.stderr)
                 sys.exit(2)
-            candidate = f"{clean(parent_name)}-{slug}"
+            p_slug = clean(parent_name, fallback_seed=parent_name)[:20].strip("-")
+            candidate = f"{p_slug}-{slug}"[:48].strip("-") if p_slug else f"{slug}-2"
             i = 2
             while candidate in taken and taken[candidate] != loc_real:
-                candidate = f"{clean(parent_name)}-{slug}-{i}"
+                suffix = f"-{i}"
+                candidate = (f"{p_slug}-{slug}" if p_slug else slug)[: 48 - len(suffix)].strip("-") + suffix
                 i += 1
             print(f"NOTE: project name '{slug}' already maps to {taken[slug]}; using '{candidate}'", file=sys.stderr)
             slug = candidate
@@ -266,45 +310,18 @@ set -euo pipefail
 mkdir -p "$1" /home/claude/.frontier
 REM_DIR
 
-      # Mirror client /Users/... or non-claude /home/... path symlink safely so server $PWD & clickable terminal links match client paths
-      if [[ "$local_dir" == /Users/* ]] || { [[ "$local_dir" == /home/* && "$local_dir" != /home/claude && "$local_dir" != /home/claude/* ]]; }; then
-        local parent_dir rem_link_args_q
-        parent_dir="$(dirname -- "$local_dir")"
-        rem_link_args_q="$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' "$parent_dir" "$remote_dir" "$local_dir")"
-        ssh -o BatchMode=yes frontier-vps-admin "bash -s -- ${rem_link_args_q}" <<'REM_LINK' 2>/dev/null || true
-set -euo pipefail
-SUDO=""; [[ $(id -u) -eq 0 ]] || SUDO="sudo"
-PARENT="$1"; TARGET="$2"; LINK_PATH="$3"
-case "$LINK_PATH" in
-  /Users/*) ;;
-  /home/claude|/home/claude/*) exit 0 ;;
-  /home/*)
-    TOP_USER=$(printf '%s' "$LINK_PATH" | awk -F/ '$2=="home"{print $3}')
-    if [[ -n "$TOP_USER" ]] && getent passwd "$TOP_USER" >/dev/null 2>&1; then
-      exit 0
-    fi
-    ;;
-  *) exit 0 ;;
-esac
-if [[ -e "$LINK_PATH" && ! -L "$LINK_PATH" ]]; then
-  exit 0
-fi
-if [[ ! -d "$PARENT" ]]; then
-  $SUDO mkdir -p "$PARENT"
-  $SUDO chmod 755 "$PARENT"
-fi
-$SUDO ln -sfn "$TARGET" "$LINK_PATH"
-REM_LINK
-      fi
-
-      # Register in local projects.json, capturing any replaced Mutagen alias to terminate
+      # Inspect any previously registered Mutagen alias for this folder WITHOUT mutating projects.json yet
       local replaced_muts
-      replaced_muts=$(python3 - "$projects_file" "$slug" "$local_dir" "$remote_dir" "$mut_name" <<'PY'
+      replaced_muts=$(python3 - "$projects_file" "$slug" "$local_dir" "$mut_name" <<'PY'
 import json, os, sys
-pf, name, local_d, remote_d, mut = sys.argv[1:6]
-d = json.load(open(pf, encoding="utf-8")) if os.path.exists(pf) else {"projects": []}
+pf, name, local_d, mut = sys.argv[1:5]
+if not os.path.exists(pf):
+    sys.exit(0)
+try:
+    d = json.load(open(pf, encoding="utf-8"))
+except Exception:
+    sys.exit(0)
 loc_real = os.path.realpath(local_d)
-kept = []
 replaced = set()
 for p in (d.get("projects") or []):
     same_name = p.get("name") == name
@@ -313,24 +330,12 @@ for p in (d.get("projects") or []):
         old_mut = p.get("mutagen")
         if old_mut and old_mut != mut:
             replaced.add(old_mut)
-    else:
-        kept.append(p)
-kept.append({"name": name, "local": local_d, "remote": remote_d, "mutagen": mut})
-d["projects"] = kept
-with open(pf, "w", encoding="utf-8") as f:
-    json.dump(d, f, indent=2, ensure_ascii=False)
-    f.write("\n")
-os.chmod(pf, 0o600)
 for old_m in sorted(replaced):
     print(old_m)
 PY
 )
-      ssh -o BatchMode=yes frontier-vps "mkdir -p /home/claude/.frontier && cat > /home/claude/.frontier/projects.json" < "$projects_file"
 
       mutagen daemon start >/dev/null 2>&1 || true
-      while IFS= read -r old_mut; do
-        [[ -n "$old_mut" ]] && mutagen sync terminate "$old_mut" >/dev/null 2>&1 || true
-      done <<< "$replaced_muts"
       mutagen sync terminate "$mut_name" >/dev/null 2>&1 || true
 
       local extra_ignores=()
@@ -355,6 +360,7 @@ PY
       if [[ "$local_dir" == "$REPO_ROOT" ]]; then
         extra_ignores+=(--ignore="mac/bin/cc-pasteboard")
       fi
+      # Create Mutagen sync BEFORE committing projects.json or the remote symlink so a failed sync never poisons state
       mutagen sync create \
         --name="$mut_name" \
         --sync-mode=two-way-safe \
@@ -390,6 +396,62 @@ PY
         "${extra_ignores[@]+"${extra_ignores[@]}"}" \
         "$local_dir" \
         "frontier-vps:${remote_dir}"
+
+      while IFS= read -r old_mut; do
+        [[ -n "$old_mut" ]] && mutagen sync terminate "$old_mut" >/dev/null 2>&1 || true
+      done <<< "$replaced_muts"
+
+      # Mirror client /Users/... or non-claude /home/... path symlink safely so server $PWD & clickable terminal links match client paths
+      if [[ "$local_dir" == /Users/* ]] || { [[ "$local_dir" == /home/* && "$local_dir" != /home/claude && "$local_dir" != /home/claude/* ]]; }; then
+        local parent_dir rem_link_args_q
+        parent_dir="$(dirname -- "$local_dir")"
+        rem_link_args_q="$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' "$parent_dir" "$remote_dir" "$local_dir")"
+        ssh -o BatchMode=yes frontier-vps-admin "bash -s -- ${rem_link_args_q}" <<'REM_LINK' 2>/dev/null || true
+set -euo pipefail
+SUDO=""; [[ $(id -u) -eq 0 ]] || SUDO="sudo"
+PARENT="$1"; TARGET="$2"; LINK_PATH="$3"
+case "$LINK_PATH" in
+  /Users/*) ;;
+  /home/claude|/home/claude/*) exit 0 ;;
+  /home/*)
+    TOP_USER=$(printf '%s' "$LINK_PATH" | awk -F/ '$2=="home"{print $3}')
+    if [[ -n "$TOP_USER" ]] && getent passwd "$TOP_USER" >/dev/null 2>&1; then
+      exit 0
+    fi
+    ;;
+  *) exit 0 ;;
+esac
+if [[ -e "$LINK_PATH" && ! -L "$LINK_PATH" ]]; then
+  exit 0
+fi
+if [[ ! -d "$PARENT" ]]; then
+  $SUDO mkdir -p "$PARENT"
+  $SUDO chmod 755 "$PARENT"
+fi
+$SUDO ln -sfn "$TARGET" "$LINK_PATH"
+REM_LINK
+      fi
+
+      # Commit projects.json locally and on VPS only after Mutagen sync succeeded
+      python3 - "$projects_file" "$slug" "$local_dir" "$remote_dir" "$mut_name" <<'PY'
+import json, os, sys
+pf, name, local_d, remote_d, mut = sys.argv[1:6]
+d = json.load(open(pf, encoding="utf-8")) if os.path.exists(pf) else {"projects": []}
+loc_real = os.path.realpath(local_d)
+kept = []
+for p in (d.get("projects") or []):
+    same_name = p.get("name") == name
+    same_local = os.path.realpath(p.get("local", "")) == loc_real if p.get("local") else False
+    if not (same_name or same_local):
+        kept.append(p)
+kept.append({"name": name, "local": local_d, "remote": remote_d, "mutagen": mut})
+d["projects"] = kept
+with open(pf, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+os.chmod(pf, 0o600)
+PY
+      ssh -o BatchMode=yes frontier-vps "mkdir -p /home/claude/.frontier && cat > /home/claude/.frontier/projects.json" < "$projects_file"
       echo "$(t "Папка синхронизирована" "Folder synced"): ${slug} (${local_dir} <-> ${remote_dir})"
       ;;
     rm|remove)

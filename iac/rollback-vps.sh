@@ -94,6 +94,11 @@ if [[ -f "$PREV_DIR/vps/bin/cc-cua-mcp" ]]; then
 else
   rm -f /usr/local/bin/cc-cua-mcp
 fi
+if [[ -f "$PREV_DIR/vps/bin/cc-x11-clip-sync.py" ]]; then
+  install -m 755 "$PREV_DIR/vps/bin/cc-x11-clip-sync.py" /usr/local/bin/cc-x11-clip-sync
+else
+  rm -f /usr/local/bin/cc-x11-clip-sync
+fi
 CLAUDE_UID=$(id -u claude)
 RB_SAFE_WRITE=""
 if [[ -x /usr/local/libexec/cc-safe-write ]]; then
@@ -136,6 +141,35 @@ else
   fi
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload 2>/dev/null || true
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user restart cc-xvfb.service 2>/dev/null || true
+fi
+if [[ -f "$PREV_DIR/iac/configs/cc-x11-clip-sync.service" && -n "$RB_SAFE_WRITE" ]]; then
+  /usr/bin/python3 -I "$RB_SAFE_WRITE" "$PREV_DIR/iac/configs/cc-x11-clip-sync.service" /home/claude ".config/systemd/user/cc-x11-clip-sync.service" 644 claude:claude --dir-uid-gid claude:claude
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload 2>/dev/null || true
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable cc-x11-clip-sync.service 2>/dev/null || true
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user restart cc-x11-clip-sync.service 2>/dev/null || true
+else
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user disable --now cc-x11-clip-sync.service 2>/dev/null || true
+  if [[ -n "$RB_SAFE_WRITE" ]]; then
+    /usr/bin/python3 -I "$RB_SAFE_WRITE" --unlink /home/claude ".config/systemd/user/cc-x11-clip-sync.service" 2>/dev/null || true
+    /usr/bin/python3 -I "$RB_SAFE_WRITE" --unlink /home/claude ".config/systemd/user/default.target.wants/cc-x11-clip-sync.service" 2>/dev/null || true
+  fi
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user daemon-reload 2>/dev/null || true
+fi
+if [[ -f "$PREV_DIR/iac/configs/tmux.conf" && -n "$RB_SAFE_WRITE" ]]; then
+  _RB_TZ="UTC"
+  _RB_LOC="VPS"
+  if [[ -r /etc/cc-hygiene/config.env ]]; then
+    _RB_TZ=$(awk -F= '/^EXPECTED_TZ=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
+    _RB_LOC=$(awk -F= '/^EXPECTED_CF_LOC=/{gsub(/"/,"",$2); print $2; exit}' /etc/cc-hygiene/config.env)
+    _RB_TZ="${_RB_TZ:-UTC}"
+    _RB_LOC="${_RB_LOC:-VPS}"
+  fi
+  sed \
+    -e "s|__CLAUDE_UID__|${CLAUDE_UID}|g" \
+    -e "s|__EXPECTED_CF_LOC__|${_RB_LOC}|g" \
+    -e "s|__EXPECTED_TZ__|${_RB_TZ}|g" \
+    "$PREV_DIR/iac/configs/tmux.conf" > "$STAGE_DIR/tmux.conf"
+  /usr/bin/python3 -I "$RB_SAFE_WRITE" "$STAGE_DIR/tmux.conf" /home/claude ".tmux.conf" 644 claude:claude --dir-uid-gid claude:claude
 fi
 if [[ -f "$PREV_DIR/vps/bin/cc-cua-mcp" ]]; then
   sudo -u claude -H python3 -I - <<'MCP_RESTORE_PY'
@@ -240,9 +274,19 @@ if [[ -f "$PREV_DIR/iac/configs/sapfir-architect.service" ]]; then
     "$PREV_DIR/iac/configs/sapfir-architect.service" > /etc/systemd/system/sapfir-architect.service
   chmod 644 /etc/systemd/system/sapfir-architect.service
 fi
+SSH_PORT_443=1
+if ss -H -tlnp 'sport = :443' 2>/dev/null | grep -vqE 'sshd|systemd'; then
+  SSH_PORT_443=0
+fi
 if [[ -f "$PREV_DIR/iac/configs/ssh-socket-ipv4.conf" ]]; then
   install -d -m 755 /etc/systemd/system/ssh.socket.d
-  install -m 644 "$PREV_DIR/iac/configs/ssh-socket-ipv4.conf" /etc/systemd/system/ssh.socket.d/99-ipv4-only.conf
+  rm -f /etc/systemd/system/ssh.socket.d/99-ipv4-only.conf
+  if (( SSH_PORT_443 == 1 )); then
+    install -m 644 "$PREV_DIR/iac/configs/ssh-socket-ipv4.conf" /etc/systemd/system/ssh.socket.d/zz-frontier-ipv4.conf
+  else
+    printf '[Socket]\nListenStream=\nListenStream=0.0.0.0:22\n' > /etc/systemd/system/ssh.socket.d/zz-frontier-ipv4.conf
+    chmod 644 /etc/systemd/system/ssh.socket.d/zz-frontier-ipv4.conf
+  fi
 fi
 systemctl daemon-reload
 systemctl reenable cc-ipv6-lock.service >/dev/null 2>&1 || true
@@ -258,11 +302,24 @@ if [[ -f "$PREV_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
   if [[ -f /etc/ssh/sshd_config.d/00-frontier.conf ]]; then
     cp -a /etc/ssh/sshd_config.d/00-frontier.conf "$STAGE_DIR/00-frontier.conf.prev"
   fi
-  sed \
-    -e "s|__ADMIN_USER__|${ADMIN_USER}|g" \
-    -e "s|__PERMIT_ROOT_LOGIN__|${PERMIT_ROOT}|g" \
-    -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
-    "$PREV_DIR/iac/configs/sshd-00-frontier.conf" > "$STAGE_DIR/00-frontier.conf.new"
+  SSH_PENALTIES=""
+  if sshd -t -o "PerSourcePenalties=no" >/dev/null 2>&1; then
+    SSH_PENALTIES="PerSourcePenalties no"
+  fi
+  python3 - "$PREV_DIR/iac/configs/sshd-00-frontier.conf" "$STAGE_DIR/00-frontier.conf.new" "$ADMIN_USER" "$PERMIT_ROOT" "$CUR_TZ" "$SSH_PORT_443" "$SSH_PENALTIES" <<'PY'
+import sys
+src, dst, admin, permit, tz, p443, penalties = sys.argv[1:8]
+ports_blk = "Port 22\nPort 443" if p443 == "1" else "Port 22"
+txt = open(src, encoding="utf-8").read()
+txt = (
+    txt.replace("__SSH_PORTS__", ports_blk)
+       .replace("__SSH_PENALTIES__", penalties)
+       .replace("__ADMIN_USER__", admin)
+       .replace("__PERMIT_ROOT_LOGIN__", permit)
+       .replace("__EXPECTED_TZ__", tz)
+)
+open(dst, "w", encoding="utf-8").write(txt)
+PY
   install -m 644 "$STAGE_DIR/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
   if ! sshd -t; then
     if [[ -f "$STAGE_DIR/00-frontier.conf.prev" ]]; then
@@ -272,6 +329,7 @@ if [[ -f "$PREV_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
     fi
     exit 1
   fi
+  systemctl daemon-reload
   if systemctl is-active --quiet ssh.socket; then
     systemctl restart ssh.socket
   fi

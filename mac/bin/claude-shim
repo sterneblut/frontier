@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Frontier transparent `claude` executable shim (installed at ~/.frontier/bin/claude).
+# Ensures non-interactive shells, scripts, Makefiles, IDE tasks, and fish obey Frontier's
+# single-IP routing without replacing ~/.local/bin/claude.
+# Bypass anytime with FRONTIER_LOCAL=1 or `frontier off` / `frontier wrap off`.
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+SELF_DIR="$(cd "$(dirname "$SELF")" && pwd -P)"
+
+run_local_claude() {
+  local clean_path="" entry real_entry
+  local -a path_parts=()
+  IFS=':' read -r -a path_parts <<< "${PATH:-}"
+  for entry in "${path_parts[@]+"${path_parts[@]}"}"; do
+    [[ -n "$entry" ]] || continue
+    real_entry="$(CDPATH="" cd -- "$entry" 2>/dev/null && pwd -P || printf '%s' "$entry")"
+    if [[ "$real_entry" == "$SELF_DIR" ]]; then
+      continue
+    fi
+    clean_path="${clean_path:+${clean_path}:}${entry}"
+  done
+  local local_bin="" local_dir=""
+  if [[ -n "$clean_path" ]]; then
+    local_bin="$(PATH="$clean_path" command -v claude 2>/dev/null || true)"
+    if [[ -n "$local_bin" && -x "$local_bin" ]]; then
+      local_dir="$(CDPATH="" cd -- "$(dirname -- "$local_bin")" 2>/dev/null && pwd -P || true)"
+      if [[ -n "$local_dir" && "$local_dir" != "$SELF_DIR" ]]; then
+        exec env PATH="$clean_path" "$local_bin" "$@"
+      fi
+    fi
+  fi
+  echo "Local claude binary not found (Frontier is off — run 'frontier on')." >&2
+  exit 127
+}
+
+if [[ "${FRONTIER_LOCAL:-0}" == "1" ]]; then
+  run_local_claude "$@"
+fi
+
+TARGET_ENV="$HOME/.frontier/target.env"
+WRAP="0"
+if [[ -r "$TARGET_ENV" ]]; then
+  HAS_IP=$(awk -F= '/^CC_EXPECTED_IPV4=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print v; exit}' "$TARGET_ENV" 2>/dev/null || true)
+  if [[ -n "$HAS_IP" ]]; then
+    WRAP=$(awk -F= '/^FRONTIER_WRAP_CLAUDE=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print tolower(v); exit}' "$TARGET_ENV" 2>/dev/null || true)
+    [[ -z "$WRAP" ]] && WRAP="1"
+  fi
+fi
+
+if [[ "$WRAP" != "0" && "$WRAP" != "off" && "$WRAP" != "false" && "$WRAP" != "no" ]]; then
+  SHELL_HELPER="$SELF_DIR/frontier-shell"
+  [[ -x "$SHELL_HELPER" ]] || SHELL_HELPER="$HOME/.frontier/bin/frontier-shell"
+  if [[ ! -x "$SHELL_HELPER" ]]; then
+    echo "Frontier is not connected yet. Run: frontier connect <vps_ip> (or FRONTIER_LOCAL=1 claude)" >&2
+    exit 1
+  fi
+  exec "$SHELL_HELPER" --claude "$@"
+fi
+
+run_local_claude "$@"

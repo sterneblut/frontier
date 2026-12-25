@@ -11,8 +11,19 @@ import json
 import os
 import socket
 import sys
+import time
 
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
+
+
+def _retry_budget_s() -> float:
+    raw = os.environ.get("CC_BRIDGE_RETRY_SEC")
+    if raw is not None:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 0.0
+    return 4.5 if SOCK_PATH.startswith("/run/user/") else 0.3
 
 
 def main() -> int:
@@ -24,26 +35,42 @@ def main() -> int:
     else:
         title, body = sys.argv[1], " ".join(sys.argv[2:])
 
-    if not os.path.exists(SOCK_PATH):
-        print(f"cc-notify: client bridge socket unavailable at {SOCK_PATH}", file=sys.stderr)
-        return 1
-
     payload = (json.dumps({"action": "notify", "title": title, "body": body}, ensure_ascii=False) + "\n").encode("utf-8")
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(8.0)
-            s.connect(SOCK_PATH)
-            s.sendall(payload)
-            s.shutdown(socket.SHUT_WR)
-            chunks = []
-            while True:
-                buf = s.recv(65536)
-                if not buf:
-                    break
-                chunks.append(buf)
-            resp = json.loads(b"".join(chunks).decode("utf-8", errors="replace").strip() or "{}")
-    except Exception as exc:
-        print(f"cc-notify: {exc}", file=sys.stderr)
+    deadline = time.monotonic() + _retry_budget_s()
+    resp: dict = {}
+    last_err: Exception | None = None
+    while True:
+        try:
+            if not os.path.exists(SOCK_PATH):
+                raise FileNotFoundError(f"client bridge socket unavailable at {SOCK_PATH}")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(8.0)
+                s.connect(SOCK_PATH)
+                s.sendall(payload)
+                s.shutdown(socket.SHUT_WR)
+                chunks = []
+                while True:
+                    buf = s.recv(65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+            raw_resp = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            if not raw_resp:
+                raise ConnectionResetError("empty response from client bridge")
+            resp = json.loads(raw_resp)
+            last_err = None
+            break
+        except OSError as exc:
+            last_err = exc
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        except Exception as exc:
+            print(f"cc-notify: {exc}", file=sys.stderr)
+            return 1
+
+    if last_err is not None:
+        print(f"cc-notify: {last_err}", file=sys.stderr)
         return 1
 
     if not resp.get("ok"):

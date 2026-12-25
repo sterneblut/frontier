@@ -12,12 +12,42 @@ TARGET_ENV="$HOME/.frontier/target.env"
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
 
 SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+TARGET_SESSION=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --session)
+      TARGET_SESSION="${2:?Missing --session name}"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: frontier paste [--session <tmux_session>]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -n "$TARGET_SESSION" && ! "$TARGET_SESSION" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+  echo "Invalid tmux session name: $TARGET_SESSION" >&2
+  exit 2
+fi
 
 paste_text_to_tmux() {
-  # Strip ESC (`\x1b`) to block bracketed-paste breakout (`\x1b[201~`) while preserving newlines/tabs
-  tr -d '\033' | ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" '
+  # Strip ESC (`\x1b`) to block bracketed-paste breakout (`\x1b[201~`) while preserving newlines/tabs.
+  # TARGET_SESSION is strictly validated against ^[A-Za-z0-9_-]{1,64}$ above.
+  tr -d '\033' | ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" "REQ_SESS='${TARGET_SESSION}'"'
     set -euo pipefail
-    TARGET=$(tmux list-clients -F "#{?#{m:*focused*,#{client_flags}},1,0} #{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$3}" || true)
+    TARGET=""
+    if [[ -n "$REQ_SESS" ]]; then
+      TARGET=$(tmux list-panes -t "=$REQ_SESS" -F "#{?pane_active,1,0} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$2}" || true)
+    fi
+    if [[ -z "$TARGET" ]]; then
+      TARGET=$(tmux list-clients -F "#{?#{m:*focused*,#{client_flags}},1,0} #{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$3}" || true)
+    fi
     if [[ -n "$TARGET" ]]; then
       tmux load-buffer -b frontier_paste -
       tmux paste-buffer -d -p -b frontier_paste -t "$TARGET"
@@ -31,9 +61,15 @@ paste_text_to_tmux() {
 }
 
 trigger_image_paste_in_tmux() {
-  ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" '
+  ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" "REQ_SESS='${TARGET_SESSION}'"'
     set -euo pipefail
-    TARGET=$(tmux list-clients -F "#{?#{m:*focused*,#{client_flags}},1,0} #{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$3}" || true)
+    TARGET=""
+    if [[ -n "$REQ_SESS" ]]; then
+      TARGET=$(tmux list-panes -t "=$REQ_SESS" -F "#{?pane_active,1,0} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$2}" || true)
+    fi
+    if [[ -z "$TARGET" ]]; then
+      TARGET=$(tmux list-clients -F "#{?#{m:*focused*,#{client_flags}},1,0} #{client_activity} #{pane_id}" 2>/dev/null | sort -rn | head -n1 | awk "{print \$3}" || true)
+    fi
     if [[ -n "$TARGET" ]]; then
       tmux send-keys -t "$TARGET" C-v
       echo "IMAGE_PASTED"
@@ -53,6 +89,9 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   if [[ "$RES" == "IMAGE_PUSHED" ]]; then
     trigger_image_paste_in_tmux
     exit 0
+  elif [[ "$RES" == "IMAGE_FAILED" ]]; then
+    echo "IMAGE_FAILED" >&2
+    exit 1
   elif [[ "$RES" == FILES:* ]]; then
     PATHS="${RES#FILES:}"
     printf '%s ' "$PATHS" | paste_text_to_tmux >/dev/null
