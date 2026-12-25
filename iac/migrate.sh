@@ -43,8 +43,22 @@ if [[ -n "$NEW_TZ" && ! "$NEW_TZ" =~ ^[A-Za-z0-9_/+.-]+$ ]]; then
   echo "Invalid timezone: $NEW_TZ" >&2
   exit 2
 fi
+NEW_SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o ConnectTimeout=14 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  DIAL_PY=""
+  if [[ -r "$HOME/.frontier/bin/cc-ssh-dial.py" ]]; then
+    DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
+  elif [[ -r "$REPO_ROOT/mac/bin/cc-ssh-dial.py" ]]; then
+    DIAL_PY="$REPO_ROOT/mac/bin/cc-ssh-dial.py"
+  fi
+  if [[ -n "$DIAL_PY" ]]; then
+    DIAL_PY_PROXY="$(/usr/bin/python3 -I -c 'import shlex,sys; print(shlex.quote(sys.argv[1]).replace("%", "%%"))' "$DIAL_PY")"
+    NEW_SSH_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p")
+  fi
+fi
+
 echo "=== Step 0/5: Verifying SSH access to new server ${ADMIN_USER}@${NEW_IP} before touching old host ==="
-ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -- "${ADMIN_USER}@${NEW_IP}" true || {
+ssh "${NEW_SSH_OPTS[@]}" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -- "${ADMIN_USER}@${NEW_IP}" true || {
   echo "ERROR: cannot reach ${ADMIN_USER}@${NEW_IP} via SSH; old server was NOT touched." >&2
   exit 1
 }
@@ -99,7 +113,7 @@ FRONTIER_CF_LOC="$NEW_LOC" FRONTIER_TZ="$NEW_TZ" "$SCRIPT_DIR/bootstrap-vps.sh" 
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
 mkdir -p "$HOME/.frontier" && chmod 700 "$HOME/.frontier"
 touch "$KNOWN_HOSTS" && chmod 600 "$KNOWN_HOSTS"
-NEW_PUB=$(ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -- "${ADMIN_USER}@${NEW_IP}" 'cat /etc/ssh/ssh_host_ed25519_key.pub' 2>/dev/null | awk '{print $1" "$2; exit}' || true)
+NEW_PUB=$(ssh "${NEW_SSH_OPTS[@]}" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -- "${ADMIN_USER}@${NEW_IP}" 'cat /etc/ssh/ssh_host_ed25519_key.pub' 2>/dev/null | awk '{print $1" "$2; exit}' || true)
 if [[ -n "$NEW_PUB" ]]; then
   ssh-keygen -R "$NEW_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1 || true
   printf '%s %s\n' "$NEW_IP" "$NEW_PUB" >> "$KNOWN_HOSTS"
@@ -107,7 +121,7 @@ fi
 
 # Read auto-detected CF_LOC & TZ from the newly provisioned server if omitted on CLI
 if [[ -z "$NEW_LOC" || -z "$NEW_TZ" ]]; then
-  RESOLVED=$(ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -- "${ADMIN_USER}@${NEW_IP}" \
+  RESOLVED=$(ssh "${NEW_SSH_OPTS[@]}" -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -- "${ADMIN_USER}@${NEW_IP}" \
     'SUDO=""; [ $(id -u) -eq 0 ] || SUDO="sudo"; $SUDO awk -F= "/^EXPECTED_(CF_LOC|TZ)=/{gsub(/\"/,\"\",\$2); print \$1\"=\"\$2}" /etc/cc-hygiene/config.env')
   while IFS='=' read -r k v; do
     case "$k" in
@@ -121,7 +135,7 @@ echo "=== Step 4/5: Restore encrypted transcripts & Architect state (excluding .
 LATEST_BACKUP="$(find_latest_backup)"
 if [[ -n "$LATEST_BACKUP" && -f "$LATEST_BACKUP" && -f "$KEY_FILE" ]]; then
   age -d -i "$KEY_FILE" "$LATEST_BACKUP" | \
-    ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -- "claude@${NEW_IP}" \
+    ssh "${NEW_SSH_OPTS[@]}" -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -- "claude@${NEW_IP}" \
       'tar -xzf - -C /home/claude --exclude=.claude.json --exclude=.claude/.credentials.json --exclude=.architect/state/host.pid --exclude=.architect/state/host.lock'
 fi
 

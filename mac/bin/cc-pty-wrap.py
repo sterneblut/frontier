@@ -23,6 +23,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -36,6 +37,10 @@ import time
 import tty
 from pathlib import Path
 from typing import Callable
+
+DARWIN_IP_BOUND_IF = 25
+UTUN_RE = re.compile(r"^utun\d+$")
+MOSH_UDP_REBIND_STALL_S = 2.0
 
 BRACKET_START = b"\x1b[200~"
 BRACKET_END = b"\x1b[201~"
@@ -202,7 +207,207 @@ def classify_dropped_files(
     return out
 
 
-def run_helper_draining_pty(cmd: list[str], timeout_s: float, master_fd: int | None = None) -> tuple[int, str]:
+def parse_darwin_vpn_utun(netstat_output: str) -> str | None:
+    """Parse macOS `netstat -rn -f inet` for an active `0/1 -> utunN` split-VPN tunnel."""
+    for line in netstat_output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "0/1":
+            if len(parts) >= 4 and UTUN_RE.match(parts[3]):
+                return parts[3]
+            for tok in parts[1:5]:
+                if UTUN_RE.match(tok):
+                    return tok
+    return None
+
+
+def detect_darwin_vpn_utun() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.check_output(
+            ["/usr/sbin/netstat", "-rn", "-f", "inet"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.8,
+        )
+    except Exception:
+        return None
+    return parse_darwin_vpn_utun(out)
+
+
+class _MoshUdpRelay:
+    """Zero-daemon localhost UDP relay that binds Mosh SSP datagrams to active macOS VPN `utunN`.
+
+    Avoids ISP DPI/TSPU 16-20 KiB UDP freezes when a split-VPN installs a `/32` host route
+    for the VPS IP out `en0`, while transparently rebinding to a fresh ephemeral UDP socket
+    across VPN NAT rotations, Wi-Fi <-> hotspot handoffs, or VPN on/off toggles.
+    Steady-state overhead: 0 threads, 0 subprocesses (netstat is only queried on startup,
+    kernel socket error, or >= 2.0s of unacknowledged client TX).
+    """
+
+    def __init__(self, remote_host: str, remote_port: int, *, force_relay: bool = False) -> None:
+        self.remote_host = remote_host
+        self.remote_port = remote_port
+        self.force_relay = force_relay
+        self.locked_client_addr: tuple[str, int] | None = None
+        self.candidate_client_addr: tuple[str, int] | None = None
+        self.bound_utun: str | None = None
+        self.unacked_tx_since: float | None = None
+        self.last_rebind_ts: float = 0.0
+        self.rebind_count: int = 0
+
+        self.local_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.local_sock.setblocking(False)
+        try:
+            os.set_inheritable(self.local_sock.fileno(), False)
+        except OSError:
+            pass
+        self.local_sock.bind(("127.0.0.1", 0))
+        self.local_port: int = int(self.local_sock.getsockname()[1])
+
+        self.rem_sock: socket.socket | None = None
+        self.rebind(time.monotonic())
+
+    def _open_rem_sock(self) -> socket.socket:
+        is_loopback = self.remote_host == "localhost" or self.remote_host.startswith("127.")
+        utun = detect_darwin_vpn_utun() if (sys.platform == "darwin" and not is_loopback) else None
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setblocking(False)
+        try:
+            os.set_inheritable(s.fileno(), False)
+        except OSError:
+            pass
+        try:
+            if utun and sys.platform == "darwin":
+                ifindex = socket.if_nametoindex(utun)
+                s.setsockopt(socket.IPPROTO_IP, DARWIN_IP_BOUND_IF, struct.pack("I", ifindex))
+            s.connect((self.remote_host, self.remote_port))
+            self.bound_utun = utun
+            return s
+        except OSError:
+            try:
+                s.close()
+            except OSError:
+                pass
+            if utun is not None and detect_darwin_vpn_utun() is None:
+                # VPN just dropped between detect and bind: retry unbound cleanly
+                s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s2.setblocking(False)
+                try:
+                    os.set_inheritable(s2.fileno(), False)
+                except OSError:
+                    pass
+                s2.connect((self.remote_host, self.remote_port))
+                self.bound_utun = None
+                return s2
+            raise
+
+    def rebind(self, now: float) -> bool:
+        self.last_rebind_ts = now
+        try:
+            new_s = self._open_rem_sock()
+        except OSError:
+            return False
+        old_s = self.rem_sock
+        self.rem_sock = new_s
+        self.unacked_tx_since = None
+        self.rebind_count += 1
+        if old_s is not None:
+            try:
+                old_s.close()
+            except OSError:
+                pass
+        return True
+
+    def select_fds(self) -> list[socket.socket]:
+        fds: list[socket.socket] = [self.local_sock]
+        if self.rem_sock is not None:
+            fds.append(self.rem_sock)
+        return fds
+
+    def handle_local_readable(self, now: float) -> None:
+        for _ in range(32):
+            try:
+                data, addr = self.local_sock.recvfrom(4096)
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+            if not data or addr[0] != "127.0.0.1" or not (16 <= len(data) <= 2048):
+                continue
+            if self.locked_client_addr is not None:
+                if addr != self.locked_client_addr:
+                    continue
+            else:
+                self.candidate_client_addr = addr
+            if self.rem_sock is None:
+                if (now - self.last_rebind_ts) < 1.0 or not self.rebind(now):
+                    continue
+            assert self.rem_sock is not None
+            try:
+                self.rem_sock.send(data)
+                if self.unacked_tx_since is None:
+                    self.unacked_tx_since = now
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR, errno.ENOBUFS, errno.ECONNREFUSED):
+                    continue
+                if (now - self.last_rebind_ts) >= 1.0 and self.rebind(now) and self.rem_sock is not None:
+                    try:
+                        self.rem_sock.send(data)
+                        if self.unacked_tx_since is None:
+                            self.unacked_tx_since = now
+                    except OSError:
+                        pass
+
+    def handle_rem_readable(self, now: float) -> None:
+        if self.rem_sock is None:
+            return
+        for _ in range(32):
+            try:
+                data = self.rem_sock.recv(4096)
+            except BlockingIOError:
+                return
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR, errno.ECONNREFUSED):
+                    return
+                if (now - self.last_rebind_ts) >= 1.0:
+                    self.rebind(now)
+                return
+            if not data:
+                return
+            self.unacked_tx_since = None
+            if self.locked_client_addr is None and self.candidate_client_addr is not None:
+                self.locked_client_addr = self.candidate_client_addr
+            if self.locked_client_addr is not None:
+                try:
+                    self.local_sock.sendto(data, self.locked_client_addr)
+                except OSError:
+                    pass
+
+    def maybe_rebind_stalled(self, now: float) -> None:
+        if (
+            self.unacked_tx_since is not None
+            and (now - self.unacked_tx_since) >= MOSH_UDP_REBIND_STALL_S
+            and (now - self.last_rebind_ts) >= MOSH_UDP_REBIND_STALL_S
+        ):
+            self.rebind(now)
+
+    def close(self) -> None:
+        for s in (self.local_sock, self.rem_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        self.rem_sock = None
+
+
+def run_helper_draining_pty(
+    cmd: list[str],
+    timeout_s: float,
+    master_fd: int | None = None,
+    udp_relay: _MoshUdpRelay | None = None,
+) -> tuple[int, str]:
     """Run a local helper subprocess while continuously draining master_fd -> stdout so streaming TUI never stalls."""
     if master_fd is None:
         try:
@@ -234,13 +439,24 @@ def run_helper_draining_pty(cmd: list[str], timeout_s: float, master_fd: int | N
             except Exception:
                 pass
             break
-        rlist = [master_fd] if out_eof else [master_fd, out_fd]
+        rlist: list[object] = [master_fd] if out_eof else [master_fd, out_fd]
+        rem_sock_snap = udp_relay.rem_sock if udp_relay is not None else None
+        if udp_relay is not None:
+            rlist.append(udp_relay.local_sock)
+            if rem_sock_snap is not None:
+                rlist.append(rem_sock_snap)
         try:
             ready, _, _ = select.select(rlist, [], [], min(0.05, remaining))
         except OSError as exc:
             if exc.errno == errno.EINTR:
                 continue
             break
+        now_h = time.monotonic()
+        if udp_relay is not None:
+            if udp_relay.local_sock in ready:
+                udp_relay.handle_local_readable(now_h)
+            if rem_sock_snap is not None and rem_sock_snap in ready and udp_relay.rem_sock is rem_sock_snap:
+                udp_relay.handle_rem_readable(now_h)
         if master_fd in ready:
             try:
                 pty_data = os.read(master_fd, 65536)
@@ -280,13 +496,18 @@ def run_helper_draining_pty(cmd: list[str], timeout_s: float, master_fd: int | N
     return rc, chunks.decode("utf-8", errors="replace")
 
 
-def push_dropped_files(files: list[Path], pusher: str | None = None, master_fd: int | None = None) -> list[str] | None:
+def push_dropped_files(
+    files: list[Path],
+    pusher: str | None = None,
+    master_fd: int | None = None,
+    udp_relay: _MoshUdpRelay | None = None,
+) -> list[str] | None:
     helper = pusher or resolve_helper("cc-push-drop-file")
     if not helper:
         return None
     remote_paths: list[str] = []
     for f in files:
-        rc, out = run_helper_draining_pty([helper, "--", str(f)], timeout_s=25.0, master_fd=master_fd)
+        rc, out = run_helper_draining_pty([helper, "--", str(f)], timeout_s=25.0, master_fd=master_fd, udp_relay=udp_relay)
         if rc != 0 or not out.strip():
             return None
         remote_paths.append(out.strip())
@@ -311,14 +532,20 @@ def write_all(fd: int, data: bytes) -> None:
             return
 
 
-def handle_ctrl_v(enqueue: Callable[[bytes], None], master_fd: int | None = None) -> None:
+def handle_ctrl_v(
+    enqueue: Callable[[bytes], None],
+    master_fd: int | None = None,
+    udp_relay: _MoshUdpRelay | None = None,
+) -> None:
     ru = is_ru_lang()
     if sys.platform == "darwin":
         pb_bin = resolve_helper("cc-pasteboard")
         if not pb_bin:
             enqueue(b"\x16")
             return
-        rc, raw_out = run_helper_draining_pty([pb_bin, "--mode", "smart-paste"], timeout_s=15.0, master_fd=master_fd)
+        rc, raw_out = run_helper_draining_pty(
+            [pb_bin, "--mode", "smart-paste"], timeout_s=15.0, master_fd=master_fd, udp_relay=udp_relay
+        )
         out = raw_out.strip() if rc == 0 else ""
         if out == "IMAGE_PUSHED":
             send_ui_hud("success", "Скриншот вставлен" if ru else "Screenshot pasted")
@@ -381,7 +608,7 @@ def handle_ctrl_v(enqueue: Callable[[bytes], None], master_fd: int | None = None
                     raw_paths.append(shlex.quote(p_str))
         valid_files = classify_dropped_files(" ".join(raw_paths[:20])) if raw_paths else None
         if valid_files:
-            pushed = push_dropped_files(valid_files, master_fd=master_fd)
+            pushed = push_dropped_files(valid_files, master_fd=master_fd, udp_relay=udp_relay)
             if pushed:
                 enqueue(BRACKET_START + (" ".join(pushed) + " ").encode("utf-8") + BRACKET_END)
                 return
@@ -391,7 +618,7 @@ def handle_ctrl_v(enqueue: Callable[[bytes], None], master_fd: int | None = None
     if img_idx is not None and (text_idx is None or img_idx < text_idx):
         clip_bin = resolve_helper("cc-push-clip-image")
         if clip_bin:
-            run_helper_draining_pty([clip_bin], timeout_s=15.0, master_fd=master_fd)
+            run_helper_draining_pty([clip_bin], timeout_s=15.0, master_fd=master_fd, udp_relay=udp_relay)
     enqueue(b"\x16")
 
 
@@ -403,15 +630,43 @@ def sync_winsize(src_fd: int, dst_fd: int) -> None:
         pass
 
 
-def run_pty(cmd: list[str], connect_timeout_s: float | None = None) -> int:
+def run_pty(
+    cmd: list[str],
+    connect_timeout_s: float | None = None,
+    mosh_udp: tuple[str, int] | None = None,
+    mosh_force_relay: bool = False,
+) -> int:
+    exec_cmd = list(cmd)
     if not (os.isatty(0) and os.isatty(1)):
-        os.execvp(cmd[0], cmd)
+        if mosh_udp is not None:
+            exec_cmd.extend([mosh_udp[0], str(mosh_udp[1])])
+        os.execvp(exec_cmd[0], exec_cmd)
+
+    udp_relay: _MoshUdpRelay | None = None
+    if mosh_udp is not None:
+        r_host, r_port = mosh_udp
+        if sys.platform == "darwin" or mosh_force_relay:
+            try:
+                udp_relay = _MoshUdpRelay(r_host, r_port, force_relay=mosh_force_relay)
+                exec_cmd.extend(["127.0.0.1", str(udp_relay.local_port)])
+            except OSError:
+                udp_relay = None
+                exec_cmd.extend([r_host, str(r_port)])
+        else:
+            exec_cmd.extend([r_host, str(r_port)])
 
     old_tty = termios.tcgetattr(0)
-    pid, master_fd = pty.fork()
+    try:
+        pid, master_fd = pty.fork()
+    except Exception:
+        if udp_relay is not None:
+            udp_relay.close()
+        raise
     if pid == 0:
+        if udp_relay is not None:
+            udp_relay.close()
         try:
-            os.execvp(cmd[0], cmd)
+            os.execvp(exec_cmd[0], exec_cmd)
         except OSError as exc:
             sys.stderr.write(f"cc-pty-wrap: exec failed: {exc}\n")
             os._exit(127)
@@ -532,7 +787,7 @@ def run_pty(cmd: list[str], connect_timeout_s: float | None = None) -> int:
                         inner_text = ""
                     files = classify_dropped_files(inner_text) if inner_text else None
                     if files:
-                        pushed = push_dropped_files(files, master_fd=master_fd)
+                        pushed = push_dropped_files(files, master_fd=master_fd, udp_relay=udp_relay)
                         if pushed:
                             rewritten = (" ".join(pushed) + " ").encode("utf-8")
                             label = (
@@ -566,7 +821,7 @@ def run_pty(cmd: list[str], connect_timeout_s: float | None = None) -> int:
                 i = pos
 
             if buf[i : i + 1] == b"\x16":
-                handle_ctrl_v(queue_master, master_fd=master_fd)
+                handle_ctrl_v(queue_master, master_fd=master_fd, udp_relay=udp_relay)
                 i += 1
                 continue
 
@@ -595,7 +850,12 @@ def run_pty(cmd: list[str], connect_timeout_s: float | None = None) -> int:
             if in_paste:
                 timeout = min(timeout, max(0.01, DROP_PASTE_TIMEOUT_S - (time.monotonic() - paste_start_ts)))
 
-            rlist = [master_fd] if (stdin_eof or len(tx_buf) >= 262144) else [0, master_fd]
+            rlist: list[object] = [master_fd] if (stdin_eof or len(tx_buf) >= 262144) else [0, master_fd]
+            rem_sock_snap = udp_relay.rem_sock if udp_relay is not None else None
+            if udp_relay is not None:
+                rlist.append(udp_relay.local_sock)
+                if rem_sock_snap is not None:
+                    rlist.append(rem_sock_snap)
             wlist = [master_fd] if tx_buf else []
             try:
                 r_ready, w_ready, _ = select.select(rlist, wlist, [], timeout)
@@ -605,6 +865,12 @@ def run_pty(cmd: list[str], connect_timeout_s: float | None = None) -> int:
                 break
 
             now = time.monotonic()
+            if udp_relay is not None:
+                if udp_relay.local_sock in r_ready:
+                    udp_relay.handle_local_readable(now)
+                if rem_sock_snap is not None and rem_sock_snap in r_ready and udp_relay.rem_sock is rem_sock_snap:
+                    udp_relay.handle_rem_readable(now)
+                udp_relay.maybe_rebind_stalled(now)
             if connect_timeout_s is not None and not connected_marked and (now - start_mono) >= connect_timeout_s:
                 connect_timed_out = True
                 try:
@@ -714,6 +980,8 @@ def run_pty(cmd: list[str], connect_timeout_s: float | None = None) -> int:
             os.close(master_fd)
         except OSError:
             pass
+        if udp_relay is not None:
+            udp_relay.close()
 
     if child_status is None:
         _, status = os.waitpid(pid, 0)
@@ -785,18 +1053,87 @@ def self_test() -> int:
             res = classify_dropped_files(bad, home_dir=home, synced_roots=[proj])
             assert res is None, f"Must reject/pass-through {bad!r}, got {res}"
 
+    # 4. Darwin utun parser & _MoshUdpRelay bidirectional >100 KiB transfer, peer lock, and mid-stream rebind
+    assert parse_darwin_vpn_utun("0/1 10.64.0.1 UGSc utun7\n") == "utun7"
+    assert parse_darwin_vpn_utun("0/1 utun4 UScg utun4\n") == "utun4"
+    assert parse_darwin_vpn_utun("default 192.168.1.1 UGScg en0\n") is None
+
+    echo_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    echo_srv.bind(("127.0.0.1", 0))
+    echo_srv.setblocking(False)
+    echo_port = echo_srv.getsockname()[1]
+
+    relay = _MoshUdpRelay("127.0.0.1", echo_port, force_relay=True)
+    cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cli.bind(("127.0.0.1", 0))
+    cli.setblocking(False)
+    stray = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    stray.bind(("127.0.0.1", 0))
+    stray.setblocking(False)
+
+    try:
+        total_rx = 0
+        rem_addrs: set[tuple[str, int]] = set()
+        for idx in range(110):
+            if idx == 55:
+                relay.unacked_tx_since = time.monotonic() - 10.0
+                assert relay.rebind(time.monotonic())
+                assert relay.unacked_tx_since is None, "rebind() must reset unacked_tx_since"
+            pkt = f"PKT{idx:04d}:".encode("ascii") + (b"M" * 1024)
+            cli.sendto(pkt, ("127.0.0.1", relay.local_port))
+            if idx == 10:
+                stray.sendto(b"STRAY_SHOULD_BE_IGNORED_1234567890", ("127.0.0.1", relay.local_port))
+            dl = time.monotonic() + 2.0
+            got = None
+            while time.monotonic() < dl and got is None:
+                fds = [echo_srv, cli] + relay.select_fds()
+                rr, _, _ = select.select(fds, [], [], 0.05)
+                now_t = time.monotonic()
+                if relay.local_sock in rr:
+                    relay.handle_local_readable(now_t)
+                if echo_srv in rr:
+                    d, src = echo_srv.recvfrom(4096)
+                    rem_addrs.add(src)
+                    echo_srv.sendto(d, src)
+                if relay.rem_sock is not None and relay.rem_sock in rr:
+                    relay.handle_rem_readable(now_t)
+                if cli in rr:
+                    got, _ = cli.recvfrom(4096)
+            assert got == pkt, f"Packet {idx} mismatch"
+            total_rx += len(got)
+        assert total_rx > 100_000, f"Expected >100KB echoed, got {total_rx}"
+        assert len(rem_addrs) >= 2, f"Expected fresh upstream UDP source port after rebind, got {rem_addrs}"
+        assert relay.locked_client_addr == cli.getsockname()
+    finally:
+        relay.close()
+        echo_srv.close()
+        cli.close()
+        stray.close()
+
     print("PTY_WRAP_SELF_TEST_OK")
     return 0
+
+
+def parse_mosh_udp_arg(raw: str) -> tuple[str, int]:
+    host, sep, port_s = raw.rpartition(":")
+    if not sep or not host or not port_s.isdigit():
+        raise ValueError(f"Invalid --mosh-udp target: {raw!r} (expected <ipv4>:<port>)")
+    port = int(port_s)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid --mosh-udp port: {port}")
+    return host, port
 
 
 def main() -> int:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: cc-pty-wrap.py [--self-test] [--connect-timeout <sec>] -- <command> [args...]")
+        print("Usage: cc-pty-wrap.py [--self-test] [--connect-timeout <sec>] [--mosh-udp <host>:<port>] [--mosh-force-relay] -- <command> [args...]")
         return 0
     if args[0] == "--self-test":
         return self_test()
     connect_timeout_s: float | None = None
+    mosh_udp: tuple[str, int] | None = None
+    mosh_force_relay = False
     while args and args[0] != "--":
         if args[0] == "--connect-timeout" and len(args) >= 2:
             try:
@@ -805,14 +1142,29 @@ def main() -> int:
                 print(f"Invalid --connect-timeout: {args[1]}", file=sys.stderr)
                 return 2
             args = args[2:]
+        elif args[0] == "--mosh-udp" and len(args) >= 2:
+            try:
+                mosh_udp = parse_mosh_udp_arg(args[1])
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            args = args[2:]
+        elif args[0] == "--mosh-force-relay":
+            mosh_force_relay = True
+            args = args[1:]
         else:
             break
     if args and args[0] == "--":
         args = args[1:]
     if not args:
-        print("Usage: cc-pty-wrap.py [--connect-timeout <sec>] -- <command> [args...]", file=sys.stderr)
+        print("Usage: cc-pty-wrap.py [--connect-timeout <sec>] [--mosh-udp <host>:<port>] -- <command> [args...]", file=sys.stderr)
         return 2
-    return run_pty(args, connect_timeout_s=connect_timeout_s)
+    return run_pty(
+        args,
+        connect_timeout_s=connect_timeout_s,
+        mosh_udp=mosh_udp,
+        mosh_force_relay=mosh_force_relay,
+    )
 
 
 if __name__ == "__main__":

@@ -95,31 +95,45 @@ echo "=== [Deploy] Commit ${SHORT_SHA} verified by CI (${CI_URL}) ==="
 echo "=== [Deploy] Archive SHA-256: ${TREE_SHA256} -> ${ADMIN_USER}@${VPS_IP} ==="
 
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
-SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=8 -o ServerAliveCountMax=2)
-# If direct port 22 is throttled/blackholed (e.g. mobile carrier DPI / split-VPN), prefer Darwin
-# utun-binding cc-ssh-dial.py first, then fall back over the live `frontier-vps` ControlMaster.
-if ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
-  DIAL_PY=""
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    if [[ -r "$HOME/.frontier/bin/cc-ssh-dial.py" ]]; then
-      DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
-    elif [[ -r "$REPO_ROOT/mac/bin/cc-ssh-dial.py" ]]; then
-      DIAL_PY="$REPO_ROOT/mac/bin/cc-ssh-dial.py"
-    fi
+CTRL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frontier-deploy-cm.XXXXXX")"
+chmod 700 "$CTRL_DIR"
+REMOTE_TAR=""
+REMOTE_TAR_Q=""
+DEPLOY_STARTED=0
+SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -o ConnectTimeout=14 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ControlMaster=auto -o ControlPath="$CTRL_DIR/cm" -o ControlPersist=60)
+cleanup_client_deploy() {
+  local rc=$?
+  if (( DEPLOY_STARTED == 0 )) && [[ -n "$REMOTE_TAR_Q" ]]; then
+    ssh -o ConnectTimeout=4 "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" "rm -f -- ${REMOTE_TAR_Q}" >/dev/null 2>&1 || true
   fi
-  DIAL_PY_PROXY=""
-  if [[ -n "$DIAL_PY" ]]; then
-    DIAL_PY_PROXY="$(/usr/bin/python3 -I -c 'import shlex,sys; print(shlex.quote(sys.argv[1]).replace("%", "%%"))' "$DIAL_PY")"
+  ssh -o ControlPath="$CTRL_DIR/cm" -O exit "${ADMIN_USER}@${VPS_IP}" >/dev/null 2>&1 || true
+  rm -rf "$CTRL_DIR"
+  return "$rc"
+}
+trap cleanup_client_deploy EXIT
+
+# On macOS, prefer cc-ssh-dial.py FIRST: it routes cleanly over active VPN utun (avoiding ISP DPI/TSPU
+# freezes where tiny probes pass on direct en0:22 but bulk archive transfers stall at 0 bytes) and falls
+# back automatically to direct IPv4 [443, 22] when no VPN utun is active.
+DIAL_PY=""
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if [[ -r "$HOME/.frontier/bin/cc-ssh-dial.py" ]]; then
+    DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
+  elif [[ -r "$REPO_ROOT/mac/bin/cc-ssh-dial.py" ]]; then
+    DIAL_PY="$REPO_ROOT/mac/bin/cc-ssh-dial.py"
   fi
-  if [[ -n "$DIAL_PY_PROXY" ]] && ssh "${SSH_OPTS[@]}" -o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
-    echo "=== [Deploy] Direct :22 unreachable; dialing admin SSH via cc-ssh-dial.py (active VPN utun) ==="
-    SSH_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p")
-  else
-    WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
-    if [[ "$WARM_ALIAS" =~ ^[A-Za-z0-9_.-]+$ ]] && ssh -o BatchMode=yes -O check -- "$WARM_ALIAS" >/dev/null 2>&1; then
-      echo "=== [Deploy] Direct :22 unreachable; tunneling admin SSH over warm ${WARM_ALIAS} ==="
-      SSH_OPTS+=(-o "ProxyCommand=ssh -o BatchMode=yes -W 127.0.0.1:22 -- ${WARM_ALIAS}" -o "HostKeyAlias=${VPS_IP}")
-    fi
+fi
+DIAL_PY_PROXY=""
+if [[ -n "$DIAL_PY" ]]; then
+  DIAL_PY_PROXY="$(/usr/bin/python3 -I -c 'import shlex,sys; print(shlex.quote(sys.argv[1]).replace("%", "%%"))' "$DIAL_PY")"
+fi
+if [[ -n "$DIAL_PY_PROXY" ]] && ssh "${SSH_OPTS[@]}" -o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
+  SSH_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p")
+elif ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
+  WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+  if [[ "$WARM_ALIAS" =~ ^[A-Za-z0-9_.-]+$ ]] && ssh -o BatchMode=yes -O check -- "$WARM_ALIAS" >/dev/null 2>&1; then
+    echo "=== [Deploy] Direct :22 unreachable; tunneling admin SSH over warm ${WARM_ALIAS} ==="
+    SSH_OPTS+=(-o "ProxyCommand=ssh -o BatchMode=yes -W 127.0.0.1:22 -- ${WARM_ALIAS}" -o "HostKeyAlias=${VPS_IP}")
   fi
 fi
 REMOTE_TAR=$(ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" 'umask 077 && mktemp "$HOME/.frontier-rel.XXXXXX.tar.gz"')
@@ -129,6 +143,7 @@ DEPLOY_ARGS_Q=$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for 
 
 git archive --format=tar.gz "$SHA" | ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" "cat > ${REMOTE_TAR_Q}"
 
+DEPLOY_STARTED=1
 set +e
 ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" \
   "SUDO=''; [ \$(id -u) -eq 0 ] || SUDO=sudo; exec \$SUDO bash -s -- ${DEPLOY_ARGS_Q}" <<'REMOTE_DEPLOY'
@@ -166,6 +181,7 @@ REL_STAMP="$(date -u +%Y%m%d%H%M%S)"
 REL_DIR="/opt/frontier/releases/${SHORT_SHA}-${REL_STAMP}"
 install -d -m 755 /opt/frontier/releases "$REL_DIR"
 tar -xzf "$REMOTE_TAR" -C "$REL_DIR"
+find "/home/${ADMIN_USER}" /root -maxdepth 1 -type f -name '.frontier-rel.*.tar.gz' -mmin +60 -delete 2>/dev/null || true
 
 chmod 755 "$REL_DIR"/vps-stack/owner-mechanisms/hooks/*.py "$REL_DIR"/vps-stack/architect-linux/bin/arch "$REL_DIR"/vps/bin/* "$REL_DIR"/iac/cc-hygiene.sh
 (cd "$REL_DIR/vps-stack/architect-linux" && /usr/local/bin/bun install --production --frozen-lockfile --ignore-scripts) >/dev/null

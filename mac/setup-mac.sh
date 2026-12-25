@@ -224,8 +224,33 @@ fi
 # 4. Pin VPS Ed25519 host key into ~/.frontier/known_hosts (preserve existing pin unless FRONTIER_REFRESH_HOST_KEY=1)
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
 touch "$KNOWN_HOSTS" && chmod 600 "$KNOWN_HOSTS"
+DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
 if [[ "${FRONTIER_REFRESH_HOST_KEY:-0}" == "1" ]] || ! ssh-keygen -F "$VPS_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1; then
-  SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null | grep -E '^[^#[:space:]]+[[:space:]]+ssh-ed25519[[:space:]]+' || true)
+  SCANNED_KEY=""
+  if [[ -r "$DIAL_PY" ]]; then
+    DIAL_PY_PROXY="$(/usr/bin/python3 -I -c 'import shlex,sys; print(shlex.quote(sys.argv[1]).replace("%", "%%"))' "$DIAL_PY")"
+    TMP_KH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frontier-kh.XXXXXX")"
+    chmod 700 "$TMP_KH_DIR"
+    TMP_KH="${TMP_KH_DIR}/known_hosts"
+    ssh -F /dev/null \
+      -o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p" \
+      -o HashKnownHosts=no \
+      -o GlobalKnownHostsFile=/dev/null \
+      -o StrictHostKeyChecking=accept-new \
+      -o "UserKnownHostsFile=${TMP_KH}" \
+      -o BatchMode=yes \
+      -o PreferredAuthentications=none \
+      -o HostKeyAlgorithms=ssh-ed25519 \
+      -o ConnectTimeout=10 \
+      "scan@${VPS_IP}" true >/dev/null 2>&1 || true
+    if [[ -r "$TMP_KH" ]]; then
+      SCANNED_KEY=$(grep -E "^${VPS_IP//./\\.}[[:space:]]+ssh-ed25519[[:space:]]+" "$TMP_KH" | head -n 1 || true)
+    fi
+    rm -rf "$TMP_KH_DIR"
+  fi
+  if [[ -z "$SCANNED_KEY" ]]; then
+    SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null | grep -E '^[^#[:space:]]+[[:space:]]+ssh-ed25519[[:space:]]+' | head -n 1 || true)
+  fi
   if [[ -n "$SCANNED_KEY" ]]; then
     ssh-keygen -R "$VPS_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1 || true
     printf '%s\n' "$SCANNED_KEY" >> "$KNOWN_HOSTS"
@@ -234,7 +259,6 @@ fi
 
 SSH_CFG="$HOME/.ssh/config"
 touch "$SSH_CFG" && chmod 600 "$SSH_CFG"
-DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
 python3 - "$SSH_CFG" "$VPS_IP" "$SSH_KEY" "$KNOWN_HOSTS" "$ADMIN_USER" "$DIAL_PY" <<'PY'
 import re, sys
 cfg_path, ip, key, kh, admin, dial_py = sys.argv[1:7]

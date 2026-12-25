@@ -21,31 +21,28 @@ if [[ -z "$VPS_IP" ]]; then
 fi
 [[ "$VPS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid IPv4: $VPS_IP" >&2; exit 2; }
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid admin user: $ADMIN_USER" >&2; exit 2; }
-SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$HOME/.frontier/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=8 -o ServerAliveCountMax=2)
-if ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
-  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-  DIAL_PY=""
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    if [[ -r "$HOME/.frontier/bin/cc-ssh-dial.py" ]]; then
-      DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
-    elif [[ -r "$REPO_ROOT/mac/bin/cc-ssh-dial.py" ]]; then
-      DIAL_PY="$REPO_ROOT/mac/bin/cc-ssh-dial.py"
-    fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$HOME/.frontier/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=14 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+DIAL_PY=""
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if [[ -r "$HOME/.frontier/bin/cc-ssh-dial.py" ]]; then
+    DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
+  elif [[ -r "$REPO_ROOT/mac/bin/cc-ssh-dial.py" ]]; then
+    DIAL_PY="$REPO_ROOT/mac/bin/cc-ssh-dial.py"
   fi
-  DIAL_PY_PROXY=""
-  if [[ -n "$DIAL_PY" ]]; then
-    DIAL_PY_PROXY="$(/usr/bin/python3 -I -c 'import shlex,sys; print(shlex.quote(sys.argv[1]).replace("%", "%%"))' "$DIAL_PY")"
-  fi
-  if [[ -n "$DIAL_PY_PROXY" ]] && ssh "${SSH_OPTS[@]}" -o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
-    echo "=== [Rollback] Direct :22 unreachable; dialing admin SSH via cc-ssh-dial.py (active VPN utun) ==="
-    SSH_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p")
-  else
-    WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
-    if [[ "$WARM_ALIAS" =~ ^[A-Za-z0-9_.-]+$ ]] && ssh -o BatchMode=yes -O check -- "$WARM_ALIAS" >/dev/null 2>&1; then
-      echo "=== [Rollback] Direct :22 unreachable; tunneling admin SSH over warm ${WARM_ALIAS} ==="
-      SSH_OPTS+=(-o "ProxyCommand=ssh -o BatchMode=yes -W 127.0.0.1:22 -- ${WARM_ALIAS}" -o "HostKeyAlias=${VPS_IP}")
-    fi
+fi
+DIAL_PY_PROXY=""
+if [[ -n "$DIAL_PY" ]]; then
+  DIAL_PY_PROXY="$(/usr/bin/python3 -I -c 'import shlex,sys; print(shlex.quote(sys.argv[1]).replace("%", "%%"))' "$DIAL_PY")"
+fi
+if [[ -n "$DIAL_PY_PROXY" ]] && ssh "${SSH_OPTS[@]}" -o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
+  SSH_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p")
+elif ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1; then
+  WARM_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
+  if [[ "$WARM_ALIAS" =~ ^[A-Za-z0-9_.-]+$ ]] && ssh -o BatchMode=yes -O check -- "$WARM_ALIAS" >/dev/null 2>&1; then
+    echo "=== [Rollback] Direct :22 unreachable; tunneling admin SSH over warm ${WARM_ALIAS} ==="
+    SSH_OPTS+=(-o "ProxyCommand=ssh -o BatchMode=yes -W 127.0.0.1:22 -- ${WARM_ALIAS}" -o "HostKeyAlias=${VPS_IP}")
   fi
 fi
 RB_ARGS_Q=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$ADMIN_USER")

@@ -97,16 +97,16 @@ if pf.is_file():
         print(f"MUTAGEN_SYNC_FLUSH_MS: {sync_ms:.1f} (project={p0['name']}, verified byte-exact)")
 PY
 
-echo "--- Mosh UDP 60000-60010 handshake check ---"
+echo "--- Mosh UDP 60000-60050 handshake check ---"
 python3 - <<'PY'
 import re, subprocess
 r = subprocess.run(
-    ["ssh", "-o", "BatchMode=yes", "frontier-vps", "mosh-server new -s -c 256 -p 60000:60010 -- /bin/true"],
+    ["ssh", "-o", "BatchMode=yes", "frontier-vps", "mosh-server new -s -c 256 -p 60000:60050 -- /bin/true"],
     capture_output=True, text=True, timeout=10,
 )
 m = re.search(r"MOSH CONNECT (\d+) (\S+)", r.stdout + r.stderr)
 if m:
-    print(f"MOSH_SERVER_SPAWN_OK port={m.group(1)} (UDP 60000-60010 open in nftables)")
+    print(f"MOSH_SERVER_SPAWN_OK port={m.group(1)} (UDP 60000-60050 open in nftables)")
 else:
     print("MOSH_SERVER_CHECK:", (r.stdout + r.stderr).strip()[:200])
 PY

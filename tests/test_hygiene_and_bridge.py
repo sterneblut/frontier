@@ -3244,10 +3244,107 @@ EXPECTED_SETTINGS_SHA256=""
         sshd_cfg = (REPO / "iac" / "configs" / "sshd-00-frontier.conf").read_text(encoding="utf-8")
         self.assertIn("__SSH_PENALTIES__", sshd_cfg)
         self.assertIn("__SSH_PORTS__", sshd_cfg)
-        self.assertIn("PerSourcePenalties=no", (REPO / "iac" / "deploy-release.sh").read_text(encoding="utf-8"))
+        deploy_src = (REPO / "iac" / "deploy-release.sh").read_text(encoding="utf-8")
+        self.assertIn("PerSourcePenalties=no", deploy_src)
         nft_cfg = (REPO / "iac" / "configs" / "nftables.conf").read_text(encoding="utf-8")
         self.assertIn("tcp dport { 22, 443 }", nft_cfg)
         self.assertIn("udp dport 60000-60050", nft_cfg)
+
+        # 7. cc-pty-wrap.py --self-test & end-to-end --mosh-udp --mosh-force-relay in a real PTY
+        r_pty_st = subprocess.run(
+            [sys.executable, "-I", str(REPO / "mac" / "bin" / "cc-pty-wrap.py"), "--self-test"],
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(r_pty_st.returncode, 0, r_pty_st.stderr)
+        self.assertIn("PTY_WRAP_SELF_TEST_OK", r_pty_st.stdout)
+
+        # End-to-end PTY test: child receives `127.0.0.1 <local_port>` instead of remote port and echoes >100 KiB via UDP relay
+        udp_srv = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM)
+        udp_srv.bind(("127.0.0.1", 0))
+        udp_srv.settimeout(0.2)
+        udp_srv_port = udp_srv.getsockname()[1]
+        udp_stop = threading.Event()
+        srv_rx_bytes = [0]
+
+        def udp_echo_srv() -> None:
+            try:
+                while not udp_stop.is_set():
+                    try:
+                        d, src = udp_srv.recvfrom(4096)
+                    except _sock.timeout:
+                        continue
+                    srv_rx_bytes[0] += len(d)
+                    udp_srv.sendto(d, src)
+            finally:
+                udp_srv.close()
+
+        ut = threading.Thread(target=udp_echo_srv, daemon=True)
+        ut.start()
+        try:
+            with tempfile.TemporaryDirectory() as td_flag:
+                flag_f = Path(td_flag) / "connected.flag"
+                child_py = (
+                    "import socket, sys; "
+                    "host, port = sys.argv[1], int(sys.argv[2]); "
+                    "assert host == '127.0.0.1', host; "
+                    "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2.0); "
+                    "tot = 0\n"
+                    "for i in range(90):\n"
+                    "  p = f'M{i:03d}:'.encode() + b'X'*1200\n"
+                    "  s.sendto(p, (host, port))\n"
+                    "  d, _ = s.recvfrom(4096)\n"
+                    "  assert d == p\n"
+                    "  tot += len(d)\n"
+                    "assert tot > 100000\n"
+                    "sys.stdout.buffer.write(b'\\x1b]2;[VPS \\xc2\\xb7 SG] relay-ok\\x07'); sys.stdout.buffer.flush()"
+                )
+                prev_flag = os.environ.get("FRONTIER_CONNECTED_FLAG")
+                os.environ["FRONTIER_CONNECTED_FLAG"] = str(flag_f)
+                try:
+                    rc_relay = run_pty_in_pseudo_tty([
+                        sys.executable, str(REPO / "mac" / "bin" / "cc-pty-wrap.py"),
+                        "--connect-timeout", "4.0",
+                        "--mosh-udp", f"127.0.0.1:{udp_srv_port}",
+                        "--mosh-force-relay",
+                        "--", sys.executable, "-c", child_py,
+                    ])
+                finally:
+                    if prev_flag is None:
+                        os.environ.pop("FRONTIER_CONNECTED_FLAG", None)
+                    else:
+                        os.environ["FRONTIER_CONNECTED_FLAG"] = prev_flag
+                self.assertEqual(rc_relay, 0)
+                self.assertTrue(flag_f.is_file(), "OSC 2 marker must trigger FRONTIER_CONNECTED_FLAG")
+                self.assertGreater(srv_rx_bytes[0], 100_000)
+        finally:
+            udp_stop.set()
+            ut.join(timeout=2.0)
+
+        # 8. Split-VPN TSPU invariant: admin/IaC/connect scripts prefer cc-ssh-dial.py on Darwin
+        #    (never probe direct :22 first before cc-ssh-dial.py) and frontier-shell uses --mosh-udp
+        for rel_path in (
+            "iac/deploy-release.sh",
+            "iac/rollback-vps.sh",
+            "iac/bootstrap-vps.sh",
+            "iac/migrate.sh",
+            "mac/setup-mac.sh",
+            "bin/frontier",
+        ):
+            src = (REPO / rel_path).read_text(encoding="utf-8")
+            self.assertIn("cc-ssh-dial.py", src, f"{rel_path} must wire cc-ssh-dial.py on Darwin")
+        self.assertLess(
+            deploy_src.index("DIAL_PY_PROXY"),
+            deploy_src.index('elif ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true'),
+            "deploy-release.sh must try cc-ssh-dial.py BEFORE direct :22 fallback",
+        )
+        rb_src = (REPO / "iac" / "rollback-vps.sh").read_text(encoding="utf-8")
+        self.assertLess(
+            rb_src.index("DIAL_PY_PROXY"),
+            rb_src.index('elif ! ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" true'),
+            "rollback-vps.sh must try cc-ssh-dial.py BEFORE direct :22 fallback",
+        )
+        fs_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        self.assertIn("--mosh-udp", fs_src)
 
 
 if __name__ == "__main__":

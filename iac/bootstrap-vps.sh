@@ -72,7 +72,19 @@ GIT_USER_NAME="${FRONTIER_GIT_NAME:-$(git config --global user.name 2>/dev/null 
 GIT_USER_EMAIL="${FRONTIER_GIT_EMAIL:-$(git config --global user.email 2>/dev/null || echo "developer@users.noreply.github.com")}"
 
 T0=$(date +%s)
-SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ControlMaster=auto -o ControlPath="$CTRL_DIR/cm" -o ControlPersist=120)
+SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ControlMaster=auto -o ControlPath="$CTRL_DIR/cm" -o ControlPersist=120)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  DIAL_PY=""
+  if [[ -r "$HOME/.frontier/bin/cc-ssh-dial.py" ]]; then
+    DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
+  elif [[ -r "$REPO_ROOT/mac/bin/cc-ssh-dial.py" ]]; then
+    DIAL_PY="$REPO_ROOT/mac/bin/cc-ssh-dial.py"
+  fi
+  if [[ -n "$DIAL_PY" ]]; then
+    DIAL_PY_PROXY="$(/usr/bin/python3 -I -c 'import shlex,sys; print(shlex.quote(sys.argv[1]).replace("%", "%%"))' "$DIAL_PY")"
+    SSH_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p")
+  fi
+fi
 
 # Ensure baseline tools (curl, rsync, python3) exist even on minimal Debian/Ubuntu cloud images
 ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" 'bash -s' <<'PRE_EOF'

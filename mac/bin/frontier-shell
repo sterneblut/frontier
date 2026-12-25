@@ -345,6 +345,16 @@ run_interactive_cmd_timeout() {
   fi
 }
 
+run_interactive_mosh() {
+  local timeout_s="$1" mosh_ip="$2" mosh_port="$3" mosh_term="$4"
+  local pty_wrap=""
+  if [[ -t 0 && -t 1 && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" ]] && pty_wrap="$(resolve_pty_wrapper)"; then
+    python3 "$pty_wrap" --connect-timeout "$timeout_s" --mosh-udp "${mosh_ip}:${mosh_port}" -- env TERM="$mosh_term" mosh-client
+  else
+    env TERM="$mosh_term" mosh-client "$mosh_ip" "$mosh_port"
+  fi
+}
+
 ensure_dir_synced() {
   local matched="$1" interactive_ok="$2"
   [[ "$matched" == "0" ]] || return 1
@@ -1207,7 +1217,7 @@ MOSH_SERVER_NETWORK_TMOUT=1800 MOSH_SERVER_SIGNAL_TMOUT=60 LC_ALL=en_US.UTF-8 mo
         MOSH_KEY="$MOSH_KEY" \
         MOSH_TITLE_NOPREFIX=1 \
         MOSH_PREDICTION_DISPLAY="${MOSH_PREDICTION_DISPLAY:-adaptive}" \
-        run_interactive_cmd_timeout 4.0 env TERM="$MOSH_TERM" mosh-client "$MOSH_IP" "$MOSH_PORT"
+        run_interactive_mosh 4.0 "$MOSH_IP" "$MOSH_PORT" "$MOSH_TERM"
         MRC=$?
         set -e
         unset MOSH_KEY

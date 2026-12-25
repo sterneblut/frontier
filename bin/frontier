@@ -733,23 +733,66 @@ case "$cmd" in
       fi
     fi
 
+    CONNECT_DIAL_OPTS=()
+    CONNECT_DIAL_PROXY=""
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      CONNECT_DIAL_PY=""
+      if [[ -r "$HOME/.frontier/bin/cc-ssh-dial.py" ]]; then
+        CONNECT_DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
+      elif [[ -r "$REPO_ROOT/mac/bin/cc-ssh-dial.py" ]]; then
+        CONNECT_DIAL_PY="$REPO_ROOT/mac/bin/cc-ssh-dial.py"
+      fi
+      if [[ -n "$CONNECT_DIAL_PY" ]]; then
+        CONNECT_DIAL_PROXY="$(/usr/bin/python3 -I -c 'import shlex,sys; print(shlex.quote(sys.argv[1]).replace("%", "%%"))' "$CONNECT_DIAL_PY")"
+        CONNECT_DIAL_OPTS+=(-o "ProxyCommand=/usr/bin/python3 -I ${CONNECT_DIAL_PROXY} %h %p")
+      fi
+    fi
+
+    scan_ed25519_key() {
+      local ip="$1" scanned="" tmp_kh_dir="" tmp_kh=""
+      if [[ -n "$CONNECT_DIAL_PROXY" ]]; then
+        tmp_kh_dir="$(mktemp -d "${TMPDIR:-/tmp}/frontier-kh.XXXXXX")"
+        chmod 700 "$tmp_kh_dir"
+        tmp_kh="${tmp_kh_dir}/known_hosts"
+        ssh -F /dev/null \
+          -o "ProxyCommand=/usr/bin/python3 -I ${CONNECT_DIAL_PROXY} %h %p" \
+          -o HashKnownHosts=no \
+          -o GlobalKnownHostsFile=/dev/null \
+          -o StrictHostKeyChecking=accept-new \
+          -o "UserKnownHostsFile=${tmp_kh}" \
+          -o BatchMode=yes \
+          -o PreferredAuthentications=none \
+          -o HostKeyAlgorithms=ssh-ed25519 \
+          -o ConnectTimeout=10 \
+          "scan@${ip}" true >/dev/null 2>&1 || true
+        if [[ -r "$tmp_kh" ]]; then
+          scanned=$(grep -E "^${ip//./\\.}[[:space:]]+ssh-ed25519[[:space:]]+" "$tmp_kh" | head -n 1 || true)
+        fi
+        rm -rf "$tmp_kh_dir"
+      fi
+      if [[ -z "$scanned" ]]; then
+        scanned=$(ssh-keyscan -4 -T 5 -t ed25519 "$ip" 2>/dev/null | grep -E '^[^#[:space:]]+[[:space:]]+ssh-ed25519[[:space:]]+' | head -n 1 || true)
+      fi
+      printf '%s\n' "$scanned"
+    }
+
     if (( REFRESH_HOST_KEY == 1 )); then
       ssh-keygen -R "$VPS_IP" -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1 || true
       ssh-keygen -R "$VPS_IP" -f "$HOME/.frontier/known_hosts" >/dev/null 2>&1 || true
       mkdir -p "$HOME/.frontier" && chmod 700 "$HOME/.frontier"
       touch "$HOME/.frontier/known_hosts" && chmod 600 "$HOME/.frontier/known_hosts"
-      SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null | grep -E '^[^#[:space:]]+[[:space:]]+ssh-ed25519[[:space:]]+' || true)
+      SCANNED_KEY=$(scan_ed25519_key "$VPS_IP")
       if [[ -n "$SCANNED_KEY" ]]; then
         printf '%s\n' "$SCANNED_KEY" >> "$HOME/.frontier/known_hosts"
       fi
     fi
 
     # Verify key auth; handle OS-reinstall host-key rotation and password-only servers cleanly
-    SSH_PROBE_ERR=$(ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -- "${ADMIN_USER}@${VPS_IP}" true 2>&1) || SSH_PROBE_RC=$?
+    SSH_PROBE_ERR=$(ssh "${CONNECT_DIAL_OPTS[@]+"${CONNECT_DIAL_OPTS[@]}"}" -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=14 -- "${ADMIN_USER}@${VPS_IP}" true 2>&1) || SSH_PROBE_RC=$?
     SSH_PROBE_RC="${SSH_PROBE_RC:-0}"
     if (( SSH_PROBE_RC != 0 )) && printf '%s' "$SSH_PROBE_ERR" | grep -q "REMOTE HOST IDENTIFICATION HAS CHANGED"; then
       if [[ -t 0 ]]; then
-        NEW_FP=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print $2; exit}' || echo "unknown")
+        NEW_FP=$(scan_ed25519_key "$VPS_IP" | ssh-keygen -lf - 2>/dev/null | awk '{print $2; exit}' || echo "unknown")
         echo "$(t "Хост-ключ сервера ${VPS_IP} изменился (обычно после переустановки ОС). Новый отпечаток Ed25519: ${NEW_FP}" "Host key for ${VPS_IP} changed (expected after an OS reinstall). New Ed25519 fingerprint: ${NEW_FP}")" >&2
         read -r -p "$(t "Обновить сохранённый хост-ключ для ${VPS_IP}? [Y/n] " "Replace the saved host key for ${VPS_IP}? [Y/n] ")" hk_ans
         if is_yes_default "$hk_ans"; then
@@ -757,7 +800,7 @@ case "$cmd" in
           ssh-keygen -R "$VPS_IP" -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1 || true
           ssh-keygen -R "$VPS_IP" -f "$HOME/.frontier/known_hosts" >/dev/null 2>&1 || true
           SSH_PROBE_RC=0
-          ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -- "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1 || SSH_PROBE_RC=$?
+          ssh "${CONNECT_DIAL_OPTS[@]+"${CONNECT_DIAL_OPTS[@]}"}" -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=14 -- "${ADMIN_USER}@${VPS_IP}" true >/dev/null 2>&1 || SSH_PROBE_RC=$?
         else
           exit 3
         fi
@@ -770,7 +813,7 @@ case "$cmd" in
     # Auto-probe root/debian when default 'ubuntu' user failed (Hetzner/DigitalOcean/Vultr/Debian)
     if (( SSH_PROBE_RC != 0 && USER_EXPLICIT == 0 )) && [[ "$ADMIN_USER" == "ubuntu" ]]; then
       for cand_user in root debian; do
-        if ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -- "${cand_user}@${VPS_IP}" true >/dev/null 2>&1; then
+        if ssh "${CONNECT_DIAL_OPTS[@]+"${CONNECT_DIAL_OPTS[@]}"}" -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -- "${cand_user}@${VPS_IP}" true >/dev/null 2>&1; then
           ADMIN_USER="$cand_user"
           SSH_PROBE_RC=0
           echo "$(t "Обнаружен SSH-пользователь сервера" "Detected server SSH user"): ${ADMIN_USER}"
@@ -784,7 +827,7 @@ case "$cmd" in
         echo "$(t "Ключ ещё не добавлен на сервер ${ADMIN_USER}@${VPS_IP}." "This SSH key is not on ${ADMIN_USER}@${VPS_IP} yet.")"
         read -r -p "$(t "Скопировать ключ на сервер сейчас (понадобится пароль сервера)? [Y/n] " "Copy the key to the server now (asks for server password once)? [Y/n] ")" copy_ans
         if is_yes_default "$copy_ans"; then
-          ssh-copy-id -i "${SSH_KEY}.pub" -o StrictHostKeyChecking=accept-new "${ADMIN_USER}@${VPS_IP}"
+          ssh-copy-id "${CONNECT_DIAL_OPTS[@]+"${CONNECT_DIAL_OPTS[@]}"}" -i "${SSH_KEY}.pub" -o StrictHostKeyChecking=accept-new "${ADMIN_USER}@${VPS_IP}"
         else
           echo "$(t "Добавьте ключ вручную и повторите frontier connect:" "Add this key manually and run frontier connect again:")"
           cat "${SSH_KEY}.pub"
@@ -800,7 +843,7 @@ case "$cmd" in
     FRONTIER_ADMIN_USER="$ADMIN_USER" FRONTIER_SSH_KEY="$SSH_KEY" "$REPO_ROOT/iac/bootstrap-vps.sh" "$VPS_IP" "$CF_LOC" "$VPS_TZ"
 
     # Read actual resolved CF_LOC and TZ from server /etc/cc-hygiene/config.env (POSIX /bin/sh safe)
-    SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+    SSH_OPTS=("${CONNECT_DIAL_OPTS[@]+"${CONNECT_DIAL_OPTS[@]}"}" -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
     RESOLVED=$(ssh "${SSH_OPTS[@]}" -- "${ADMIN_USER}@${VPS_IP}" \
       'SUDO=""; [ $(id -u) -eq 0 ] || SUDO="sudo"; $SUDO awk -F= "/^EXPECTED_(CF_LOC|TZ)=/{gsub(/\"/,\"\",\$2); print \$1\"=\"\$2}" /etc/cc-hygiene/config.env')
     while IFS='=' read -r k v; do
