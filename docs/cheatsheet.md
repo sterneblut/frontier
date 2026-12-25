@@ -2,7 +2,7 @@
 
 ## 1. Open Claude Code, windows, folders and editors
 - **Start working:** `cd` into any folder and run `claude` (or `cc`). Project folders (`.git`, `package.json`, etc.) and workspace subdirectories sync automatically; `/usr/bin/cc` stays untouched (`FRONTIER_LOCAL=1 claude` runs locally). Use `cc --shell` for bash or `cc --mosh` on flaky Wi-Fi; reconnects reattach the exact same live session.
-- **Menu bar (macOS):** `Frontier.app` is a quiet switch: **Run Through Server**, **Open Claude Code**, **Open Folder…**, **Open claude.ai**, plus dynamic items only when active (background Claude task, live `localhost:<port>` with QR, local IP warning) — hold `Option` for diagnostics (IP/RTT, synced folders, Computer Use, reconnect).
+- **Menu bar (macOS):** `Frontier.app` shows server location and latency with **New Terminal**, **Open Folder…**, **claude.ai**, live `localhost:<port>` QR links when running, and **Turn Off** — hold `Option` for IP, folders, sessions, Computer Use and reconnect.
 - **VS Code & Cursor:** run `code .` or `cursor src/app.ts:42` on the server to open your local editor over Remote-SSH at that exact file and line (`anthropic.claude-code` stays pinned to the server).
 - **Pause / resume:** `frontier off` stops local services and tunnels while server sessions keep running; `frontier on` brings them back.
 
@@ -11,12 +11,12 @@
 - **Text & dictation:** `Cmd+C` / `Cmd+V` work both ways (server `pbcopy` and `tmux` copy work even in `Terminal.app`). Newline: `Shift+Enter`. Use standard macOS Dictation (`Fn Fn`) directly in any terminal, or run `frontier dictate` for offline local `mlx-whisper` / server Whisper.
 - **Screenshots:** press `Cmd+V` or `Ctrl+V` directly in `Terminal.app`, Ghostty, iTerm2 or WezTerm. Uploads run strictly on demand — zero background clipboard mirroring.
 - **Local files:** drag 1–20 files from Finder straight into the terminal (paths rewrite automatically; dotfiles/secrets refused), copy in Finder + `Ctrl+V`, drop on the menu bar icon, or run `frontier push <file>`.
-- **`open` & `localhost`:** `open report.pdf` and `open .` run locally (flushing sync first; executables, `.html` and `.svg` refused). Real user dev ports appear on `localhost:<port>` (internal Claude/IDE sockets filtered out); share on phone via **localhost:3000 → Open on Phone (QR)…** or `frontier preview 3000`.
+- **`open` & `localhost`:** `open report.pdf` and `open .` run locally (flushing sync first; executables, `.html` and `.svg` refused). Real user dev ports appear on `localhost:<port>` (internal Claude/IDE sockets filtered out); share on phone via **localhost:3000 → Phone QR Code…** or `frontier preview 3000`.
 
 ## 3. Keeping one static IPv4 for Anthropic
 - **One egress IP:** the server drops all IPv6 traffic, pins DNS to strict DoT (`:853`) and blocks cloud metadata (`169.254.0.0/16`) for non-root users. Mandatory hooks live in `/etc/claude-code/managed-settings.json` (`root:root`), and `cc-hygiene` checks IPv4, IPv6, DNS, timezone, environment and settings hashes before every launch (`exit 77` on drift).
-- **Pause browser extensions:** run `frontier quarantine on` (restore with `frontier quarantine off`), close `Claude.app` and sign out of mobile Claude on your phone.
-- **Sign-in & billing:** use `frontier login`, `frontier browser`, or **Open claude.ai** in `Frontier.app` — a separate Chromium profile routed through the server's SSH SOCKS5 tunnel that refuses to start if the tunnel drops.
+- **No second client IP:** close local `Claude.app` and sign out of mobile Claude on your phone (optional `frontier quarantine on` / `off` puts local NativeMessagingHost manifests and URL handlers aside).
+- **Sign-in & billing:** use `frontier login`, `frontier browser`, or **claude.ai** in `Frontier.app` — a separate Chromium profile routed through the server's SSH SOCKS5 tunnel that refuses to start if the tunnel drops.
 
 ## 4. Updates, Telegram bot, backups and moving servers
 - `frontier status [--json]` / `frontier cua [status|on|off]` / `frontier hygiene` / `frontier reconnect` / `frontier doctor` / `frontier ssh-key` — status, Computer Use toggle, checks, reconnect and server GitHub key.

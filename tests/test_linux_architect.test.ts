@@ -871,12 +871,40 @@ describe("Wave-6.5 policy.ts Bash parser, systemctl & CUA hardening", () => {
     expect(classifyBash("builtin cd /etc && cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
     expect(classifyBash("builtin pushd /etc && cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
     expect(classifyBash("cd /et? && cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("cd /et?/architect-secrets && cat hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("cd /et? && echo x > nftables.conf", vpsCtx).decision).toBe("deny");
     expect(classifyBash("cat /et?/arch*-secrets/hook.secret", vpsCtx).decision).toBe("deny");
     expect(classifyBash("cat /et?/cc-hyg*/config.env", vpsCtx).decision).toBe("deny");
     expect(classifyBash("printf -v P '%s/%s' /etc architect-secrets && cat \"$P/hook.secret\"", vpsCtx).decision).toBe("deny");
     expect(classifyBash("A=(/etc /architect-secrets/hook.secret); cat \"${A[0]}${A[1]}\"", vpsCtx).decision).toBe("deny");
-    // Non-regression: ordinary dev commands using variables, arrays, and env -i remain ok
+    // Wave-7.6 bypass closures: env -S, sudo -D, unshare/nsenter -w, readonly/builtin declare, cd -, pushd/popd, printf -v escapes/prec/%q/A[0], subscripted & associative arrays
+    expect(classifyBash("env -S 'cat /etc/architect-secrets/hook.secret'", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("env --split-string='nft list ruleset'", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("sudo -D /etc cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("unshare -w /etc cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("nsenter --wd=/etc cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("readonly P=/etc/architect-secrets/hook.secret; cat \"$P\"", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("builtin declare P=/etc/architect-secrets/hook.secret; cat \"$P\"", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("cd /etc && cd /tmp && cd - && cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("cd /etc && pushd /tmp && popd && cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("printf -v P '\\x2fetc\\x2farchitect-secrets\\x2fhook.secret' && cat \"$P\"", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("printf -v P '\\057etc/architect-secrets/hook.secret' && cat \"$P\"", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("printf -v P '%.4s/architect-secrets/hook.secret' /etcXXX && cat \"$P\"", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("printf -v P '%q' /etc/architect-secrets/hook.secret && cat \"$P\"", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("printf -v 'A[0]' '%s' /etc/architect-secrets/hook.secret && cat \"${A[0]}\"", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("A=([0]=/etc [1]=/architect-secrets/hook.secret); cat \"${A[0]}${A[1]}\"", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("declare -A M=([a]=/etc/architect-secrets/hook.secret); K=a; cat \"${M[$K]}\"", vpsCtx).decision).toBe("deny");
+    // Non-regression: ordinary dev commands using variables, arrays, and env -i remain ok (zero false positives)
     expect(classifyBash('cat "$FILE"', vpsCtx).decision).toBe("ok");
+    expect(classifyBash('cat "$DIR/settings.json"', vpsCtx).decision).toBe("ok");
+    expect(classifyBash('ls "$REPO/frontier"', vpsCtx).decision).toBe("ok");
+    expect(classifyBash('cat "$APP/config.env"', vpsCtx).decision).toBe("ok");
+    expect(classifyBash('curl "$API/state"', vpsCtx).decision).toBe("ok");
+    expect(classifyBash('curl "$API/home"', vpsCtx).decision).toBe("ok");
+    expect(classifyBash('mkdir -p "$OUT/local"', vpsCtx).decision).toBe("ok");
+    expect(classifyBash('echo "$DIR/claude"', vpsCtx).decision).toBe("ok");
+    expect(classifyBash('jq . "$WORK/owner.json"', vpsCtx).decision).toBe("ok");
+    expect(classifyBash('cat "$DIR/id_map.json"', vpsCtx).decision).toBe("ok");
     expect(classifyBash("rm -f /tmp/test/*.png", vpsCtx).decision).toBe("ok");
     expect(classifyBash('A=(one two); echo "${A[0]}"', vpsCtx).decision).toBe("ok");
     expect(classifyBash("env -i PATH=/usr/bin ls", vpsCtx).decision).toBe("ok");
@@ -922,6 +950,12 @@ describe("Wave-6.5 policy.ts Bash parser, systemctl & CUA hardening", () => {
     expect(classifyTool("mcp__cua-driver__apps", { launch: "Terminal" }, vpsCtx).decision).toBe("ask");
     expect(classifyTool("mcp__cua-driver__run_steps", { foreground_fallback: true, steps: [] }, vpsCtx).decision).toBe("ask");
     expect(classifyTool("mcp__cua-driver__get_desktop_state", {}, vpsCtx).decision).toBe("ask");
+    expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "file:%2F%2F/etc/passwd" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "java\tscript:alert(1)" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "data:text/html,<script>alert(1)</script>" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Page.setDocumentContent", params: { html: "<p>x</p>" } }] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__type_text", { pid: 101, text: "save token to keychain" }, vpsCtx).decision).toBe("ok");
+    expect(classifyTool("mcp__cua-driver__type_text", { pid: 101, text: "Book: JavaScript: The Good Parts" }, vpsCtx).decision).toBe("ok");
     expect(classifyTool("mcp__cua-driver__list_apps", {}, vpsCtx).decision).toBe("ok");
   });
 });

@@ -485,7 +485,6 @@ sessions = st.get("tmuxSessions") or []
 sess_str = ", ".join(sessions) if sessions else t("нет", "none")
 cprocs = st.get("claudeProcesses")
 claude_part = f" · claude: {cprocs}" if isinstance(cprocs, int) else ""
-q_str = t("на паузе", "paused") if st.get("quarantineActive") else t("активны", "active")
 disk = f"{st['diskFreeGb']} {t('ГБ своб.', 'GB free')}" if st.get("diskFreeGb") is not None else "—"
 load1 = f"{st['load1']}" if st.get("load1") is not None else "—"
 age_s = max(0, int(time.time()) - int(st.get("updatedEpoch") or time.time()))
@@ -534,8 +533,8 @@ rows = [
 ]
 if not st.get("cuaBridgeEnabled", True):
     rows.insert(3, (t("Computer Use", "Computer Use"), t("мост к этому компьютеру на паузе (frontier cua on)", "local desktop bridge paused (frontier cua on)")))
-if st.get("localClaudeRunning") or not st.get("quarantineActive", True):
-    rows.insert(3, (t("Лок. Claude", "Local Claude"), q_str))
+if st.get("localClaudeAppRunning"):
+    rows.insert(3, (t("Claude.app", "Claude.app"), t("запущен локально на этом компьютере", "running locally on this computer")))
 for label, val in rows:
     print(f"{label:<14} : {val}")
 PY
@@ -871,7 +870,7 @@ if [ -f "$TAB_FILE" ]; then
   rm -f "$TAB_FILE"
   exit 0
 fi
-{f'if [ -x /usr/local/bin/cc-hygiene ] && ! /usr/local/bin/cc-hygiene preflight; then _hrc=$?; rm -f "$TAB_FILE" 2>/dev/null || true; exit "$_hrc"; fi' if tmux_inner else ''}
+{f'if [ -x /usr/local/bin/cc-hygiene ]; then /usr/local/bin/cc-hygiene preflight || {{ _hrc=$?; rm -f "$TAB_FILE" 2>/dev/null || true; exit "$_hrc"; }}; fi' if tmux_inner else ''}
 TGT="$(
   exec 9>"$LOCK_FILE"
   flock -w 5 9 || true

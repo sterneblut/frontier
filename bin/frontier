@@ -805,11 +805,18 @@ case "$cmd" in
     echo "$(t "Откройте новую вкладку терминала (или source ${RC_HINT}) и работайте: claude / cc." "Open a new terminal tab (or source ${RC_HINT}) and run 'claude' or 'cc' in any project folder.")"
     ;;
   on)
+    KEEP_MENUBAR=0
+    while (( $# > 0 )); do
+      case "$1" in
+        --keep-menubar) KEEP_MENUBAR=1; shift ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+      esac
+    done
     update_target_env "FRONTIER_WRAP_CLAUDE" "1"
     if [[ "${FRONTIER_NO_SHELL_RC:-0}" != "1" ]]; then
       for pair in "$HOME/.zshrc:$HOME/.frontier/shell/init.zsh" "$HOME/.bashrc:$HOME/.frontier/shell/init.bash"; do
         rc_f="${pair%%:*}"; init_f="${pair#*:}"
-        if [[ -r "$init_f" ]] && { [[ -e "$rc_f" || -L "$rc_f" ]] || [[ "$(uname -s)" == "Darwin" && "$rc_f" == "$HOME/.zshrc" ]]; }; then
+        if [[ -r "$init_f" ]] && { [[ -f "$rc_f" ]] || [[ ! -e "$rc_f" && ! -L "$rc_f" && "$(uname -s)" == "Darwin" && "$rc_f" == "$HOME/.zshrc" ]]; }; then
           if ! grep -Fq "# >>> frontier >>>" "$rc_f" 2>/dev/null; then
             {
               printf '\n# >>> frontier >>>\n'
@@ -822,7 +829,9 @@ case "$cmd" in
     fi
     if [[ "$(uname -s)" == "Darwin" ]]; then
       DOMAIN="gui/$(id -u)"
-      for label in com.frontier.mac-bridge com.frontier.cua-bridge com.frontier.vps-link com.frontier.port-watcher com.frontier.menubar; do
+      ON_LABELS=(com.frontier.mac-bridge com.frontier.cua-bridge com.frontier.vps-link com.frontier.port-watcher)
+      (( KEEP_MENUBAR == 0 )) && ON_LABELS+=(com.frontier.menubar)
+      for label in "${ON_LABELS[@]}"; do
         plist="$HOME/Library/LaunchAgents/${label}.plist"
         if [[ -f "$plist" ]]; then
           launchctl bootout "$DOMAIN/$label" 2>/dev/null || true

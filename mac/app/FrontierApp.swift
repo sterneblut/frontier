@@ -1,9 +1,8 @@
 // Frontier macOS Menu Bar App (`Frontier.app` 0.1.0, LSUIElement = true)
 // Native AppKit companion for remote Claude Code on Linux:
-//   * Zero floating HUD pills: subtle inline status-bar icon morph (`↻` / `✓` / `!`) + native NSAlert on explicit action errors
-//   * Self-explanatory native menu (localized server region, active windows with folder/state + Option-click close,
-//     synced folders with ~/paths, real dev-server ports with non-blocking CoreImage QR popover, claude.ai via server IP,
-//     and 1-click Computer Use toggle for local Mac apps in background mode)
+//   * Quiet pure-icon menu bar item (zero text clutter, dimmed icon when off, inline icon morph on activity)
+//   * Self-evident native menu: status line, direct actions (Sign in / New Terminal, Open Folder, claude.ai),
+//     live dev-server localhost ports with QR preview, Turn Off / Turn On, and Option-click diagnostics
 //   * Zero-TCC dynamic Cmd+V interception strictly for clipboard images while a remote terminal window is active
 //   * Smart terminal detection (running terminal first, skips unapproved Gatekeeper quarantine, Ghostty AppleScript)
 //   * AppTranslocation-safe `vscode://` / `cursor://` Remote-SSH launcher
@@ -1017,8 +1016,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     var isProbing = false
     var isSmartPasting = false
 
-    // Subtle inline status bar activity badge (zero floating pills)
-    var transientBadge: (symbol: String, text: String, tint: NSColor?)?
+    // Subtle inline status bar icon activity morph (zero floating pills, zero text width shift)
+    var transientBadge: (symbol: String, tint: NSColor?)?
     var badgeResetWork: DispatchWorkItem?
 
     // Local-only pasteboard kind cache (zero background uploads)
@@ -1158,14 +1157,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                     DispatchQueue.main.async {
                         switch style {
                         case "error":
-                            self.flashBadge("xmark.circle.fill", text: self.statusLocSuffix(), tint: .systemRed, clearAfter: 2.0)
+                            self.flashBadge("xmark.circle.fill", tint: .systemRed, clearAfter: 2.0)
                         case "warning":
-                            self.flashBadge("exclamationmark.triangle.fill", text: self.statusLocSuffix(), tint: .systemOrange, clearAfter: 2.0)
+                            self.flashBadge("exclamationmark.triangle.fill", tint: .systemOrange, clearAfter: 2.0)
                         case "loading":
-                            self.setTransientBadge("arrow.triangle.2.circlepath", text: self.statusLocSuffix())
+                            self.setTransientBadge("arrow.triangle.2.circlepath")
                         default:
-                            let label = msg.badge.map { " \($0)" } ?? self.statusLocSuffix()
-                            self.flashBadge("checkmark.circle.fill", text: label, tint: .systemGreen, clearAfter: 1.4)
+                            self.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.4)
                         }
                     }
                 }
@@ -1198,20 +1196,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
-    func setTransientBadge(_ symbol: String, text: String, tint: NSColor? = nil) {
+    func setTransientBadge(_ symbol: String, tint: NSColor? = nil) {
         DispatchQueue.main.async {
             self.badgeResetWork?.cancel()
             self.badgeResetWork = nil
-            self.transientBadge = (symbol, text, tint)
+            self.transientBadge = (symbol, tint)
             self.updateStatusBarAppearance()
         }
     }
 
-    func flashBadge(_ symbol: String, text: String, tint: NSColor? = nil, clearAfter: TimeInterval = 1.4) {
+    func flashBadge(_ symbol: String, tint: NSColor? = nil, clearAfter: TimeInterval = 1.4) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.badgeResetWork?.cancel()
-            self.transientBadge = (symbol, text, tint)
+            self.transientBadge = (symbol, tint)
             self.updateStatusBarAppearance()
             let work = DispatchWorkItem { [weak self] in
                 self?.transientBadge = nil
@@ -1280,9 +1278,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     func scheduleAutoReconnectOnNetQueue(force: Bool) {
+        if !force && (!isServerConfigured() || !isWrapClaudeEnabled()) {
+            return
+        }
         pendingHealWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
+            guard isServerConfigured() && isWrapClaudeEnabled() else { return }
             if !force && Date().timeIntervalSince(self.lastHealTime) < 8.0 {
                 return
             }
@@ -1427,11 +1429,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         return !(st.tmuxSessions?.isEmpty ?? true)
     }
 
-    func statusLocSuffix() -> String {
-        guard let loc = latest?.targetLoc, !loc.isEmpty else { return "" }
-        return " \(loc)"
-    }
-
     func updateDynamicCmdVHotkey() {
         let kind = classifyLocalPasteboard()
         let shouldArm = isTargetTerminalFrontmost()
@@ -1473,7 +1470,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
         guard !isSmartPasting else { return }
         isSmartPasting = true
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, _) = runProcess(resolveHelper("cc-smart-paste"), args: [], timeoutSec: 25.0)
@@ -1481,9 +1478,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 guard let self = self else { return }
                 self.isSmartPasting = false
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen, clearAfter: 1.2)
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.2)
                 } else {
-                    self.flashBadge("exclamationmark.triangle.fill", text: self.statusLocSuffix(), tint: .systemOrange, clearAfter: 1.6)
+                    self.flashBadge("exclamationmark.triangle.fill", tint: .systemOrange, clearAfter: 1.6)
                 }
             }
         }
@@ -1491,7 +1488,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     // MARK: - Status Bar Appearance
 
-    func symbolImage(_ name: String, tinted: NSColor? = nil) -> NSImage? {
+    func symbolImage(_ name: String, tinted: NSColor? = nil, alpha: CGFloat = 1.0) -> NSImage? {
         guard let base = NSImage(systemSymbolName: name, accessibilityDescription: "Frontier") else {
             return nil
         }
@@ -1505,30 +1502,36 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
         let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         let img = base.withSymbolConfiguration(cfg) ?? base
+        if alpha < 0.99 {
+            let dimmed = NSImage(size: img.size, flipped: false) { rect in
+                img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: alpha)
+                return true
+            }
+            dimmed.isTemplate = true
+            return dimmed
+        }
         img.isTemplate = true
         return img
     }
 
     func updateStatusBarAppearance() {
         guard let btn = statusItem?.button else { return }
-        btn.imagePosition = .imageLeading
+        btn.imagePosition = .imageOnly
+        btn.title = ""
         if let badge = transientBadge {
             btn.image = symbolImage(badge.symbol, tinted: badge.tint)
-            btn.title = badge.text
             return
         }
         if !isServerConfigured() {
-            btn.image = symbolImage("terminal")
-            btn.title = ""
-            let label = tr("Claude Code · сервер не настроен", "Claude Code · Not Set Up")
+            btn.image = symbolImage("terminal", alpha: 0.42)
+            let label = tr("Frontier · сервер не подключён", "Frontier · Not Connected")
             btn.toolTip = label
             btn.setAccessibilityLabel(label)
             return
         }
         if !isWrapClaudeEnabled() {
-            btn.image = symbolImage("terminal")
-            btn.title = ""
-            let label = tr("Claude Code · на этом Mac (Frontier выключен)", "Claude Code · On This Mac (Frontier Off)")
+            btn.image = symbolImage("terminal", alpha: 0.42)
+            let label = tr("Frontier · выключено", "Frontier · Off")
             btn.toolTip = label
             btn.setAccessibilityLabel(label)
             return
@@ -1538,36 +1541,38 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             let hasConflict = st.mutagenStatus.lowercased().contains("conflict")
             if st.online && st.hygieneOk && !hasConflict {
                 btn.image = symbolImage(st.claudeLoggedIn == false ? "terminal" : "terminal.fill")
-                btn.title = " \(st.targetLoc)"
                 let label = st.claudeLoggedIn == false
-                    ? tr("Claude Code · \(country) (нужен вход)", "Claude Code · \(country) (Sign in required)")
-                    : "Claude Code · \(country)"
+                    ? tr("Frontier · \(country) · нужен вход", "Frontier · \(country) · Sign in required")
+                    : "Frontier · \(country)"
                 btn.toolTip = label
                 btn.setAccessibilityLabel(label)
             } else if st.online {
                 btn.image = symbolImage("exclamationmark.triangle.fill", tinted: .systemOrange)
-                btn.title = " \(st.targetLoc)"
                 let label = hasConflict
-                    ? tr("Frontier: конфликт синхронизации файлов", "Frontier: file sync conflict")
-                    : tr("Frontier: проверьте защиту сервера", "Frontier: check server hygiene")
+                    ? tr("Frontier · конфликт синхронизации", "Frontier · Sync conflict")
+                    : tr("Frontier · проверьте сервер", "Frontier · Check server")
                 btn.toolTip = label
                 btn.setAccessibilityLabel(label)
             } else {
                 btn.image = symbolImage("bolt.slash")
-                btn.title = " \(st.targetLoc)"
-                let label = tr("Claude Code · нет связи с сервером", "Claude Code · Server unreachable")
+                let label = tr("Frontier · нет связи", "Frontier · Offline")
                 btn.toolTip = label
                 btn.setAccessibilityLabel(label)
             }
         } else {
             btn.image = symbolImage("terminal")
-            btn.title = ""
             btn.toolTip = "Frontier"
             btn.setAccessibilityLabel("Frontier")
         }
     }
 
     func refreshUI() {
+        guard isServerConfigured() && isWrapClaudeEnabled() else {
+            self.latest = nil
+            self.updateStatusBarAppearance()
+            self.updateDynamicCmdVHotkey()
+            return
+        }
         if let st = loadCachedStatus(maxAgeSec: 20) {
             self.latest = st
             self.updateStatusBarAppearance()
@@ -1605,13 +1610,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
         if !dirs.isEmpty {
             let folder = dirs[0]
-            setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+            setTransientBadge("arrow.triangle.2.circlepath")
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let (rc, out) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folder.path], timeoutSec: 40.0)
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     if rc == 0 {
-                        self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
+                        self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                         self.manualRefresh()
                     } else {
                         self.clearTransientBadge()
@@ -1624,7 +1629,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
 
         guard !files.isEmpty else { return }
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var uploaded = 0
             for u in files {
@@ -1636,7 +1641,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if uploaded > 0 {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                 } else {
                     self.clearTransientBadge()
                     self.showNativeErrorAlert(
@@ -1648,14 +1653,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
-    // MARK: - Self-Explanatory 4-State Native macOS Menu (`menuNeedsUpdate`)
+    // MARK: - Self-Evident 5-State Native macOS Menu (`menuNeedsUpdate`)
 
     func addDiagnosticsSection(to menu: NSMenu, status st: FrontierStatus?, projects: [FrontierProject], allDetails: [TmuxSessionDetail]) {
         menu.addItem(NSMenuItem.separator())
         if let st = st {
-            let rttText = st.rttMs.map { "\($0) \(tr("мс", "ms"))" } ?? "—"
-            let hygShort = st.hygieneOk ? tr("только IPv4", "IPv4 only") : tr("проверить защиту", "check hygiene")
-            addDisabled(menu, "\(st.targetIp) · \(rttText) · \(hygShort)")
+            let hygShort = st.hygieneOk ? tr("только IPv4", "IPv4 only") : tr("проверить сервер", "check server")
+            addDisabled(menu, "\(st.targetIp) · \(hygShort)")
         }
 
         let projMenu = NSMenu()
@@ -1671,12 +1675,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             projMenu.addItem(showIt)
 
             if hasVSCode {
-                let vIt = makeItem("  \(tr("VS Code", "VS Code"))", action: #selector(openProjectVSCode(_:)))
+                let vIt = makeItem("  VS Code", action: #selector(openProjectVSCode(_:)))
                 vIt.representedObject = proj.remote
                 projMenu.addItem(vIt)
             }
             if hasCursor {
-                let cIt = makeItem("  \(tr("Cursor", "Cursor"))", action: #selector(openProjectCursor(_:)))
+                let cIt = makeItem("  Cursor", action: #selector(openProjectCursor(_:)))
                 cIt.representedObject = proj.remote
                 projMenu.addItem(cIt)
             }
@@ -1699,7 +1703,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
         projMenu.addItem(makeItem(tr("Добавить папку…", "Add Folder…"), action: #selector(addProjectFolder)))
         let projParent = NSMenuItem(
-            title: "\(tr("Синхронизируемые папки", "Synced Folders")) (\(projects.count))",
+            title: "\(tr("Папки", "Folders")) (\(projects.count))",
             action: nil,
             keyEquivalent: ""
         )
@@ -1730,21 +1734,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             sessMenu.addItem(stopSessParent)
 
             let sessParent = NSMenuItem(
-                title: "\(tr("Сессии сервера", "Server Sessions")) (\(allDetails.count))",
+                title: "\(tr("Сессии", "Sessions")) (\(allDetails.count))",
                 action: nil,
                 keyEquivalent: ""
             )
             sessParent.submenu = sessMenu
             menu.addItem(sessParent)
-        }
-
-        if let st = st {
-            let qItem = makeItem(
-                tr("Расширение Claude в браузере отключено", "Browser Claude Extension Paused"),
-                action: #selector(toggleMacQuarantine)
-            )
-            qItem.state = st.quarantineActive ? .on : .off
-            menu.addItem(qItem)
         }
 
         if st?.cuaInstalled == true {
@@ -1753,7 +1748,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             menu.addItem(cuaItem)
         }
 
-        menu.addItem(makeItem(tr("Переподключить туннель", "Reconnect Tunnel"), action: #selector(forceReconnect)))
+        menu.addItem(makeItem(tr("Переподключить", "Reconnect"), action: #selector(forceReconnect)))
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -1765,7 +1760,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         updateStatusBarAppearance()
 
         if !isServerConfigured() {
-            addDisabled(menu, tr("Claude Code · сервер не настроен", "Claude Code · Not Set Up"))
+            addDisabled(menu, tr("Сервер не подключён", "Not Connected"))
             menu.addItem(NSMenuItem.separator())
             menu.addItem(makeItem(tr("Подключить сервер…", "Connect Server…"), action: #selector(openConnectInTerminal)))
             menu.addItem(NSMenuItem.separator())
@@ -1787,16 +1782,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 .map { TmuxSessionDetail(name: $0, attached: 0, cwd: "", command: "", hasClaude: false) }
         }()
 
-        // State C: Routing turned OFF — honest local Mac state
+        // State 1: Turned Off
         if !wrapEnabled {
-            addDisabled(menu, tr("Claude Code · на этом Mac", "Claude Code · On This Mac"))
-            let toggleItem = makeItem(
-                tr("Работать через сервер (\(country))", "Run Through Server (\(country))"),
-                action: #selector(toggleServerRouting)
-            )
-            toggleItem.state = .off
-            menu.addItem(toggleItem)
-
+            addDisabled(menu, tr("Выключено", "Off"))
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(makeItem(tr("Включить", "Turn On"), action: #selector(toggleServerRouting)))
             if showDiagnostics {
                 addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
             }
@@ -1805,95 +1795,63 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             return
         }
 
-        // State D: Routing ON, server unreachable — fail-closed
+        // State 2: Offline
         guard let st = st, st.online else {
-            addDisabled(menu, tr("Claude Code · нет связи с сервером", "Claude Code · Server Unreachable"))
-            let toggleItem = makeItem(tr("Работает через сервер", "Run Through Server"), action: #selector(toggleServerRouting))
-            toggleItem.state = .on
-            menu.addItem(toggleItem)
+            addDisabled(menu, "\(country) · \(tr("нет связи", "Offline"))")
             menu.addItem(NSMenuItem.separator())
             menu.addItem(makeItem(tr("Переподключить", "Reconnect"), action: #selector(forceReconnect)))
-
             if showDiagnostics {
                 addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
             }
             menu.addItem(NSMenuItem.separator())
+            menu.addItem(makeItem(tr("Выключить", "Turn Off"), action: #selector(toggleServerRouting)))
             addQuitItems(to: menu)
             return
         }
 
-        // Header + 1-click primary switch
-        addDisabled(menu, "Claude Code · \(country)")
-        let toggleItem = makeItem(tr("Работает через сервер", "Run Through Server"), action: #selector(toggleServerRouting))
-        toggleItem.state = .on
-        menu.addItem(toggleItem)
-
-        // State A: Online, sign-in required — single clear step, zero plumbing clutter
+        // State 3: Online, Sign-in Needed
         if st.claudeLoggedIn == false {
-            menu.addItem(NSMenuItem.separator())
+            addDisabled(menu, "\(country) · \(tr("нужен вход", "Sign in required"))")
             if !st.hygieneOk {
-                menu.addItem(makeItem(tr("Проверить защиту сервера…", "Check Server Hygiene…"), action: #selector(openHygieneCheck)))
+                menu.addItem(makeItem(tr("Проверить сервер…", "Check Server…"), action: #selector(openHygieneCheck)))
             }
+            menu.addItem(NSMenuItem.separator())
             menu.addItem(makeItem(tr("Войти в Claude…", "Sign in to Claude…"), action: #selector(openLoginInTerminal)))
-            if st.localClaudeAppRunning == true {
-                menu.addItem(makeItem(tr("Закрыть локальный Claude.app", "Quit Local Claude.app"), action: #selector(quitLocalClaudeApp)))
-            }
-            if st.localBrowserExtRunning == true {
-                menu.addItem(makeItem(tr("Отключить расширение Claude в браузере", "Pause Browser Claude Extension"), action: #selector(enableMacQuarantine)))
-            }
+            menu.addItem(makeItem("claude.ai", action: #selector(openAuthBrowser)))
             if showDiagnostics {
                 addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
             }
             menu.addItem(NSMenuItem.separator())
+            menu.addItem(makeItem(tr("Выключить", "Turn Off"), action: #selector(toggleServerRouting)))
             addQuitItems(to: menu)
             return
         }
 
-        // State B: Active daily work (signed in)
+        // State 4: Online & Signed In
+        if let rtt = st.rttMs {
+            addDisabled(menu, "\(country) · \(rtt) \(tr("мс", "ms"))")
+        } else {
+            addDisabled(menu, country)
+        }
+
         let hasConflict = st.mutagenStatus.lowercased().contains("conflict")
         if !st.hygieneOk {
-            menu.addItem(makeItem(tr("Проверить защиту сервера…", "Check Server Hygiene…"), action: #selector(openHygieneCheck)))
+            menu.addItem(makeItem(tr("Проверить сервер…", "Check Server…"), action: #selector(openHygieneCheck)))
         } else if hasConflict {
-            menu.addItem(makeItem(tr("Конфликт файлов — показать…", "File Sync Conflict — Inspect…"), action: #selector(openSyncConflicts)))
-        }
-        if st.localClaudeAppRunning == true {
-            menu.addItem(makeItem(tr("Закрыть локальный Claude.app", "Quit Local Claude.app"), action: #selector(quitLocalClaudeApp)))
-        }
-        if st.localBrowserExtRunning == true {
-            menu.addItem(makeItem(tr("Отключить расширение Claude в браузере", "Pause Browser Claude Extension"), action: #selector(enableMacQuarantine)))
+            menu.addItem(makeItem(tr("Конфликт синхронизации…", "Sync Conflict…"), action: #selector(openSyncConflicts)))
         }
 
         menu.addItem(NSMenuItem.separator())
 
-        menu.addItem(makeItem(tr("Открыть Claude Code", "Open Claude Code"), action: #selector(openPrimaryTerminal)))
-        let moshAlt = makeItem(tr("Открыть через Mosh", "Open via Mosh"), action: #selector(openMoshTerminal))
+        menu.addItem(makeItem(tr("Новый терминал", "New Terminal"), action: #selector(openPrimaryTerminal)))
+        let moshAlt = makeItem(tr("Новый терминал (Mosh)", "New Terminal (Mosh)"), action: #selector(openMoshTerminal))
         moshAlt.isAlternate = true
         moshAlt.keyEquivalentModifierMask = [.option]
         menu.addItem(moshAlt)
 
         menu.addItem(makeItem(tr("Открыть папку…", "Open Folder…"), action: #selector(openFolderInClaude)))
-        menu.addItem(makeItem(tr("Открыть claude.ai", "Open claude.ai"), action: #selector(openAuthBrowser)))
+        menu.addItem(makeItem("claude.ai", action: #selector(openAuthBrowser)))
 
-        // Detached live background Claude tasks ONLY (never dead/empty bash shells)
-        let bgClaude = allDetails.filter { $0.attached == 0 && ($0.hasClaude ?? false) }
-        if !bgClaude.isEmpty {
-            menu.addItem(NSMenuItem.separator())
-            for s in bgClaude {
-                let place = mappedLocalDisplayPath(for: s.cwd, projects: projects)
-                let label = place.isEmpty ? s.name : place
-                let openIt = makeItem("\(tr("В фоне", "Background")): \(label)", action: #selector(openTmuxSession(_:)))
-                openIt.representedObject = s.name
-                menu.addItem(openIt)
-
-                let closeIt = makeItem(tr("Остановить «\(label)»", "Stop “\(label)”"), action: #selector(closeTmuxSession(_:)))
-                closeIt.representedObject = s.name
-                closeIt.isAlternate = true
-                closeIt.keyEquivalentModifierMask = [.option]
-                menu.addItem(closeIt)
-            }
-        }
-
-        // Live dev-server ports ONLY (direct 1-level submenu per port)
         if !st.mirroredPorts.isEmpty {
             menu.addItem(NSMenuItem.separator())
             for port in st.mirroredPorts {
@@ -1902,7 +1860,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 openItem.tag = port
                 portSub.addItem(openItem)
 
-                let qrItem = makeItem(tr("Открыть на телефоне (QR)…", "Open on Phone (QR)…"), action: #selector(showPortQRPopover(_:)))
+                let qrItem = makeItem(tr("QR-код для телефона…", "Phone QR Code…"), action: #selector(showPortQRPopover(_:)))
                 qrItem.tag = port
                 portSub.addItem(qrItem)
 
@@ -1914,22 +1872,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             }
         }
 
-        // Diagnostics & power-user controls strictly under Option (or if CUA bridge was explicitly paused)
         if showDiagnostics {
             addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
-        } else if st.cuaInstalled == true && st.cuaBridgeEnabled == false {
-            menu.addItem(NSMenuItem.separator())
-            let cuaItem = makeItem(tr("Computer Use на этом Mac", "Computer Use on This Mac"), action: #selector(toggleCuaBridge))
-            cuaItem.state = .off
-            menu.addItem(cuaItem)
         }
 
         menu.addItem(NSMenuItem.separator())
+        menu.addItem(makeItem(tr("Выключить", "Turn Off"), action: #selector(toggleServerRouting)))
         addQuitItems(to: menu)
     }
 
     func addQuitItems(to menu: NSMenu) {
-        let quitItem = makeItem(tr("Выйти", "Quit Frontier"), action: #selector(quitApp))
+        let quitItem = makeItem(tr("Выйти", "Quit"), action: #selector(quitApp))
         quitItem.keyEquivalent = "q"
         quitItem.keyEquivalentModifierMask = [.command]
         menu.addItem(quitItem)
@@ -2076,11 +2029,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func toggleServerRouting() {
         let turnOn = !isWrapClaudeEnabled()
-        setTransientBadge("arrow.triangle.2.circlepath", text: turnOn ? statusLocSuffix() : "")
+        setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, _) = runProcess(
                 resolveHelper("frontier"),
-                args: turnOn ? ["on"] : ["off", "--keep-menubar"],
+                args: turnOn ? ["on", "--keep-menubar"] : ["off", "--keep-menubar"],
                 timeoutSec: 25.0
             )
             var updated: FrontierStatus? = nil
@@ -2096,7 +2049,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                     self.latest = nil
                 }
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: turnOn ? self.statusLocSuffix() : "", tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                 } else {
                     self.clearTransientBadge()
                 }
@@ -2110,7 +2063,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.title = tr("Выберите папку проекта", "Choose a Project Folder")
-        panel.prompt = tr("Открыть Claude Code", "Open Claude Code")
+        panel.prompt = tr("Открыть", "Open")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -2118,29 +2071,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
         guard panel.runModal() == .OK, let folderURL = panel.url else { return }
         let folderPath = folderURL.path
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (rc, out) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folderPath], timeoutSec: 40.0)
             let alreadySynced = loadProjects().contains { proj in
                 let base = proj.local.hasSuffix("/") ? String(proj.local.dropLast()) : proj.local
                 return folderPath == base || folderPath.hasPrefix(base + "/")
             }
-            if rc != 0 && !alreadySynced {
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    self.clearTransientBadge()
-                    let msg = humanErrorMessage(out, fallbackRu: "Не удалось подключить папку к синхронизации.", fallbackEn: "Could not sync this folder.")
-                    self.showNativeErrorAlert(tr("Не удалось подключить папку", "Could Not Sync Folder"), msg)
+            if !alreadySynced {
+                let (rc, out) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folderPath], timeoutSec: 40.0)
+                if rc != 0 {
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        self.clearTransientBadge()
+                        let msg = humanErrorMessage(out, fallbackRu: "Не удалось подключить папку к синхронизации.", fallbackEn: "Could not sync this folder.")
+                        self.showNativeErrorAlert(tr("Не удалось подключить папку", "Could Not Sync Folder"), msg)
+                    }
+                    return
                 }
-                return
             }
             let cmd = "cd \(shellQuote(folderPath)) && \(shellQuote(resolveHelper("frontier-shell")))"
             let ok = openCommandInTerminal(cmd)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if ok {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                     self.manualRefresh()
                 } else {
                     self.clearTransientBadge()
@@ -2165,14 +2120,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
         guard panel.runModal() == .OK, let folderURL = panel.url else { return }
         let folderPath = folderURL.path
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, out) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folderPath], timeoutSec: 40.0)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                     self.manualRefresh()
                 } else {
                     self.clearTransientBadge()
@@ -2198,14 +2153,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         alert.addButton(withTitle: tr("Остановить", "Stop Syncing"))
 
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, _) = runProcess(resolveHelper("frontier"), args: ["sync", "rm", projName], timeoutSec: 20.0)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                     self.manualRefresh()
                 } else {
                     self.clearTransientBadge()
@@ -2218,81 +2173,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
-    @objc func quitLocalClaudeApp() {
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let runningClaude = NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop")
-            for app in runningClaude {
-                _ = app.terminate()
-            }
-            if !runningClaude.isEmpty {
-                let deadline = Date().addingTimeInterval(2.5)
-                while Date() < deadline && runningClaude.contains(where: { !$0.isTerminated }) {
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-            }
-            let stillOpen = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").isEmpty
-            _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
-            let updated = loadCachedStatus(maxAgeSec: 60)
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if let u = updated { self.latest = u }
-                self.updateStatusBarAppearance()
-                if !stillOpen {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
-                } else {
-                    self.clearTransientBadge()
-                    self.showNativeErrorAlert(
-                        tr("Claude.app не закрылся", "Claude.app Is Still Open"),
-                        tr("Закройте локальный Claude.app вручную (⌘Q), чтобы запросы к Anthropic шли только с сервера.", "Quit local Claude.app manually (⌘Q) so Anthropic traffic stays on your server IP.")
-                    )
-                }
-            }
-        }
-    }
-
-    @objc func enableMacQuarantine() {
-        runMacQuarantineAction("on")
-    }
-
-    @objc func toggleMacQuarantine() {
-        let currentlyActive = latest?.quarantineActive ?? false
-        runMacQuarantineAction(currentlyActive ? "off" : "on")
-    }
-
-    func runMacQuarantineAction(_ action: String) {
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (rc, out) = runProcess(resolveHelper("cc-mac-quarantine.sh"), args: [action], timeoutSec: 15.0)
-            _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
-            let updated = loadCachedStatus(maxAgeSec: 60)
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if let u = updated { self.latest = u }
-                self.updateStatusBarAppearance()
-                if out.contains("APP_MANAGEMENT_TCC") {
-                    self.clearTransientBadge()
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        _ = openCommandInTerminal("\(shellQuote(resolveHelper("cc-mac-quarantine.sh"))) \(action)")
-                    }
-                } else if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
-                } else {
-                    self.clearTransientBadge()
-                    self.showNativeErrorAlert(
-                        tr("Не удалось переключить расширение Claude", "Could Not Update Browser Claude Extension"),
-                        humanErrorMessage(out, fallbackRu: "Попробуйте выполнить в терминале: frontier quarantine \(action)", fallbackEn: "Try running in Terminal: frontier quarantine \(action)")
-                    )
-                }
-            }
-        }
-    }
-
     @objc func toggleCuaBridge() {
         let currentlyEnabled = latest?.cuaBridgeEnabled ?? true
         let action = currentlyEnabled ? "off" : "on"
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, _) = runProcess(resolveHelper("frontier"), args: ["cua", action], timeoutSec: 8.0)
             _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
@@ -2301,7 +2185,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 guard let self = self else { return }
                 if let u = updated { self.latest = u }
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                 } else {
                     self.clearTransientBadge()
                 }
@@ -2376,7 +2260,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func closeTmuxSession(_ sender: NSMenuItem) {
         guard let sessionName = sender.representedObject as? String, isValidSessionName(sessionName) else { return }
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, _) = runProcess("/usr/bin/ssh", args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", sshAlias(), "tmux kill-session -t '=\(sessionName)'"], timeoutSec: 8.0)
             _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
@@ -2385,7 +2269,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 guard let self = self else { return }
                 if let u = updated { self.latest = u }
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                 } else {
                     self.clearTransientBadge()
                 }
@@ -2407,12 +2291,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func openProjectVSCode(_ sender: NSMenuItem) {
         guard let remote = sender.representedObject as? String else { return }
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ok = openRemoteIDE(scheme: "vscode", remotePath: remote, fallbackCLI: resolveCodeCLI)
             DispatchQueue.main.async {
                 if ok {
-                    self?.flashBadge("checkmark.circle.fill", text: self?.statusLocSuffix() ?? "", tint: .systemGreen, clearAfter: 1.2)
+                    self?.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.2)
                 } else {
                     self?.clearTransientBadge()
                     self?.showNativeErrorAlert(tr("VS Code не открылся", "Could Not Open VS Code"), tr("Убедитесь, что установлен VS Code с расширением Remote-SSH.", "Make sure VS Code and the Remote-SSH extension are installed."))
@@ -2423,12 +2307,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func openProjectCursor(_ sender: NSMenuItem) {
         guard let remote = sender.representedObject as? String else { return }
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ok = openRemoteIDE(scheme: "cursor", remotePath: remote, fallbackCLI: resolveCursorCLI)
             DispatchQueue.main.async {
                 if ok {
-                    self?.flashBadge("checkmark.circle.fill", text: self?.statusLocSuffix() ?? "", tint: .systemGreen, clearAfter: 1.2)
+                    self?.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.2)
                 } else {
                     self?.clearTransientBadge()
                     self?.showNativeErrorAlert(tr("Cursor не открылся", "Could Not Open Cursor"), tr("Убедитесь, что установлен Cursor с поддержкой Remote-SSH.", "Make sure Cursor and Remote-SSH are installed."))
@@ -2443,13 +2327,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     @objc func openAuthBrowser() {
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, out) = runProcess(resolveHelper("cc-auth-browser"), args: ["https://claude.ai"], timeoutSec: 25.0)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen, clearAfter: 1.4)
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.4)
                     let lockPath = "\(FRONTIER_DIR)/chrome-auth-profile/SingletonLock"
                     if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lockPath),
                        let dashIdx = target.lastIndex(of: "-"),
@@ -2468,7 +2352,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     @objc func forceReconnect() {
-        setTransientBadge("arrow.triangle.2.circlepath", text: statusLocSuffix())
+        setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let (rc, _) = runProcess(resolveHelper("frontier-shell"), args: ["--reconnect", "--force"], timeoutSec: 15.0)
             _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
@@ -2477,7 +2361,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 guard let self = self else { return }
                 if let u = updated { self.latest = u }
                 if rc == 0 && (self.latest?.online ?? false) {
-                    self.flashBadge("checkmark.circle.fill", text: self.statusLocSuffix(), tint: .systemGreen)
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                 } else {
                     self.clearTransientBadge()
                     self.showNativeErrorAlert(

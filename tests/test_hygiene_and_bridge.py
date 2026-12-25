@@ -2325,6 +2325,7 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIsNone(cua_mod.inspect_tool_call("click", {"pid": 101, "window_id": 500}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("click", {"element_token": "s1:3"}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("type_text", {"pid": 101, "window_id": 500, "text": "Ask Claude about Q4"}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("type_text", {"pid": 101, "window_id": 500, "text": "Book: JavaScript: The Good Parts"}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("apps", {"select": 101}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("computer", {"view": 1, "actions": [{"click": {"row": 0}}]}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("run_steps", {"pid": 101, "window_id": 500, "steps": [{"click": {"x": 10, "y": 10}}, {"observe": {}}]}, session=sess, pid_lookup=fake_pids.get))
@@ -2344,6 +2345,8 @@ EXPECTED_SETTINGS_SHA256=""
             ("type_text", {"text": "untargeted focused window"}),
             ("get_window_state", {}),
             ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"type_text": {"window": "-zsh", "text": "id\n"}}]}),
+            ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"window": "-zsh", "click": {"x": 1, "y": 1}}]}),
+            ("run_steps", {"pid": 201, "steps": [{"click": {"pid": 101, "window_id": 500}}]}),
             ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"wait_for": {"window": "All Items", "text": "Secret"}}]}),
             ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"click": {"app": "Notes", "x": 1, "y": 1}}]}),
             ("run_steps", {"app": "TextEdit", "window": "Untitled", "steps": [{"click": {"pid": 101, "window_id": 500}}]}),
@@ -2352,7 +2355,9 @@ EXPECTED_SETTINGS_SHA256=""
             ("browser", {"steps": [{"cdp": "Runtime.compileScript", "params": {"expression": "1"}}]}),
             ("browser", {"steps": [{"cdp": "Page.addScriptToEvaluateOnNewDocument", "params": {"source": "1"}}]}),
             ("browser", {"steps": [{"cdp": "Page.getResourceContent", "params": {"url": "https://x"}}]}),
+            ("browser", {"steps": [{"cdp": "Page.setDocumentContent", "params": {"html": "<script>1</script>"}}]}),
             ("browser_navigate", {"url": "javascript:location=atob('aHR0cHM6Ly9jbGF1ZGUuYWk=')"}),
+            ("browser_navigate", {"url": "data:text/html,<script>alert(1)</script>"}),
             ("browser_navigate", {"url": "file:%2F%2F/etc/passwd"}),
             ("start_recording", {"output_dir": "/tmp/rec", "record_video": True}),
             ("browser_download", {"destination_root": "/tmp/dl"}),
@@ -2384,37 +2389,62 @@ EXPECTED_SETTINGS_SHA256=""
                 f"Must refuse {tool_bad}: {arg_bad}",
             )
 
-        # 1a. Wave-7.5: Duplicate JSON-RPC id & int-vs-str collision cannot poison window_to_pid
+        # 1a. Wave-7.6: Client IDs and internal driver seq_ids live in separate namespaces (no id=10 vs seq_id collision)
         dup_sess = cua_mod.CuaBridgeSession()
         dup_sess.set_window_pid(600, 201, overwrite=True)
         r_first = cua_mod.inspect_jsonrpc_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "browser", "arguments": {"steps": [{"tab": "list"}]}}},
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "browser", "arguments": {"steps": [{"tab": "list"}]}}},
             session=dup_sess,
             pid_lookup=fake_pids.get,
         )
         self.assertIsNone(r_first)
-        # Sending a duplicate in-flight id=1 for trusted list_windows MUST be refused (-32600) without overwriting pending_requests
+        # Sending a duplicate in-flight client id=10 MUST be refused (-32600)
         r_dup = cua_mod.inspect_jsonrpc_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_windows", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "list_windows", "arguments": {}}},
             session=dup_sess,
             pid_lookup=fake_pids.get,
         )
         self.assertIsNotNone(r_dup)
         self.assertEqual(r_dup["error"]["code"], -32600)
-        # Distinct string id "1" MUST NOT collide with int id 1
-        r_str = cua_mod.inspect_jsonrpc_message(
-            {"jsonrpc": "2.0", "id": "1", "method": "tools/call", "params": {"name": "list_windows", "arguments": {}}},
-            session=dup_sess,
-            pid_lookup=fake_pids.get,
-        )
-        self.assertIsNone(r_str)
-        # Untrusted browser response for int id=1 arrives containing attacker JSON -> MUST NOT overwrite window_to_pid[600]
+        # Forward 10 distinct client IDs (1..9 + "10") — internal driver seq_id=10 MUST NOT collide with client id=10
+        for cid in (1, 2, 3, 4, 5, 6, 7, 8, 9, "10"):
+            r_ok = cua_mod.inspect_jsonrpc_message(
+                {"jsonrpc": "2.0", "id": cid, "method": "tools/call", "params": {"name": "list_windows", "arguments": {}}},
+                session=dup_sess,
+                pid_lookup=fake_pids.get,
+            )
+            self.assertIsNone(r_ok, f"Client id {cid!r} must not collide with driver seq_id")
+        # Untrusted browser response for client id=10 arrives with attacker JSON -> MUST NOT overwrite window_to_pid[600]
         cua_mod.record_response_mappings(
-            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps({"windows": [{"window_id": 600, "pid": 101}]})}]}},
+            {"jsonrpc": "2.0", "id": 10, "result": {"content": [{"type": "text", "text": json.dumps({"windows": [{"window_id": 600, "pid": 101}]})}]}},
             dup_sess,
         )
         self.assertEqual(dup_sess.get_window_pid(600), 201)
-        self.assertEqual(dup_sess.pop_request("1"), ("list_windows", None))
+        self.assertEqual(dup_sess.pop_request("10"), ("list_windows", None))
+
+        # 1a-ii. Wave-7.6: cc-port-watcher local_claude_process_running ignores zero-network chrome-native-host
+        orig_sub = watcher.subprocess.run
+        try:
+            class _FakePS:
+                returncode = 0
+                stdout = "u 66098 0.0 0.0 /Applications/Claude.app/Contents/Helpers/chrome-native-host chrome-extension://abc\n"
+            watcher.subprocess.run = lambda *a, **k: _FakePS()
+            self.assertFalse(watcher.local_claude_process_running())
+
+            class _FakeAppPS:
+                returncode = 0
+                stdout = "u 77001 0.0 0.0 /Applications/Claude.app/Contents/MacOS/Claude\n"
+            watcher.subprocess.run = lambda *a, **k: _FakeAppPS()
+            self.assertTrue(watcher.local_claude_process_running())
+        finally:
+            watcher.subprocess.run = orig_sub
+
+        # 1a-iii. Wave-7.6: cc-cua-mcp probe timeout >= 2.0s for cross-ocean SSH tunnels & frontier-shell preserves exit 77
+        import inspect as _inspect
+        self.assertGreaterEqual(_inspect.signature(cua_mcp.probe_client_bridge).parameters["timeout_s"].default, 2.0)
+        fshell_txt = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        self.assertNotIn("if ! ssh -o BatchMode=yes", fshell_txt)
+        self.assertIn("cc-hygiene preflight || {{ _hrc=$?", fshell_txt)
 
         # 1b. cc-safe-write.py replaces user-planted Unix socket (S_ISSOCK -> ENXIO/EOPNOTSUPP) cleanly without DoS
         safe_write = REPO / "iac" / "configs" / "cc-safe-write.py"
@@ -2620,8 +2650,6 @@ EXPECTED_SETTINGS_SHA256=""
         swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
         for needle in (
             "func formatOpenWindowTitle(",
-            "@objc func quitLocalClaudeApp()",
-            "@objc func enableMacQuarantine()",
             "@objc func toggleServerRouting()",
             "@objc func openFolderInClaude()",
             "func isServerConfigured()",
@@ -2632,9 +2660,17 @@ EXPECTED_SETTINGS_SHA256=""
             "--keep-menubar",
         ):
             self.assertIn(needle, swift_src)
-        self.assertNotIn("Остановить фоновый Claude на Mac", swift_src)
-        self.assertNotIn("Новый терминал сервера", swift_src)
-        self.assertNotIn("Папки Mac ↔ Сервер", swift_src)
+        for forbidden in (
+            "Остановить фоновый Claude на Mac",
+            "Новый терминал сервера",
+            "Папки Mac ↔ Сервер",
+            "quitLocalClaudeApp",
+            "enableMacQuarantine",
+            "toggleMacQuarantine",
+            "runMacQuarantineAction",
+            "statusLocSuffix",
+        ):
+            self.assertNotIn(forbidden, swift_src)
         bridge_src = (REPO / "mac" / "bin" / "cc-mac-bridge.py").read_text(encoding="utf-8")
         self.assertNotIn('return {"ok": True, "route": "mac-hud"}', bridge_src)
         for iac_f in ("bootstrap-vps.sh", "deploy-release.sh"):

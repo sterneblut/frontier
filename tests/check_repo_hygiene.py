@@ -38,7 +38,9 @@ ARTIFACT_RE = re.compile(r"claude\.ai/artifact/", re.I)
 SLOP_RE = re.compile(
     r"mac\s*m[1-9]|macos\s*m[1-9]|\bsota\b|фронтирн|флагман|под ключ|"
     r"золотой фонд|двухплоскост|однопробн|механическ[а-яё ]*сторож|"
-    r"retina\s+qr|поповер|ip\s+whiplash|в\s+этом\s+же\s+ходе",
+    r"retina\s+qr|поповер|ip\s+whiplash|в\s+этом\s+же\s+ходе|"
+    r"работает\s+через\s+сервер|работать\s+через\s+сервер|отключить\s+расширен|"
+    r"run\s+through\s+server|pause\s+browser\s+claude\s+extension",
     re.I,
 )
 FORBIDDEN_ROOT_RE = re.compile(r"г[оo]т[оo]в", re.I)

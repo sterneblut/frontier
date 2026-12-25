@@ -22,6 +22,7 @@ import re
 import select
 import selectors
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -131,10 +132,13 @@ def pump(sock: socket.socket) -> int:
     sock_eof = False
     sock_shut_wr = False
     half_closed_since: float | None = None
-    out_poll = select.poll() if hasattr(select, "poll") else None
-    if out_poll is not None:
+    out_poll = None
+    if hasattr(select, "poll"):
         try:
-            out_poll.register(out_fd, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+            if stat.S_ISFIFO(os.fstat(out_fd).st_mode):
+                p = select.poll()
+                p.register(out_fd, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+                out_poll = p
         except OSError:
             out_poll = None
 

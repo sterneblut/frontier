@@ -721,8 +721,7 @@ def local_claude_channels() -> tuple[bool, bool]:
 
 
 def local_claude_process_running() -> bool:
-    app_running, ext_running = local_claude_channels()
-    return app_running or ext_running
+    return local_claude_channels()[0]
 
 
 def local_cua_state(target_env: dict[str, str]) -> tuple[bool, bool, bool]:
@@ -807,8 +806,6 @@ def local_quarantine_active(home_dir: Path | None = None, platform_name: str | N
                         return False
         except OSError:
             pass
-    if home_dir is None and local_claude_process_running():
-        return False
     return True
 
 
@@ -925,7 +922,7 @@ def main() -> None:
         if once or local_tick % 5 == 0:
             mut_status = local_mutagen_status()
             claude_app_running, claude_ext_running = local_claude_channels()
-            claude_local_running = claude_app_running or claude_ext_running
+            claude_local_running = claude_app_running
             q_active = local_quarantine_active()
             cua_installed, cua_enabled, cua_live = local_cua_state(tenv)
             if online and target_ip:

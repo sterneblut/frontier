@@ -47,7 +47,7 @@
   stroke: (x: none, y: 0.4pt + rgb("#e2e8f0")),
   align: left + horizon,
   [*Start working*], [`cd` into any folder and run #mono("claude") (or #mono("cc")). Project folders (`.git`, `package.json`, etc.) and workspace subdirectories sync automatically; `/usr/bin/cc` stays untouched. Use #mono("cc --shell") for bash or #mono("cc --mosh") on flaky Wi-Fi; reconnects reattach the same live session.],
-  [*Menu bar (macOS)*], [`Frontier.app` is a quiet switch: *Run Through Server*, *Open Claude Code*, *Open Folder…*, *Open claude.ai*, plus dynamic items only when active (background Claude task, live `localhost:<port>` with QR, local IP warning) — hold `Option` for diagnostics (IP/RTT, synced folders, Computer Use, reconnect).],
+  [*Menu bar (macOS)*], [`Frontier.app` shows server location and latency with *New Terminal*, *Open Folder…*, *claude.ai*, live `localhost:<port>` QR links when running, and *Turn Off* — hold `Option` for IP, folders, sessions, Computer Use and reconnect.],
   [*VS Code & Cursor*], [Run #mono("code .") or #mono("cursor src/app.ts:42") on the server to open your local editor over Remote-SSH at that exact file and line. `anthropic.claude-code` stays pinned to the server.],
   [*Pause / resume*], [#mono("frontier off") stops local services and tunnels while server sessions keep running; #mono("frontier on") brings them back.],
 )
@@ -62,14 +62,14 @@
   [*Text & dictation*], [Normal #mono("Cmd+C") / #mono("Cmd+V") work both ways (server `pbcopy` and `tmux` copy work even in `Terminal.app`). Newline: #mono("Shift+Enter"). Use standard macOS Dictation (#mono("Fn Fn")) in any terminal, or CLI #mono("frontier dictate") for offline `mlx-whisper` / server Whisper.],
   [*Screenshots*], [Take a screenshot and press #mono("Cmd+V") or #mono("Ctrl+V") directly in `Terminal.app`, Ghostty, iTerm2 or WezTerm. Uploads run strictly on demand — zero background clipboard mirroring.],
   [*Local files*], [Drag 1–20 files from Finder straight into the terminal (paths rewrite to `~/.frontier/inbox/` automatically; dotfiles/secrets refused), copy in Finder + #mono("Ctrl+V"), drop on the menu bar icon, or run #mono("frontier push <file>").],
-  [*`open` & `localhost`*], [On the server, #mono("open report.pdf") and #mono("open .") open locally (flushing sync first; executables, `.html` and `.svg` refused). User dev ports appear on `localhost:<port>` (internal Claude/IDE sockets filtered out); use *localhost:3000 → Open on Phone (QR)…* or #mono("frontier preview 3000").],
+  [*`open` & `localhost`*], [On the server, #mono("open report.pdf") and #mono("open .") open locally (flushing sync first; executables, `.html` and `.svg` refused). User dev ports appear on `localhost:<port>` (internal Claude/IDE sockets filtered out); use *localhost:3000 → Phone QR Code…* or #mono("frontier preview 3000").],
 )
 
 #sec("3. Keeping one static IPv4 for Anthropic")
 #set list(spacing: 4.5pt, indent: 4pt)
 - *One egress IP:* the server drops all IPv6 traffic, pins DNS to strict DoT (`:853`) and blocks cloud metadata (`169.254.0.0/16`) for non-root users. Mandatory hooks live in `/etc/claude-code/managed-settings.json` (`root:root`), and `cc-hygiene` checks IPv4, IPv6, DNS, timezone, environment and settings hashes before every launch (`exit 77` on drift).
-- *Pause browser extensions:* run #mono("frontier quarantine on") (restore with #mono("frontier quarantine off")), close `Claude.app` and sign out of mobile Claude on your phone.
-- *Sign-in & billing:* always open `claude.ai` via #mono("frontier login"), #mono("frontier browser"), or *Open claude.ai* in `Frontier.app` — a separate Chromium profile routed through the server's SSH SOCKS5 tunnel that refuses to start if the tunnel drops.
+- *No second client IP:* close local `Claude.app` and sign out of mobile Claude on your phone (optional #mono("frontier quarantine on") / #mono("off") puts local `NativeMessagingHosts` and URL handlers aside).
+- *Sign-in & billing:* always open `claude.ai` via #mono("frontier login"), #mono("frontier browser"), or *claude.ai* in `Frontier.app` — a separate Chromium profile routed through the server's SSH SOCKS5 tunnel that refuses to start if the tunnel drops.
 
 #sec("4. Updates, Telegram bot, backups and moving servers")
 #table(

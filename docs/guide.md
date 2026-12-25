@@ -50,14 +50,14 @@ Mutagen keeps `.git` synced (skipping only transient lockfiles and local `fsmoni
   3. Run `frontier push <file>`.
 - **Dictation:** standard macOS Dictation (`Fn Fn`) works directly inside any terminal. For offline local `mlx-whisper` (Apple Silicon) or server Whisper from the CLI, run `frontier dictate [--lang ru|en]`.
 - **Opening files, editors and ports:** on the server, `open report.pdf` and `open .` open synced files and folders locally (flushing Mutagen first so edits never land in an ephemeral cache), and `code .`, `code src/app.ts:42`, `code -d old.ts new.ts` or `cursor .` opens local VS Code or Cursor over Remote-SSH at that exact file, line or side-by-side diff (with `vscode://` / `cursor://` URI fallback on macOS if CLI binaries are not in `PATH`). Real user dev servers opened by Claude appear on `localhost:<port>` within seconds while internal Claude OAuth/IDE sockets are filtered out by `/proc` owner.
-- **Phone preview:** click **localhost:3000 → Open on Phone (QR)…** in `Frontier.app` for a QR window (closes its LAN tunnel when dismissed), or run `frontier preview 3000` in a terminal. Traffic stays on your local Wi-Fi; your phone never contacts Anthropic.
+- **Phone preview:** click **localhost:3000 → Phone QR Code…** in `Frontier.app` for a QR window (closes its LAN tunnel when dismissed), or run `frontier preview 3000` in a terminal. Traffic stays on your local Wi-Fi; your phone never contacts Anthropic.
 
 ## 4. Keeping one static IP and signing in
 
-1. Pause local Claude browser extensions and URL handlers: `frontier quarantine on` (or click **Pause Browser Claude Extension** / **Quit Local Claude.app** in `Frontier.app` when detected). Restore anytime with `frontier quarantine off`.
-2. Close `/Applications/Claude.app` on your computer and sign out of the mobile Claude app on your phone.
-3. Run `frontier login` (or click **Sign in to Claude…** / **Open claude.ai** in `Frontier.app`). OAuth opens in a separate Chromium profile routed strictly through the server's SSH SOCKS5 tunnel (`127.0.0.1:10880`) with non-proxied WebRTC UDP and QUIC disabled. Complete login and 2FA yourself in that window.
-4. Use `frontier browser` whenever you need `claude.ai` or billing later.
+1. Close `/Applications/Claude.app` on your computer and sign out of the mobile Claude app on your phone so only the server talks to Anthropic.
+2. Run `frontier login` (or click **Sign in to Claude…** / **claude.ai** in `Frontier.app`). OAuth opens in a separate Chromium profile routed strictly through the server's SSH SOCKS5 tunnel (`127.0.0.1:10880`) with non-proxied WebRTC UDP and QUIC disabled. Complete login and 2FA yourself in that window.
+3. Use `frontier browser` whenever you need `claude.ai` or billing later.
+4. Optionally run `frontier quarantine on` (`frontier quarantine off` to restore) if you want local NativeMessagingHost manifests and the `Claude Code URL Handler.app` moved aside reversibly.
 
 ## 5. Optional 24/7 Telegram bot (Architect)
 

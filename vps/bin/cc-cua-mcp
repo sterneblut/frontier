@@ -42,7 +42,7 @@ def _read_one_line(sock: socket.socket, max_bytes: int = 65536) -> bytes:
     return bytes(buf)
 
 
-def probe_client_bridge(timeout_s: float = 0.8) -> tuple[socket.socket | None, dict]:
+def probe_client_bridge(timeout_s: float = 2.0) -> tuple[socket.socket | None, dict]:
     """Connect to client Unix socket and run zero-spawn `frontier/status`.
 
     Returns `(open_socket_if_ready, meta)`. When `ready` is True, the returned socket stays
@@ -147,7 +147,7 @@ def bridge_stdio_socket(sock: socket.socket) -> int:
 
 
 def status_report() -> dict:
-    sock, meta = probe_client_bridge(timeout_s=0.4)
+    sock, meta = probe_client_bridge(timeout_s=2.0)
     if sock is not None:
         try:
             sock.close()

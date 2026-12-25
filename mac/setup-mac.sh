@@ -137,7 +137,7 @@ fi
 
 # 2. Merge target parameters safely into ~/.frontier/target.env (atomic 0600, shlex-quoted)
 # Default FRONTIER_WRAP_CLAUDE=1 on install so `claude` works on the server right away
-# (toggling "Run Through Server" in Frontier.app or `frontier wrap off` switches cleanly back to local anytime).
+# (clicking "Turn Off" in Frontier.app or running `frontier wrap off` switches back to local anytime).
 DEFAULT_WRAP_CLAUDE="1"
 python3 - "$TARGET_ENV" "$VPS_IP" "$EXPECTED_CF_LOC" "$EXPECTED_TZ" "$REPO_FOR_ENV" "$ADMIN_USER" "$SSH_KEY" "$DEFAULT_WRAP_CLAUDE" <<'PY'
 import os, shlex, sys, tempfile
