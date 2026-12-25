@@ -2367,6 +2367,7 @@ EXPECTED_SETTINGS_SHA256=""
             ("browser", {"steps": [{"cdp": "Target.sendMessageToTarget", "params": {"sessionId": "s1", "message": "{\"id\":1,\"method\":\"Runtime.evaluate\"}"}}]}),
             ("browser", {"steps": [{"cdp": "Target.attachToTarget", "params": {"targetId": "t1"}}]}),
             ("browser", {"steps": [{"cdp": "Target.setAutoAttach", "params": {"autoAttach": True}}]}),
+            ("browser_select", {"name": "type_text", "value": "javascript:alert(1)"}),
             ("browser_navigate", {"url": "javascript:location=atob('aHR0cHM6Ly9jbGF1ZGUuYWk=')"}),
             ("browser_navigate", {"url": "data:text/html,<script>alert(1)</script>"}),
             ("browser_navigate", {"url": "file:%2F%2F/etc/passwd"}),

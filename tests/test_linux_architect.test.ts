@@ -908,6 +908,14 @@ describe("Wave-6.5 policy.ts Bash parser, systemctl & CUA hardening", () => {
     expect(classifyBash("tar -C /etc -cf - architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
     expect(classifyBash("CDPATH=/etc cd architect-secrets && cat hook.secret", vpsCtx).decision).toBe("deny");
     expect(classifyBash('printf "%s%s" /etc/arch itect-secrets/hook.secret | xargs cat', vpsCtx).decision).toBe("deny");
+    // Wave-7.8 closures: double-quoted GNU env -S \_, cmdCwd/cmdVars propagation into heredoc/eval/watch, pairwise assigns
+    expect(classifyBash('env -S "nft\\_list\\_ruleset"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('env -C /etc -S "cat\\_architect-secrets/hook.secret"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash("A=/etc/arch X=1 B=itect-secrets/hook.secret sh <<'EOF'\ncat \"$A$B\"\nEOF", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("env -C /etc sh <<'EOF'\ncat architect-secrets/hook.secret\nEOF", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("env -C /etc watch 'cat architect-secrets/hook.secret'", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("env -C /etc eval 'cat architect-secrets/hook.secret'", vpsCtx).decision).toBe("deny");
+    expect(classifyBash('A=/etc/arch X=1 B=itect-secrets/hook.secret eval \'cat "$A$B"\'', vpsCtx).decision).toBe("deny");
     // Non-regression: ordinary dev commands using variables, arrays, and env -i remain ok (zero false positives)
     expect(classifyBash('cat "$FILE"', vpsCtx).decision).toBe("ok");
     expect(classifyBash('cat "$DIR/settings.json"', vpsCtx).decision).toBe("ok");
@@ -976,10 +984,13 @@ describe("Wave-6.5 policy.ts Bash parser, systemctl & CUA hardening", () => {
     expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Target.sendMessageToTarget", params: { sessionId: "s1", message: '{"id":1,"method":"R\\u0075ntime.evaluate","params":{"expression":"1+1"}}' } }] }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Target.attachToTarget", params: { targetId: "t1" } }] }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Target.setAutoAttach", params: { autoAttach: true } }] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Custom.tunnel", params: { message: '{"method":"R\\u0075ntime.evaluate"}' } }] }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__type_text", { pid: 101, text: "save token to keychain" }, vpsCtx).decision).toBe("ok");
     expect(classifyTool("mcp__cua-driver__type_text", { pid: 101, text: "Book: JavaScript: The Good Parts" }, vpsCtx).decision).toBe("ok");
     expect(classifyTool("mcp__cua-driver__browser_type", { text: "Book: JavaScript: The Good Parts" }, vpsCtx).decision).toBe("ok");
+    expect(classifyTool("mcp__cua-driver__browser_click", { label: "JavaScript: Basics" }, vpsCtx).decision).toBe("ok");
     expect(classifyTool("mcp__cua-driver__run_steps", { pid: 101, steps: [{ type_text: { text: "Book: JavaScript: The Good Parts" } }] }, vpsCtx).decision).toBe("ok");
+    expect(classifyTool("mcp__cua-driver__run_steps", { pid: 101, steps: [{ wait_for: { text: "JavaScript: The Good Parts" } }] }, vpsCtx).decision).toBe("ok");
     expect(classifyTool("mcp__cua-driver__list_apps", {}, vpsCtx).decision).toBe("ok");
   });
 });

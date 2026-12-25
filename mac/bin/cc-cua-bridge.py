@@ -786,27 +786,41 @@ def _has_explicit_app_target(args: dict) -> bool:
     return False
 
 
-def _iter_non_prose_strings(obj: object, *, current_tool: str = "") -> Iterator[str]:
+def _iter_non_prose_strings(
+    obj: object,
+    *,
+    current_tool: str = "",
+    allow_step_override: bool = False,
+) -> Iterator[str]:
     if isinstance(obj, str):
         yield obj
     elif isinstance(obj, dict):
         eff_tool = current_tool
-        raw_t = obj.get("tool") or obj.get("name")
-        if isinstance(raw_t, str) and raw_t.strip():
-            eff_tool = raw_t.strip().lower()
+        if allow_step_override:
+            raw_t = obj.get("tool") or obj.get("name")
+            if isinstance(raw_t, str) and raw_t.strip():
+                eff_tool = raw_t.strip().lower()
         for k, v in obj.items():
             kl = str(k).strip().lower()
             if eff_tool in TEXT_ENTRY_TOOLS and kl in ("text", "value"):
                 continue
-            if kl in TEXT_ENTRY_TOOLS and isinstance(v, dict):
-                yield from _iter_non_prose_strings(v, current_tool=kl)
-            elif kl in ("args", "arguments") and isinstance(v, dict):
-                yield from _iter_non_prose_strings(v, current_tool=eff_tool)
+            if allow_step_override and kl in TEXT_ENTRY_TOOLS and isinstance(v, dict):
+                yield from _iter_non_prose_strings(v, current_tool=kl, allow_step_override=False)
+            elif allow_step_override and kl in ("args", "arguments") and isinstance(v, dict):
+                yield from _iter_non_prose_strings(v, current_tool=eff_tool, allow_step_override=False)
             else:
-                yield from _iter_non_prose_strings(v, current_tool=eff_tool if eff_tool in TEXT_ENTRY_TOOLS else "")
+                yield from _iter_non_prose_strings(
+                    v,
+                    current_tool=eff_tool if eff_tool in TEXT_ENTRY_TOOLS else "",
+                    allow_step_override=allow_step_override,
+                )
     elif isinstance(obj, list):
         for item in obj:
-            yield from _iter_non_prose_strings(item, current_tool=current_tool)
+            yield from _iter_non_prose_strings(
+                item,
+                current_tool=current_tool,
+                allow_step_override=allow_step_override,
+            )
 
 
 def _has_unverified_override_key(d: dict) -> bool:
@@ -982,7 +996,7 @@ def inspect_tool_call(
             return "Frontier CUA bridge blocked file:/ URI access."
         if BLOCKED_CLI_PROFILE_FLAG_RE.search(s_val):
             return "Frontier CUA bridge blocked attaching to local browser profile/extension via CLI flag."
-    for s_val in _iter_non_prose_strings(args, current_tool=name):
+    for s_val in _iter_non_prose_strings(args, current_tool=name, allow_step_override=(name == "run_steps")):
         norm_uri = _normalized_uri_probe(s_val)
         if BLOCKED_DANGEROUS_URI_RE.search(s_val) or BLOCKED_DANGEROUS_URI_RE.search(norm_uri):
             return "Frontier CUA bridge blocked javascript:/vbscript:/data:text/html URI execution."

@@ -94,7 +94,12 @@ export function parseShell(src: string): Parsed {
       let j = i + 1;
       while (j < src.length && src[j] !== '"') {
         if (src[j] === "\\" && j + 1 < src.length) {
-          tok += src[j + 1];
+          const nextCh = src[j + 1];
+          if (nextCh === "\n") {
+            j += 2;
+            continue;
+          }
+          tok += nextCh === '"' || nextCh === "\\" || nextCh === "$" || nextCh === "`" ? nextCh : "\\" + nextCh;
           j += 2;
           continue;
         }
@@ -124,7 +129,12 @@ export function parseShell(src: string): Parsed {
       let j = i + 2;
       while (j < src.length && src[j] !== '"') {
         if (src[j] === "\\" && j + 1 < src.length) {
-          tok += src[j + 1];
+          const nextCh = src[j + 1];
+          if (nextCh === "\n") {
+            j += 2;
+            continue;
+          }
+          tok += nextCh === '"' || nextCh === "\\" || nextCh === "$" || nextCh === "`" ? nextCh : "\\" + nextCh;
           j += 2;
           continue;
         }
@@ -939,6 +949,14 @@ function commandRules(
       }
     }
     const probes = [...assignVals, assignVals.join(""), assignVals.join("/")];
+    const cap = Math.min(assignVals.length, 12);
+    for (let ai = 0; ai < cap; ai++) {
+      for (let bi = 0; bi < cap; bi++) {
+        if (ai !== bi) {
+          probes.push(assignVals[ai] + assignVals[bi], assignVals[ai] + "/" + assignVals[bi]);
+        }
+      }
+    }
     if (probes.some((p) => p && normArgForms(p, ctx.cwd, cmdCwd).some((f) => VPS_ASSIGN_DENY_RE.test(f)))) {
       v = worst(v, deny("доступ к конфигам, прокси и секретам периметра VPS запрещён"));
     }
@@ -994,7 +1012,7 @@ function commandRules(
   // A heredoc body is plain data for data commands; for an interpreter (python3 - <<EOF) the code check below applies;
   // for anything else (a shell, sudo -s, ssh, an unknown program) it is checked as commands, to be safe.
   const codeFromStdin = !!stdin && INTERPRETERS.has(basename(t[0] ?? "")) && !/^(bash|sh|zsh|dash|fish)$/.test(basename(t[0] ?? "")) && (t.includes("-") || !t.slice(1).some((x) => !x.startsWith("-")));
-  if (stdin && depth < 4 && !codeFromStdin && !STDIN_DATA.has(basename(t[0] ?? ""))) v = worst(v, classifyBashDepth(stdin, ctx, depth + 1));
+  if (stdin && depth < 4 && !codeFromStdin && !STDIN_DATA.has(basename(t[0] ?? ""))) v = worst(v, classifyBashDepth(stdin, { ...ctx, cwd: cmdCwd }, depth + 1, cmdVars));
   if (!t.length) return v;
   const cmd = basename(t[0]);
   const raw = " " + t.join(" ");
@@ -1042,7 +1060,7 @@ function commandRules(
     else if (cmd === "ssh" && sshHost && depth < 4) {
       // ssh localhost "git push origin main" runs on this same Mac
       const rest = t.slice(t.indexOf(sshHost) + 1).join(" ");
-      if (rest) v = worst(v, classifyBashDepth(rest, ctx, depth + 1));
+      if (rest) v = worst(v, classifyBashDepth(rest, { ...ctx, cwd: cmdCwd }, depth + 1, cmdVars));
     }
   }
   if (cmd === "curl" || cmd === "wget" || cmd === "http" || cmd === "xh") v = worst(v, curlRules(t, raw, hosting));
@@ -1064,7 +1082,7 @@ function commandRules(
     const script = t.slice(1).find((x) => !x.startsWith("-"));
     if (script && DEPLOY_SCRIPT.test(script)) v = worst(v, ask("скрипт выкладки"));
   }
-  if (cmd === "eval" && depth < 4) v = worst(v, classifyBashDepth(t.slice(1).join(" "), ctx, depth + 1));
+  if (cmd === "eval" && depth < 4) v = worst(v, classifyBashDepth(t.slice(1).join(" "), { ...ctx, cwd: cmdCwd }, depth + 1, cmdVars));
   if ((cmd === "." || cmd === "source") && t[1]) {
     if (DEPLOY_SCRIPT.test(t[1])) v = worst(v, ask("скрипт выкладки"));
     if (SENSITIVE_TARGET.test(t[1])) v = worst(v, ask("исполнение служебного файла"));
@@ -1073,25 +1091,25 @@ function commandRules(
   if (cmd === "watch" && depth < 4) {
     let i = 1;
     while (i < t.length && t[i].startsWith("-")) i += /^-(n|d|-interval|-differences)$/.test(t[i]) ? 2 : 1;
-    if (i < t.length) v = worst(v, classifyBashDepth(t.slice(i).join(" "), ctx, depth + 1));
+    if (i < t.length) v = worst(v, classifyBashDepth(t.slice(i).join(" "), { ...ctx, cwd: cmdCwd }, depth + 1, cmdVars));
   }
   if (cmd === "script" && depth < 4) {
     let i = 1;
     while (i < t.length && t[i].startsWith("-")) i += /^-(F|t|T)$/.test(t[i]) ? 2 : 1;
-    if (i + 1 < t.length) v = worst(v, commandRules(t.slice(i + 1), ctx, hosting, depth + 1));
+    if (i + 1 < t.length) v = worst(v, commandRules(t.slice(i + 1), ctx, hosting, depth + 1, false, cmdCwd, cmdVars));
   }
   if (cmd === "parallel" || cmd === "expect") v = worst(v, ask(`${cmd} запускает команды — что именно, не разобрать`));
   if (cmd === "xargs") {
     let i = 1;
     while (i < t.length && t[i].startsWith("-")) i += /^-(n|I|P|L|s|d|E)$/.test(t[i]) ? 2 : 1;
-    if (i < t.length) v = worst(v, commandRules(t.slice(i), ctx, hosting, depth + 1));
+    if (i < t.length) v = worst(v, commandRules(t.slice(i), ctx, hosting, depth + 1, piped, cmdCwd, cmdVars));
   }
   if (cmd === "find") {
     if (t.includes("-delete")) v = worst(v, ask("удаление файлов"));
     const ei = t.findIndex((x) => x === "-exec" || x === "-execdir" || x === "-ok" || x === "-okdir");
     if (ei > 0) {
       const endI = t.findIndex((x, k) => k > ei && (x === ";" || x === "+"));
-      v = worst(v, commandRules(t.slice(ei + 1, endI < 0 ? undefined : endI), ctx, hosting, depth + 1));
+      v = worst(v, commandRules(t.slice(ei + 1, endI < 0 ? undefined : endI), ctx, hosting, depth + 1, false, cmdCwd, cmdVars));
     }
   }
 
@@ -2000,7 +2018,7 @@ function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: Poli
   const t = tool.toLowerCase();
   if (/^mcp__cua/.test(t)) {
     const serialized = JSON.stringify(input ?? {});
-    const decodedSerialized = serialized.replace(/\\u([0-9a-fA-F]{4})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
+    const decodedSerialized = serialized.replace(/\\+u([0-9a-fA-F]{4})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
     // Strip JSON-escaped tabs/newlines/control chars, percent-escapes, and ASCII spaces for URI/domain inspection
     const normCua = decodedSerialized
       .replace(/\\(?:t|n|r|f|b)/gi, "")
@@ -2037,8 +2055,10 @@ function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: Poli
         ? maskProseObj(input ?? {}, false)
         : (input ?? {});
     const nonProseSerialized = JSON.stringify(nonProseInput);
-    const nonProseDecoded = nonProseSerialized.replace(/\\u([0-9a-fA-F]{4})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
-    const nonProseNormCua = nonProseDecoded
+    const nonProseDecoded = nonProseSerialized.replace(/\\+u([0-9a-fA-F]{4})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
+    const uriProbeNorm = nonProseDecoded
+      .replace(/"(?:label|placeholder|title)"\s*:\s*"(?:\\.|[^"\\])*"/gi, "")
+      .replace(/"wait_for"\s*:\s*\{[^{}]*\}/gi, "")
       .replace(/\\(?:t|n|r|f|b)/gi, "")
       .replace(/%([0-9a-fA-F]{2})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)))
       .replace(/[\x00-\x20]+/g, "");
@@ -2058,7 +2078,7 @@ function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: Poli
     if (
       /(^|["'\s])file:\//i.test(decodedSerialized) ||
       /(^|["'\s])file:\//i.test(normCua) ||
-      /(?:javascript|vbscript):|data:(?:text\/html|application\/xhtml|image\/svg)/i.test(nonProseNormCua) ||
+      /(?:javascript|vbscript):|data:(?:text\/html|application\/xhtml|image\/svg)/i.test(uriProbeNorm) ||
       /"user_data_dir"\s*:|--user-data-dir|--profile-directory|--load-extension|--remote-debugging-port/i.test(decodedSerialized)
     ) {
       return deny("доступ Computer Use к file:/, javascript:/data:text/html, локальному профилю или отладочному порту браузера запрещён");
