@@ -113,7 +113,7 @@ if (( NO_SHELL_RC == 0 )); then
     if [[ -f "$rc_f" ]] && grep -Fq "# >>> frontier >>>" "$rc_f" 2>/dev/null; then
       continue
     fi
-    if [[ ! -f "$rc_f" && "$(basename "$rc_f")" != ".zshrc" ]]; then
+    if [[ ! -f "$rc_f" ]] && ! [[ ! -e "$rc_f" && ! -L "$rc_f" && "$(basename "$rc_f")" == ".zshrc" ]]; then
       continue
     fi
     {

@@ -232,10 +232,21 @@ BLOCKED_CDP_PREFIXES = (
     "filesystem.",
     "runtime.",
     "debugger.",
-    "target.attachtobrowsertarget",
-    "target.exposeprotocol",
+    "target.attach",
+    "target.sendmessagetotarget",
+    "target.setautoattach",
+    "target.expose",
+    "target.createbrowsercontext",
+    "target.disposebrowsercontext",
     "fetch.",
 )
+
+TEXT_ENTRY_TOOLS = {
+    "type_text",
+    "set_value",
+    "clipboard_write",
+    "browser_type",
+}
 
 ALLOWED_MCP_METHODS = {
     "initialize",
@@ -650,6 +661,11 @@ def _check_nested_hazards(args: dict, *, allow_foreground: bool, allow_terminals
                 "Frontier CUA bridge enforces delivery_mode='background' so remote actions never steal "
                 "your cursor or window focus. Use window-targeted background actions or agent_display."
             )
+        if not allow_foreground and str(d.get("scope") or "").strip().lower() == "desktop":
+            return "Frontier CUA bridge blocked scope='desktop' to preserve background window isolation."
+        tgt_d = d.get("target")
+        if not allow_foreground and isinstance(tgt_d, dict) and str(tgt_d.get("kind") or "").strip().lower() == "desktop":
+            return "Frontier CUA bridge blocked target.kind='desktop' to preserve background window isolation."
         if "user_data_dir" in d and d["user_data_dir"]:
             return "Frontier CUA bridge blocked attaching to a local browser user_data_dir."
         strat = d.get("strategy")
@@ -764,7 +780,33 @@ def _has_explicit_app_target(args: dict) -> bool:
         v = args.get(k)
         if isinstance(v, str) and v.strip():
             return True
+    t = args.get("target")
+    if isinstance(t, dict) and _has_explicit_app_target(t):
+        return True
     return False
+
+
+def _iter_non_prose_strings(obj: object, *, current_tool: str = "") -> Iterator[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        eff_tool = current_tool
+        raw_t = obj.get("tool") or obj.get("name")
+        if isinstance(raw_t, str) and raw_t.strip():
+            eff_tool = raw_t.strip().lower()
+        for k, v in obj.items():
+            kl = str(k).strip().lower()
+            if eff_tool in TEXT_ENTRY_TOOLS and kl in ("text", "value"):
+                continue
+            if kl in TEXT_ENTRY_TOOLS and isinstance(v, dict):
+                yield from _iter_non_prose_strings(v, current_tool=kl)
+            elif kl in ("args", "arguments") and isinstance(v, dict):
+                yield from _iter_non_prose_strings(v, current_tool=eff_tool)
+            else:
+                yield from _iter_non_prose_strings(v, current_tool=eff_tool if eff_tool in TEXT_ENTRY_TOOLS else "")
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_non_prose_strings(item, current_tool=current_tool)
 
 
 def _has_unverified_override_key(d: dict) -> bool:
@@ -926,10 +968,9 @@ def inspect_tool_call(
     if nested_err:
         return nested_err
 
-    # Check all strings across arguments against Anthropic domains/bundles, file:/ & script/HTML URIs & CLI profile flags
-    # (standalone word "claude" is checked on identity/launch/URL/window keys below; benign prose in type_text/set_value
-    #  skips script-URI check so typing e.g. "Book: JavaScript: The Good Parts" is never false-positived)
-    skip_script_uri_scan = name in ("type_text", "set_value", "clipboard_write")
+    # Check all strings across arguments against Anthropic domains/bundles, file:/ & CLI profile flags;
+    # check javascript:/vbscript:/data:text/html URIs on non-prose fields so typing prose like
+    # "Book: JavaScript: The Good Parts" in type_text/browser_type/set_value/run_steps never false-positives
     for s_val in _iter_strings(args):
         norm_uri = _normalized_uri_probe(s_val)
         if BLOCKED_ANTHROPIC_DOMAIN_RE.search(s_val) or BLOCKED_ANTHROPIC_DOMAIN_RE.search(norm_uri):
@@ -939,10 +980,12 @@ def inspect_tool_call(
             )
         if BLOCKED_FILE_URI_RE.search(s_val) or BLOCKED_FILE_URI_RE.search(norm_uri):
             return "Frontier CUA bridge blocked file:/ URI access."
-        if not skip_script_uri_scan and (BLOCKED_DANGEROUS_URI_RE.search(s_val) or BLOCKED_DANGEROUS_URI_RE.search(norm_uri)):
-            return "Frontier CUA bridge blocked javascript:/vbscript:/data:text/html URI execution."
         if BLOCKED_CLI_PROFILE_FLAG_RE.search(s_val):
             return "Frontier CUA bridge blocked attaching to local browser profile/extension via CLI flag."
+    for s_val in _iter_non_prose_strings(args, current_tool=name):
+        norm_uri = _normalized_uri_probe(s_val)
+        if BLOCKED_DANGEROUS_URI_RE.search(s_val) or BLOCKED_DANGEROUS_URI_RE.search(norm_uri):
+            return "Frontier CUA bridge blocked javascript:/vbscript:/data:text/html URI execution."
 
     # Check app identity fields, string window titles, and local secret paths across all nested dicts
     check_term = name in WINDOW_TARGETED_TOOLS
@@ -1061,6 +1104,14 @@ def inspect_tool_call(
                     for s_val in _iter_strings(step.get("params")):
                         if BLOCKED_FILE_URI_RE.search(s_val):
                             return "Frontier CUA bridge blocked file:/ URI inside browser CDP params."
+                        low_s = s_val.lower()
+                        unesc_s = re.sub(
+                            r"\\u([0-9a-fA-F]{4})",
+                            lambda m: chr(int(m.group(1), 16)),
+                            s_val,
+                        ).lower()
+                        if any(pref in low_s or pref in unesc_s for pref in BLOCKED_CDP_PREFIXES):
+                            return "Frontier CUA bridge blocked tunneled sensitive CDP method inside browser CDP params."
 
     # Legacy `run_steps`: normalize all 3 step shapes + top-level/last-step target inheritance + per-step checks
     if name == "run_steps":
@@ -1510,6 +1561,18 @@ def handle_connection(conn: socket.socket) -> None:
                 # Rewrite outbound JSON-RPC id to a fresh monotonic bridge sequence number stored in
                 # `driver_pending` (separate namespace from `session.inflight_client_ids` so zero collisions).
                 out_msg = dict(msg)
+                if msg.get("method") == "notifications/cancelled" and isinstance(msg.get("params"), dict) and "requestId" in msg["params"]:
+                    ckey_cancel = _canonical_rpc_id(msg["params"]["requestId"])
+                    mapped_seq = None
+                    if ckey_cancel is not None:
+                        with id_lock:
+                            for seq_k, (_, pend_ckey, _, _) in driver_pending.items():
+                                if pend_ckey == ckey_cancel:
+                                    mapped_seq = seq_k
+                                    break
+                    if mapped_seq is None:
+                        continue
+                    out_msg["params"] = {**msg["params"], "requestId": mapped_seq}
                 if "id" in msg and msg.get("id") is not None:
                     orig_id = msg.get("id")
                     ckey, req_meta = session.detach_for_driver(orig_id)

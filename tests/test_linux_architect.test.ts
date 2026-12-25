@@ -894,6 +894,20 @@ describe("Wave-6.5 policy.ts Bash parser, systemctl & CUA hardening", () => {
     expect(classifyBash("printf -v 'A[0]' '%s' /etc/architect-secrets/hook.secret && cat \"${A[0]}\"", vpsCtx).decision).toBe("deny");
     expect(classifyBash("A=([0]=/etc [1]=/architect-secrets/hook.secret); cat \"${A[0]}${A[1]}\"", vpsCtx).decision).toBe("deny");
     expect(classifyBash("declare -A M=([a]=/etc/architect-secrets/hook.secret); K=a; cat \"${M[$K]}\"", vpsCtx).decision).toBe("deny");
+    // Wave-7.7 audit closures: env -S \_ space escape, env/prefix vars into -S/sh -c, mixed declare/export, printf %c, sudo -nD, unshare -mw, set -- $1$2, tar -C, CDPATH, printf|xargs
+    expect(classifyBash("env -S 'nft\\_list\\_ruleset'", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("env -C /etc -S 'cat\\_architect-secrets/hook.secret'", vpsCtx).decision).toBe("deny");
+    expect(classifyBash('env A=/etc/arch B=itect-secrets/hook.secret -S \'cat ${A}${B}\'', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('A=/etc/arch B=itect-secrets/hook.secret sh -c \'cat "$A$B"\'', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('declare X A=/etc/arch B=itect-secrets/hook.secret; cat "$A$B"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('export UNUSED A=/etc/arch B=itect-secrets/hook.secret && cat "$A$B"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash('printf -v P "%c%c%c%c%s" /x e1 t2 c3 /architect-secrets/hook.secret && cat "$P"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash("sudo -nD /etc cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("unshare -mw /etc cat architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash('set -- /etc/arch itect-secrets/hook.secret; cat "$1$2"', vpsCtx).decision).toBe("deny");
+    expect(classifyBash("tar -C /etc -cf - architect-secrets/hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash("CDPATH=/etc cd architect-secrets && cat hook.secret", vpsCtx).decision).toBe("deny");
+    expect(classifyBash('printf "%s%s" /etc/arch itect-secrets/hook.secret | xargs cat', vpsCtx).decision).toBe("deny");
     // Non-regression: ordinary dev commands using variables, arrays, and env -i remain ok (zero false positives)
     expect(classifyBash('cat "$FILE"', vpsCtx).decision).toBe("ok");
     expect(classifyBash('cat "$DIR/settings.json"', vpsCtx).decision).toBe("ok");
@@ -952,10 +966,20 @@ describe("Wave-6.5 policy.ts Bash parser, systemctl & CUA hardening", () => {
     expect(classifyTool("mcp__cua-driver__get_desktop_state", {}, vpsCtx).decision).toBe("ask");
     expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "file:%2F%2F/etc/passwd" }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "java\tscript:alert(1)" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser_navigate", { url: 'javascript: location=atob("aHR0cHM6Ly9jbGF1ZGUuYWk=")' }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "javascript:%20alert(1)" }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "data:text/html,<script>alert(1)</script>" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser_navigate", { url: "data: text/html,<script>1</script>" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__launch_app", { app_name: "Claude" }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__click", { target_app: "Claude" }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Page.setDocumentContent", params: { html: "<p>x</p>" } }] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Target.sendMessageToTarget", params: { sessionId: "s1", message: '{"id":1,"method":"R\\u0075ntime.evaluate","params":{"expression":"1+1"}}' } }] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Target.attachToTarget", params: { targetId: "t1" } }] }, vpsCtx).decision).toBe("deny");
+    expect(classifyTool("mcp__cua-driver__browser", { steps: [{ cdp: "Target.setAutoAttach", params: { autoAttach: true } }] }, vpsCtx).decision).toBe("deny");
     expect(classifyTool("mcp__cua-driver__type_text", { pid: 101, text: "save token to keychain" }, vpsCtx).decision).toBe("ok");
     expect(classifyTool("mcp__cua-driver__type_text", { pid: 101, text: "Book: JavaScript: The Good Parts" }, vpsCtx).decision).toBe("ok");
+    expect(classifyTool("mcp__cua-driver__browser_type", { text: "Book: JavaScript: The Good Parts" }, vpsCtx).decision).toBe("ok");
+    expect(classifyTool("mcp__cua-driver__run_steps", { pid: 101, steps: [{ type_text: { text: "Book: JavaScript: The Good Parts" } }] }, vpsCtx).decision).toBe("ok");
     expect(classifyTool("mcp__cua-driver__list_apps", {}, vpsCtx).decision).toBe("ok");
   });
 });

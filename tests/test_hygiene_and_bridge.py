@@ -681,7 +681,8 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("[ACTIVE]", p.stdout)
             frontier_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
-            self.assertIn(r"grep -Eq '\[(SYS )?ACTIVE'", frontier_src)
+            self.assertNotIn("Локальные расширения Claude в браузерах", frontier_src)
+            self.assertIn('runtime-status.json', frontier_src)
 
     def test_port_watcher_multi_project_degraded_mutagen_and_url_handler(self):
         # Real Mutagen output places Name: BEFORE Identifier:, separated by ---
@@ -2326,6 +2327,8 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIsNone(cua_mod.inspect_tool_call("click", {"element_token": "s1:3"}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("type_text", {"pid": 101, "window_id": 500, "text": "Ask Claude about Q4"}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("type_text", {"pid": 101, "window_id": 500, "text": "Book: JavaScript: The Good Parts"}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("browser_type", {"text": "JavaScript: The Good Parts"}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("run_steps", {"pid": 101, "window_id": 500, "steps": [{"type_text": {"text": "JavaScript: The Good Parts"}}]}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("apps", {"select": 101}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("computer", {"view": 1, "actions": [{"click": {"row": 0}}]}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("run_steps", {"pid": 101, "window_id": 500, "steps": [{"click": {"x": 10, "y": 10}}, {"observe": {}}]}, session=sess, pid_lookup=fake_pids.get))
@@ -2347,6 +2350,11 @@ EXPECTED_SETTINGS_SHA256=""
             ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"type_text": {"window": "-zsh", "text": "id\n"}}]}),
             ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"window": "-zsh", "click": {"x": 1, "y": 1}}]}),
             ("run_steps", {"pid": 201, "steps": [{"click": {"pid": 101, "window_id": 500}}]}),
+            ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"tool": "click", "target": {"kind": "desktop"}, "args": {"x": 10, "y": 20}}]}),
+            ("run_steps", {"pid": 101, "window_id": 500, "scope": "desktop", "steps": [{"click": {"x": 10, "y": 20}}]}),
+            ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"tool": "click", "scope": "desktop", "args": {"x": 10, "y": 20}}]}),
+            ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"tool": "click", "target": {"kind": "window", "app": "Safari"}, "args": {"x": 10, "y": 20}}]}),
+            ("run_steps", {"pid": 101, "window_id": 500, "target": {"kind": "window", "app": "Safari"}, "steps": [{"click": {"x": 10, "y": 20}}]}),
             ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"wait_for": {"window": "All Items", "text": "Secret"}}]}),
             ("run_steps", {"pid": 101, "window_id": 500, "steps": [{"click": {"app": "Notes", "x": 1, "y": 1}}]}),
             ("run_steps", {"app": "TextEdit", "window": "Untitled", "steps": [{"click": {"pid": 101, "window_id": 500}}]}),
@@ -2356,6 +2364,9 @@ EXPECTED_SETTINGS_SHA256=""
             ("browser", {"steps": [{"cdp": "Page.addScriptToEvaluateOnNewDocument", "params": {"source": "1"}}]}),
             ("browser", {"steps": [{"cdp": "Page.getResourceContent", "params": {"url": "https://x"}}]}),
             ("browser", {"steps": [{"cdp": "Page.setDocumentContent", "params": {"html": "<script>1</script>"}}]}),
+            ("browser", {"steps": [{"cdp": "Target.sendMessageToTarget", "params": {"sessionId": "s1", "message": "{\"id\":1,\"method\":\"Runtime.evaluate\"}"}}]}),
+            ("browser", {"steps": [{"cdp": "Target.attachToTarget", "params": {"targetId": "t1"}}]}),
+            ("browser", {"steps": [{"cdp": "Target.setAutoAttach", "params": {"autoAttach": True}}]}),
             ("browser_navigate", {"url": "javascript:location=atob('aHR0cHM6Ly9jbGF1ZGUuYWk=')"}),
             ("browser_navigate", {"url": "data:text/html,<script>alert(1)</script>"}),
             ("browser_navigate", {"url": "file:%2F%2F/etc/passwd"}),
@@ -2427,13 +2438,13 @@ EXPECTED_SETTINGS_SHA256=""
         try:
             class _FakePS:
                 returncode = 0
-                stdout = "u 66098 0.0 0.0 /Applications/Claude.app/Contents/Helpers/chrome-native-host chrome-extension://abc\n"
+                stdout = "/Applications/Claude.app/Contents/Helpers/chrome-native-host chrome-extension://abc\n"
             watcher.subprocess.run = lambda *a, **k: _FakePS()
             self.assertFalse(watcher.local_claude_process_running())
 
             class _FakeAppPS:
                 returncode = 0
-                stdout = "u 77001 0.0 0.0 /Applications/Claude.app/Contents/MacOS/Claude\n"
+                stdout = "/Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/alice/ssh-workspace\n"
             watcher.subprocess.run = lambda *a, **k: _FakeAppPS()
             self.assertTrue(watcher.local_claude_process_running())
         finally:

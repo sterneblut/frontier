@@ -432,6 +432,26 @@ PY
   --status)
     JSON_OUT=0
     [[ "${2:-}" == "--json" ]] && JSON_OUT=1
+    _wrap_lc="$(printf '%s' "${FRONTIER_WRAP_CLAUDE:-1}" | tr '[:upper:]' '[:lower:]')"
+    if [[ -n "${CC_EXPECTED_IPV4:-}" && ( "$_wrap_lc" == "0" || "$_wrap_lc" == "off" || "$_wrap_lc" == "false" || "$_wrap_lc" == "no" ) ]]; then
+      if (( JSON_OUT == 1 )); then
+        printf '{"online": false, "enabled": false, "targetIp": "%s", "targetLoc": "%s"}\n' "${CC_EXPECTED_IPV4}" "${CC_EXPECTED_CF_LOC:-VPS}"
+        exit 0
+      fi
+      _st_lang="${CLI_LANG:-${FRONTIER_LANG:-}}"
+      if [[ -z "$_st_lang" ]]; then
+        case "${USER_OS_LANG:-en_US.UTF-8}" in
+          ru*|RU*) _st_lang="ru" ;;
+          *) _st_lang="en" ;;
+        esac
+      fi
+      if [[ "$_st_lang" == "ru" ]]; then
+        printf 'Frontier       : выключен (включить: frontier on)\n'
+      else
+        printf 'Frontier       : off (run: frontier on)\n'
+      fi
+      exit 0
+    fi
     STATUS_FILE="$HOME/.frontier/runtime-status.json"
     WATCHER_PY="$HOME/.frontier/bin/cc-port-watcher.py"
     [[ -r "$WATCHER_PY" ]] || WATCHER_PY="$HOME/.local/bin/cc-port-watcher.py"

@@ -135,9 +135,14 @@ def pump(sock: socket.socket) -> int:
     out_poll = None
     if hasattr(select, "poll"):
         try:
-            if stat.S_ISFIFO(os.fstat(out_fd).st_mode):
+            st_mode = os.fstat(out_fd).st_mode
+            if stat.S_ISFIFO(st_mode):
                 p = select.poll()
                 p.register(out_fd, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+                out_poll = p
+            elif stat.S_ISSOCK(st_mode):
+                p = select.poll()
+                p.register(out_fd, select.POLLERR | select.POLLNVAL)
                 out_poll = p
         except OSError:
             out_poll = None

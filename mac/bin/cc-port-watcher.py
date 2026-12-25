@@ -703,16 +703,17 @@ def local_claude_channels() -> tuple[bool, bool]:
     app_running = False
     ext_running = False
     try:
-        r = subprocess.run(["ps", "auxww"], capture_output=True, text=True, timeout=2)
+        r = subprocess.run(["ps", "-axo", "args="], capture_output=True, text=True, timeout=2)
         if r.returncode == 0:
             for line in r.stdout.splitlines():
-                if "ssh" in line:
+                s = line.lstrip()
+                if s.startswith(("ssh ", "/usr/bin/ssh ")):
                     continue
-                if "/Applications/Claude.app/Contents/MacOS/Claude" in line:
+                if "/Applications/Claude.app/Contents/MacOS/Claude" in s:
                     app_running = True
                 if (
-                    "Claude.app/Contents/Helpers/chrome-native-host" in line
-                    or ".claude/chrome/chrome-native-host" in line
+                    "Claude.app/Contents/Helpers/chrome-native-host" in s
+                    or ".claude/chrome/chrome-native-host" in s
                 ):
                     ext_running = True
     except Exception:

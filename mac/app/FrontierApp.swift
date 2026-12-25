@@ -183,13 +183,6 @@ func localizedCountryName(_ code: String) -> String {
     return trimmed
 }
 
-func localizedRegionTitle(_ code: String) -> String {
-    let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-    guard trimmed.count == 2 else { return code.isEmpty ? "VPS" : code }
-    let name = localizedCountryName(trimmed)
-    return name == trimmed ? trimmed : "\(name) (\(trimmed))"
-}
-
 func isServerConfigured() -> Bool {
     let ip = (readTargetEnv()["CC_EXPECTED_IPV4"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     return !ip.isEmpty
@@ -200,24 +193,6 @@ func isWrapClaudeEnabled() -> Bool {
     let raw = (readTargetEnv()["FRONTIER_WRAP_CLAUDE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if raw.isEmpty { return true }
     return raw != "0" && raw != "off" && raw != "false" && raw != "no"
-}
-
-func mappedLocalDisplayPath(for remoteCwd: String, projects: [FrontierProject]) -> String {
-    if remoteCwd.isEmpty { return "" }
-    var mappedPath = remoteCwd
-    var bestLen = -1
-    for p in projects {
-        let rem = p.remote.hasSuffix("/") ? String(p.remote.dropLast()) : p.remote
-        guard !rem.isEmpty else { continue }
-        if remoteCwd == rem && rem.count > bestLen {
-            mappedPath = p.local
-            bestLen = rem.count
-        } else if remoteCwd.hasPrefix(rem + "/") && rem.count > bestLen {
-            mappedPath = p.local + String(remoteCwd.dropFirst(rem.count))
-            bestLen = rem.count
-        }
-    }
-    return displayTildePath(mappedPath)
 }
 
 func displayTildePath(_ rawPath: String) -> String {
@@ -279,12 +254,6 @@ func humanErrorMessage(_ raw: String, fallbackRu: String, fallbackEn: String) ->
         return tr(
             "Туннель до сервера сейчас недоступен. Нажмите «Переподключить» и повторите.",
             "The server tunnel is currently unreachable. Click Reconnect and try again."
-        )
-    }
-    if low.contains("app_management_tcc") {
-        return tr(
-            "macOS не даёт фоновой службе переносить Claude Code URL Handler. Завершите этот шаг в открывшемся окне терминала.",
-            "macOS requires Terminal approval to move Claude Code URL Handler. Complete the step in the Terminal window."
         )
     }
     if low.contains("mutagen is not installed") {
@@ -1015,6 +984,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     var latest: FrontierStatus?
     var isProbing = false
     var isSmartPasting = false
+    var isTogglingRouting = false
 
     // Subtle inline status bar icon activity morph (zero floating pills, zero text width shift)
     var transientBadge: (symbol: String, tint: NSColor?)?
@@ -1567,6 +1537,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     func refreshUI() {
+        if isTogglingRouting { return }
         guard isServerConfigured() && isWrapClaudeEnabled() else {
             self.latest = nil
             self.updateStatusBarAppearance()
@@ -1596,6 +1567,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     // MARK: - Drag-and-Drop onto Menu Bar Icon (Files & Folders)
 
     func handleDroppedURLs(_ urls: [URL]) {
+        guard isServerConfigured() && isWrapClaudeEnabled() else {
+            showNativeErrorAlert(
+                tr("Frontier выключен", "Frontier Is Off"),
+                tr("Включите Frontier в меню перед отправкой файлов на сервер.", "Turn Frontier on from the menu before sending files to the server.")
+            )
+            return
+        }
         var dirs: [URL] = []
         var files: [URL] = []
         for u in urls {
@@ -1755,11 +1733,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         guard menu === mainMenu else { return }
         menu.removeAllItems()
 
-        let st = loadCachedStatus(maxAgeSec: 60) ?? latest
-        latest = st
-        updateStatusBarAppearance()
-
         if !isServerConfigured() {
+            latest = nil
+            updateStatusBarAppearance()
+            updateDynamicCmdVHotkey()
             addDisabled(menu, tr("Сервер не подключён", "Not Connected"))
             menu.addItem(NSMenuItem.separator())
             menu.addItem(makeItem(tr("Подключить сервер…", "Connect Server…"), action: #selector(openConnectInTerminal)))
@@ -1769,6 +1746,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
 
         let wrapEnabled = isWrapClaudeEnabled()
+        // State 1: Turned Off — never read stale cached status or re-arm hotkeys/diagnostics
+        if !wrapEnabled {
+            latest = nil
+            updateStatusBarAppearance()
+            updateDynamicCmdVHotkey()
+            addDisabled(menu, tr("Выключено", "Off"))
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(makeItem(tr("Включить", "Turn On"), action: #selector(toggleServerRouting)))
+            menu.addItem(NSMenuItem.separator())
+            addQuitItems(to: menu)
+            return
+        }
+
+        let st = loadCachedStatus(maxAgeSec: 60) ?? latest
+        latest = st
+        updateStatusBarAppearance()
+
         let showDiagnostics = NSEvent.modifierFlags.contains(.option)
         let projects = loadProjects()
         let country = localizedCountryName(st?.targetLoc ?? readTargetEnv()["CC_EXPECTED_CF_LOC"] ?? "VPS")
@@ -1781,19 +1775,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 .filter { isValidSessionName($0) }
                 .map { TmuxSessionDetail(name: $0, attached: 0, cwd: "", command: "", hasClaude: false) }
         }()
-
-        // State 1: Turned Off
-        if !wrapEnabled {
-            addDisabled(menu, tr("Выключено", "Off"))
-            menu.addItem(NSMenuItem.separator())
-            menu.addItem(makeItem(tr("Включить", "Turn On"), action: #selector(toggleServerRouting)))
-            if showDiagnostics {
-                addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
-            }
-            menu.addItem(NSMenuItem.separator())
-            addQuitItems(to: menu)
-            return
-        }
 
         // State 2: Offline
         guard let st = st, st.online else {
@@ -2028,30 +2009,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     // MARK: - Actions
 
     @objc func toggleServerRouting() {
+        guard !isTogglingRouting else { return }
         let turnOn = !isWrapClaudeEnabled()
+        isTogglingRouting = true
         setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (rc, _) = runProcess(
+            let (rc, out) = runProcess(
                 resolveHelper("frontier"),
                 args: turnOn ? ["on", "--keep-menubar"] : ["off", "--keep-menubar"],
                 timeoutSec: 25.0
             )
             var updated: FrontierStatus? = nil
-            if turnOn {
+            if turnOn && rc == 0 {
                 _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
                 updated = loadCachedStatus(maxAgeSec: 60)
+                if updated?.online != true {
+                    Thread.sleep(forTimeInterval: 1.5)
+                    _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
+                    updated = loadCachedStatus(maxAgeSec: 60)
+                }
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if turnOn {
+                self.isTogglingRouting = false
+                if turnOn && rc == 0 {
                     if let u = updated { self.latest = u }
-                } else {
+                } else if !turnOn && rc == 0 {
                     self.latest = nil
                 }
                 if rc == 0 {
                     self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                 } else {
                     self.clearTransientBadge()
+                    self.showNativeErrorAlert(
+                        tr("Не удалось переключить Frontier", "Could Not Toggle Frontier"),
+                        out.isEmpty ? tr("Проверьте статус в терминале: frontier status", "Check status in Terminal: frontier status") : out
+                    )
                 }
                 self.updateStatusBarAppearance()
                 self.updateDynamicCmdVHotkey()
@@ -2227,9 +2220,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     @objc func openPrimaryTerminal() {
-        let slug = loadProjects().first?.name
-        let cmd = slug.map { "\(shellQuote(resolveHelper("frontier-shell"))) --project \(shellQuote($0))" }
-            ?? shellQuote(resolveHelper("frontier-shell"))
+        let cmd = shellQuote(resolveHelper("frontier-shell"))
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if !openCommandInTerminal(cmd) {
                 self?.showNativeErrorAlert(tr("Не удалось открыть терминал", "Could Not Open Terminal"), tr("Запустите в терминале: claude", "Run in Terminal: claude"))
@@ -2238,9 +2229,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     @objc func openMoshTerminal() {
-        let slug = loadProjects().first?.name
-        let cmd = slug.map { "\(shellQuote(resolveHelper("frontier-shell"))) --mosh --project \(shellQuote($0))" }
-            ?? "\(shellQuote(resolveHelper("frontier-shell"))) --mosh"
+        let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) --mosh"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if !openCommandInTerminal(cmd) {
                 self?.showNativeErrorAlert(tr("Не удалось открыть терминал", "Could Not Open Terminal"), tr("Запустите в терминале: frontier shell --mosh", "Run in Terminal: frontier shell --mosh"))
@@ -2275,18 +2264,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 }
             }
         }
-    }
-
-    @objc func openProjectTerminal(_ sender: NSMenuItem) {
-        guard let slug = sender.representedObject as? String, !slug.isEmpty else { return }
-        let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) --project \(shellQuote(slug))"
-        DispatchQueue.global(qos: .userInitiated).async { _ = openCommandInTerminal(cmd) }
-    }
-
-    @objc func openProjectMosh(_ sender: NSMenuItem) {
-        guard let slug = sender.representedObject as? String, !slug.isEmpty else { return }
-        let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) --mosh --project \(shellQuote(slug))"
-        DispatchQueue.global(qos: .userInitiated).async { _ = openCommandInTerminal(cmd) }
     }
 
     @objc func openProjectVSCode(_ sender: NSMenuItem) {
@@ -2386,7 +2363,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func stopServicesAndQuit() {
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = runProcess(resolveHelper("frontier"), args: ["off"], timeoutSec: 12.0)
+            _ = runProcess(resolveHelper("frontier"), args: ["off", "--keep-menubar"], timeoutSec: 12.0)
             DispatchQueue.main.async {
                 NSApp.terminate(nil)
             }

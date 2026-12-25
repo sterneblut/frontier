@@ -385,14 +385,22 @@ const WRAPPER_ARG_FLAGS: Record<string, RegExp> = {
   nsenter: /^-(t|S|G|r|w)$/,
 };
 
-// Strips prefixes: VAR=1, env (-C/--chdir, -S/--split-string), sudo (-D), unshare/nsenter (-w), nice, timeout, flock, etc.
-function stripPrefixesWithCwd(t: string[], startCwd: string): { rest: string[]; cwd: string; dynamicChdir: boolean; splitStrings: string[] } {
+// Strips prefixes: VAR=1, env (-C/--chdir, -S/--split-string, VAR=1), sudo (-D), unshare/nsenter (-w), nice, timeout, flock, etc.
+function stripPrefixesWithCwd(
+  t: string[],
+  startCwd: string,
+): { rest: string[]; cwd: string; dynamicChdir: boolean; splitStrings: string[]; assigns: Array<[string, string]> } {
   const arr = [...t];
   let i = 0;
   let cwd = startCwd;
   let dynamicChdir = false;
   const splitStrings: string[] = [];
+  const assigns: Array<[string, string]> = [];
   let splitCount = 0;
+  const recordAssign = (tok: string) => {
+    const m = tok.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+    if (m) assigns.push([m[1], m[2]]);
+  };
   const applyChdir = (chdir: string) => {
     if (!chdir) return;
     if (/[$`\u0000]/.test(chdir)) {
@@ -404,18 +412,24 @@ function stripPrefixesWithCwd(t: string[], startCwd: string): { rest: string[]; 
   };
   const spliceSplitString = (payload: string) => {
     if (!payload) return;
-    splitStrings.push(payload);
+    // Decode GNU `env -S` space/tab/newline escapes (`\_`, `\s`, `\t`, `\n`, `\\`)
+    const normPayload = payload.replace(/\\([_stn\\])/g, (_m, c) =>
+      c === "\\" ? "\\\\" : c === "_" || c === "s" ? " " : c === "t" ? "\t" : "\n",
+    );
+    splitStrings.push(normPayload);
     if (splitCount >= 4) return;
     splitCount++;
-    const parsed = parseShell(payload);
+    const parsed = parseShell(normPayload);
     const extra = (parsed.commands[0] ?? []).filter((tok) => !tok.startsWith("\u0000"));
     if (extra.length) arr.splice(i, 0, ...extra);
   };
   while (i < arr.length) {
     const w = arr[i];
     const b = basename(w);
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) i++;
-    else if (WRAPPERS.has(b)) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+      recordAssign(w);
+      i++;
+    } else if (WRAPPERS.has(b)) {
       const argFlags = WRAPPER_ARG_FLAGS[b];
       i++;
       while (i < arr.length && arr[i].startsWith("-")) {
@@ -435,9 +449,15 @@ function stripPrefixesWithCwd(t: string[], startCwd: string): { rest: string[]; 
             i++;
             continue;
           }
-          if (arg.startsWith("-D") && arg.length > 2) {
-            applyChdir(arg.slice(2));
-            i++;
+          const sudoD = arg.match(/^-[nEHPSbeikKlsVvA]*D(.*)$/);
+          if (sudoD) {
+            if (sudoD[1]) {
+              applyChdir(sudoD[1]);
+              i++;
+            } else {
+              applyChdir(arr[i + 1] ?? "");
+              i += 2;
+            }
             continue;
           }
         } else if (b === "unshare" || b === "nsenter") {
@@ -451,9 +471,15 @@ function stripPrefixesWithCwd(t: string[], startCwd: string): { rest: string[]; 
             i++;
             continue;
           }
-          if (arg.startsWith("-w") && arg.length > 2) {
-            applyChdir(arg.slice(2));
-            i++;
+          const nsW = arg.match(/^-[A-Za-z]*w(.*)$/);
+          if (nsW) {
+            if (nsW[1]) {
+              applyChdir(nsW[1]);
+              i++;
+            } else {
+              applyChdir(arr[i + 1] ?? "");
+              i += 2;
+            }
             continue;
           }
         }
@@ -482,6 +508,7 @@ function stripPrefixesWithCwd(t: string[], startCwd: string): { rest: string[]; 
           break;
         }
         if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+          recordAssign(arg);
           i++;
           continue;
         }
@@ -541,7 +568,7 @@ function stripPrefixesWithCwd(t: string[], startCwd: string): { rest: string[]; 
       i++; // the duration
     } else break;
   }
-  return { rest: arr.slice(i), cwd, dynamicChdir, splitStrings };
+  return { rest: arr.slice(i), cwd, dynamicChdir, splitStrings, assigns };
 }
 
 export function stripPrefixes(t: string[]): string[] {
@@ -889,13 +916,36 @@ function globCanMatchProtected(globForm: string, homeDir: string): boolean {
   return canonicalProtectedVpsPaths(homeDir).some((p) => re.test(p));
 }
 
-function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: number, piped = false, effectiveCwd = ctx.cwd): Verdict {
+function commandRules(
+  t0: string[],
+  ctx: PolicyContext,
+  hosting: RegExp,
+  depth: number,
+  piped = false,
+  effectiveCwd = ctx.cwd,
+  scopeVars?: Map<string, string>,
+): Verdict {
   const { t: t1, writes, appends, stdin } = split(t0);
-  const { rest: t, cwd: cmdCwd, dynamicChdir, splitStrings } = stripPrefixesWithCwd(t1, effectiveCwd);
+  const { rest: t, cwd: cmdCwd, dynamicChdir, splitStrings, assigns } = stripPrefixesWithCwd(t1, effectiveCwd);
   let v: Verdict = OK;
+  const cmdVars = new Map<string, string>(scopeVars ?? []);
+  if (assigns.length) {
+    const assignVals: string[] = [];
+    for (const [k, rawV] of assigns) {
+      const expV = expandParamWord(rawV, cmdVars)[0] ?? rawV;
+      if (!/[$`]/.test(expV)) {
+        cmdVars.set(k, expV);
+        assignVals.push(expV);
+      }
+    }
+    const probes = [...assignVals, assignVals.join(""), assignVals.join("/")];
+    if (probes.some((p) => p && normArgForms(p, ctx.cwd, cmdCwd).some((f) => VPS_ASSIGN_DENY_RE.test(f)))) {
+      v = worst(v, deny("доступ к конфигам, прокси и секретам периметра VPS запрещён"));
+    }
+  }
   if (splitStrings.length && depth < 4) {
     for (const ss of splitStrings) {
-      v = worst(v, classifyBashDepth(ss, { ...ctx, cwd: cmdCwd }, depth + 1));
+      v = worst(v, classifyBashDepth(ss, { ...ctx, cwd: cmdCwd }, depth + 1, cmdVars));
     }
   }
   if (dynamicChdir) {
@@ -905,7 +955,36 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
       v = worst(v, ask("смена рабочей папки env -C через подстановку"));
     }
   }
-  const formsOf = (x: string) => normArgForms(x, ctx.cwd, cmdCwd);
+  const extraCwds: string[] = [];
+  if (basename(t[0] ?? "") === "tar") {
+    for (let ti = 1; ti < t.length; ti++) {
+      const a = t[ti];
+      let dVal = "";
+      if (a === "-C" || a === "--directory") {
+        dVal = t[ti + 1] ?? "";
+        ti++;
+      } else if (a.startsWith("--directory=")) {
+        dVal = a.slice(12);
+      } else if (a.startsWith("-C") && a.length > 2) {
+        dVal = a.slice(2);
+      }
+      if (dVal) {
+        if (/[$`\u0000]/.test(dVal)) {
+          v = worst(v, ask("смена рабочей папки tar -C через подстановку"));
+        } else {
+          const expD = dVal === "~" ? homedir() : dVal.startsWith("~/") ? join(homedir(), dVal.slice(2)) : dVal;
+          extraCwds.push(posix.resolve(cmdCwd, expD));
+        }
+      }
+    }
+  }
+  const formsOf = (x: string) => {
+    const out = new Set(normArgForms(x, ctx.cwd, cmdCwd));
+    for (const ec of extraCwds) {
+      for (const f of normArgForms(x, ctx.cwd, ec)) out.add(f);
+    }
+    return Array.from(out);
+  };
   // environment variables through which git runs a program (GIT_SSH_COMMAND=… git fetch), as with git -c core.sshCommand
   if (t1.some((x) => /^GIT_(SSH_COMMAND|SSH|ASKPASS|EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+)=/.test(x))) v = worst(v, ask("git запускает программу из переменной окружения"));
   for (const w of writes) v = worst(v, targetVerdict(w, ctx, "перезапись", cmdCwd));
@@ -972,7 +1051,7 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
   if (INTERPRETERS.has(cmd)) {
     const shell = /^(bash|sh|zsh|dash|fish)$/.test(cmd);
     const ci = t.findIndex((x, k) => k > 0 && /^-[A-Za-z]*c[A-Za-z]*$/.test(x));
-    if (shell && ci > 0 && t[ci + 1] && depth < 4) v = worst(v, classifyBashDepth(t[ci + 1], ctx, depth + 1));
+    if (shell && ci > 0 && t[ci + 1] && depth < 4) v = worst(v, classifyBashDepth(t[ci + 1], { ...ctx, cwd: cmdCwd }, depth + 1, cmdVars));
     // inline code in another language (-c/-e, or stdin as in python3 - <<EOF) can't be parsed: ask about deletes and
     // the owner's business in it
     const codeIdx = t.findIndex((x, k) => k > 0 && /^(-c|-e|--eval|-p|-r)$/.test(x));
@@ -1099,8 +1178,8 @@ function commandRules(t0: string[], ctx: PolicyContext, hosting: RegExp, depth: 
         }
       }
       if (formsOf(x).some((f) => /[*?[]/.test(f) && (protectedGlobRe(f) || globCanMatchProtected(f, homeForGlob)))) return true;
-      if (/\$\{[^}]*\}|\$[A-Za-z_]\w*/.test(x)) {
-        const star = x.replace(/\$\{[^}]*\}|\$[A-Za-z_]\w*/g, "*");
+      if (/\$\{[^}]*\}|\$(?:[A-Za-z_]\w*|[1-9]\d*|[@*])/.test(x)) {
+        const star = x.replace(/\$\{[^}]*\}|\$(?:[A-Za-z_]\w*|[1-9]\d*|[@*])/g, "*");
         if (
           formsOf(star).some((f) => protectedGlobRe(f) || (/[*?[]/.test(cmdCwd) && globCanMatchProtected(f, homeForGlob))) ||
           UNEXPANDED_SECRET_SUFFIX_RE.test(star)
@@ -1418,15 +1497,15 @@ function expandParamWord(word: string, vars: Map<string, string>, arrayVars?: Ba
     return out;
   }
   const baseResolved = word
-    .replace(/\$\{([A-Za-z_]\w*)(:?[-=])([^}]*)\}/g, (_m, k, op, defVal) => {
+    .replace(/\$\{([A-Za-z_]\w*|[1-9]\d*|[@*])(:?[-=])([^}]*)\}/g, (_m, k, op, defVal) => {
       const cur = vars.get(k);
       if (cur !== undefined && (op.startsWith(":") ? cur !== "" : true)) return cur;
       return defVal;
     })
-    .replace(/\$\{([A-Za-z_]\w*)(?::\?[^}]*)?\}|\$([A-Za-z_]\w*)/g, (m, a, b) => vars.get(a ?? b) ?? m);
+    .replace(/\$\{([A-Za-z_]\w*|[1-9]\d*|[@*])(?::\?[^}]*)?\}|\$([A-Za-z_]\w*|[1-9]\d*|[@*])/g, (m, a, b) => vars.get(a ?? b) ?? m);
 
   // Evaluate remaining tracked `${VAR<op>...}` operators (slice, prefix/suffix trim, case, replace, array index)
-  const opRe = /\$\{([A-Za-z_]\w*)([^}]+)\}/;
+  const opRe = /\$\{([A-Za-z_]\w*|[1-9]\d*|[@*])([^}]+)\}/;
   const om = baseResolved.match(opRe);
   if (om && vars.has(om[1])) {
     const rawVal = vars.get(om[1])!;
@@ -1481,6 +1560,7 @@ function formatPrintfCandidate(fmt: string, args: string[]): string {
       if (m === "%%") return "%";
       let val = args[argIdx++] ?? "";
       if (conv === "b") val = decodeBashPrintfEscapes(val);
+      if (conv === "c") val = Array.from(val)[0] ?? "";
       if (prec !== undefined && (conv === "s" || conv === "b" || conv === "q")) {
         const pLen = parseInt(prec, 10);
         if (!Number.isNaN(pLen) && pLen >= 0) val = val.slice(0, pLen);
@@ -1492,18 +1572,19 @@ function formatPrintfCandidate(fmt: string, args: string[]): string {
   return out;
 }
 
-function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): Verdict {
+function classifyBashDepth(command: string, ctx: PolicyContext, depth: number, inheritedVars?: Map<string, string>): Verdict {
   const hosting = new RegExp(ctx.hostingPattern, "i");
   const { commands, nested, piped, braceTokens } = parseShell(command);
   let v: Verdict = OK;
   // Variables set in the same line (S="/private/tmp/…" && rm "$S"/*.png) are substituted, so cleaning up drafts in a
   // temp folder needs no button. Values that contain substitutions are not used, except a temp folder's own variable
   // at the start (D="$CLAUDE_JOB_DIR/tmp/x"). "${S:?}" stops the shell when S is empty and stands for S.
-  const vars = new Map<string, string>();
+  const vars = new Map<string, string>(inheritedVars ?? []);
   const arrayVars: BashArrayMap = new Map();
   let effectiveCwd = ctx.cwd;
   let prevCwd = ctx.cwd;
   const dirStack: string[] = [];
+  let prevPipeLiterals: string[] = [];
   commands.forEach((c, i) => {
     // Invalidate vars mutated by `read`, preserving bare assignment lists (`a=1 b=2`) before stripPrefixes consumes them
     const isBareAssignList = c.length > 0 && c.every((w) => /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/.test(w));
@@ -1517,13 +1598,17 @@ function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): 
         }
       }
     }
+    const isDeclCmd = rawHead === "export" || rawHead === "declare" || rawHead === "local" || rawHead === "typeset" || rawHead === "readonly";
     let sets = strippedForDecl;
-    if (rawHead === "export" || rawHead === "declare" || rawHead === "local" || rawHead === "typeset" || rawHead === "readonly") {
+    if (isDeclCmd) {
       let idx = 1;
       while (idx < strippedForDecl.length && strippedForDecl[idx].startsWith("-")) idx++;
       sets = strippedForDecl.slice(idx);
     }
-    if (sets.length && sets.every((w) => /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/.test(w))) {
+    const assignMatcher = isDeclCmd
+      ? (w: string) => /^[A-Za-z_]\w*(?:(?:\[[^\]]*\])?\+?=.*)?$/.test(w)
+      : (w: string) => /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/.test(w);
+    if (sets.length && sets.every(assignMatcher)) {
       for (const w of sets) {
         const m = w.match(/^([A-Za-z_]\w*)(?:\[([^\]]*)\])?(\+?=)(.*)$/);
         if (!m) continue;
@@ -1624,20 +1709,59 @@ function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): 
       for (const variant of tokenVariants[ti]) argFlat.push(variant);
     }
 
-    // Track `printf -v VAR fmt args...` (including `printf -v "A[0]" ...`, escapes, precision, `%q`)
+    // Track `set -- arg1 arg2...`, `printf [-v VAR] fmt args...`, and piped `printf`/`echo` -> `xargs`
+    let nextPipeLiterals: string[] = [];
     if (cmdHeads.length === 1) {
-      const spPrintf = stripPrefixesWithCwd([cmdHeads[0], ...argFlat], effectiveCwd);
-      if (basename(spPrintf.rest[0] ?? "") === "printf") {
+      const spMeta = stripPrefixesWithCwd([cmdHeads[0], ...argFlat], effectiveCwd);
+      const metaHead = basename(spMeta.rest[0] ?? "");
+      if (metaHead === "set") {
+        let si = 1;
+        let sawDashDash = false;
+        while (si < spMeta.rest.length) {
+          const opt = spMeta.rest[si];
+          if (opt === "--") {
+            sawDashDash = true;
+            si++;
+            break;
+          }
+          if (opt === "-o" || opt === "+o") {
+            si += 2;
+            continue;
+          }
+          if (/^[-+][A-Za-z]+$/.test(opt)) {
+            si++;
+            continue;
+          }
+          break;
+        }
+        if (sawDashDash || si < spMeta.rest.length) {
+          const posArgs = spMeta.rest.slice(si).filter((a) => !a.startsWith("\u0000"));
+          for (const k of Array.from(vars.keys())) {
+            if (/^[1-9]\d*$|^[@*]$/.test(k)) vars.delete(k);
+          }
+          posArgs.forEach((pa, idx) => {
+            if (!/[$`]/.test(pa)) vars.set(String(idx + 1), pa);
+          });
+          if (posArgs.length && posArgs.every((pa) => !/[$`]/.test(pa))) {
+            vars.set("@", posArgs.join(" "));
+            vars.set("*", posArgs.join(" "));
+            const probes = [...posArgs, posArgs.join(""), posArgs.join("/")];
+            if (probes.some((p) => normArgForms(p, ctx.cwd, spMeta.cwd).some((f) => VPS_ASSIGN_DENY_RE.test(f)))) {
+              v = worst(v, deny("доступ к конфигам, прокси и секретам периметра VPS запрещён"));
+            }
+          }
+        }
+      } else if (metaHead === "printf") {
         let pi = 1;
         let targetVar = "";
-        while (pi < spPrintf.rest.length && spPrintf.rest[pi].startsWith("-")) {
-          const opt = spPrintf.rest[pi];
+        while (pi < spMeta.rest.length && spMeta.rest[pi].startsWith("-")) {
+          const opt = spMeta.rest[pi];
           if (opt === "--") {
             pi++;
             break;
           }
           if (opt === "-v") {
-            targetVar = spPrintf.rest[pi + 1] ?? "";
+            targetVar = spMeta.rest[pi + 1] ?? "";
             pi += 2;
           } else if (opt.startsWith("-v") && opt.length > 2) {
             targetVar = opt.slice(2);
@@ -1646,13 +1770,13 @@ function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): 
             pi++;
           }
         }
+        const fmt = spMeta.rest[pi] ?? "";
+        const pArgs = spMeta.rest.slice(pi + 1).filter((a) => !a.startsWith("\u0000"));
+        const built = formatPrintfCandidate(fmt, pArgs);
         if (targetVar) {
           const tvM = targetVar.match(/^([A-Za-z_]\w*)(?:\[([^\]]+)\])?$/);
           const vBase = tvM ? tvM[1] : "";
           const vSub = tvM ? tvM[2] : undefined;
-          const fmt = spPrintf.rest[pi] ?? "";
-          const pArgs = spPrintf.rest.slice(pi + 1);
-          const built = formatPrintfCandidate(fmt, pArgs);
           const probes: string[] = [built, pArgs.join(""), pArgs.join("/")].filter(Boolean);
           if (vBase) {
             if (built && !/[$`]/.test(built)) {
@@ -1673,16 +1797,46 @@ function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): 
               arrayVars.delete(vBase);
             }
           }
-          if (probes.some((p) => normArgForms(p, ctx.cwd, spPrintf.cwd).some((f) => VPS_ASSIGN_DENY_RE.test(f)))) {
+          if (probes.some((p) => normArgForms(p, ctx.cwd, spMeta.cwd).some((f) => VPS_ASSIGN_DENY_RE.test(f)))) {
             v = worst(v, deny("доступ к конфигам, прокси и секретам периметра VPS запрещён"));
           }
+        } else if (piped?.has(i + 1) && built) {
+          nextPipeLiterals = built.split(/\s+/).filter(Boolean);
+          if (nextPipeLiterals.some((p) => normArgForms(p, ctx.cwd, spMeta.cwd).some((f) => VPS_ASSIGN_DENY_RE.test(f)))) {
+            v = worst(v, deny("доступ к конфигам, прокси и секретам периметра VPS запрещён"));
+          }
+        }
+      } else if (metaHead === "echo" && piped?.has(i + 1)) {
+        const eArgs = spMeta.rest.slice(1).filter((a) => !a.startsWith("-") && !a.startsWith("\u0000"));
+        const joined = eArgs.join(" ");
+        if (joined) {
+          nextPipeLiterals = [joined, ...eArgs];
+          if (nextPipeLiterals.some((p) => normArgForms(p, ctx.cwd, spMeta.cwd).some((f) => VPS_ASSIGN_DENY_RE.test(f)))) {
+            v = worst(v, deny("доступ к конфигам, прокси и секретам периметра VPS запрещён"));
+          }
+        }
+      } else if (metaHead === "xargs" && prevPipeLiterals.length > 0) {
+        let xi = 1;
+        while (xi < spMeta.rest.length && spMeta.rest[xi].startsWith("-")) {
+          const xopt = spMeta.rest[xi];
+          if (xopt === "--") {
+            xi++;
+            break;
+          }
+          if (/^-(I|J|L|n|P|s|d|E|R|-replace|-max-args|-max-procs|-delimiter)$/.test(xopt)) xi += 2;
+          else xi++;
+        }
+        const xCmd = spMeta.rest.slice(xi).filter((a) => !a.startsWith("\u0000"));
+        if (xCmd.length) {
+          v = worst(v, commandRules([...xCmd, ...prevPipeLiterals], ctx, hosting, depth, piped?.has(i), spMeta.cwd, vars));
         }
       }
     }
 
     for (const head of cmdHeads) {
-      v = worst(v, commandRules([head, ...argFlat], ctx, hosting, depth, piped?.has(i), effectiveCwd));
+      v = worst(v, commandRules([head, ...argFlat], ctx, hosting, depth, piped?.has(i), effectiveCwd, vars));
     }
+    prevPipeLiterals = piped?.has(i + 1) ? nextPipeLiterals : [];
     if (cmdHeads.length === 1) {
       const strippedCd = stripPrefixesWithCwd([cmdHeads[0], ...argFlat], effectiveCwd);
       const cdBase = basename(strippedCd.rest[0] ?? "");
@@ -1697,8 +1851,24 @@ function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): 
           prevCwd = tmpCwd;
         } else if (!/[$`\u0000]/.test(cdTarget)) {
           const expCd = cdTarget === "~" ? homedir() : cdTarget.startsWith("~/") ? join(homedir(), cdTarget.slice(2)) : cdTarget;
+          const cdPathAssign = strippedCd.assigns.find(([k]) => k === "CDPATH")?.[1] ?? vars.get("CDPATH");
+          let nextCwd = posix.resolve(strippedCd.cwd, expCd);
+          if (!expCd.startsWith("/") && !expCd.startsWith(".") && cdPathAssign) {
+            const cdEntries = cdPathAssign.split(":");
+            let picked: string | null = null;
+            for (const entry of cdEntries) {
+              const baseE = entry ? (entry === "~" ? homedir() : entry.startsWith("~/") ? join(homedir(), entry.slice(2)) : entry) : strippedCd.cwd;
+              const cand = posix.resolve(baseE, expCd);
+              if (picked === null) picked = cand;
+              if (/[*?[]/.test(cand) || /^\/(etc|var\/lib\/architect|usr\/local)|\/(\.claude|\.architect|\.ssh)(\/|$)/.test(cand)) {
+                picked = cand;
+                break;
+              }
+            }
+            if (picked) nextCwd = picked;
+          }
           prevCwd = effectiveCwd;
-          effectiveCwd = posix.resolve(strippedCd.cwd, expCd);
+          effectiveCwd = nextCwd;
         }
       } else if (cdBase === "pushd") {
         const cdTarget = strippedCd.rest.slice(1).find((a) => !a.startsWith("-") && !a.startsWith("\u0000"));
@@ -1723,7 +1893,7 @@ function classifyBashDepth(command: string, ctx: PolicyContext, depth: number): 
       }
     }
   });
-  if (depth < 4) for (const n of nested) v = worst(v, classifyBashDepth(n, ctx, depth + 1));
+  if (depth < 4) for (const n of nested) v = worst(v, classifyBashDepth(n, { ...ctx, cwd: effectiveCwd }, depth + 1, vars));
   return v;
 }
 
@@ -1830,43 +2000,76 @@ function classifyToolAll(tool: string, input: Record<string, unknown>, ctx: Poli
   const t = tool.toLowerCase();
   if (/^mcp__cua/.test(t)) {
     const serialized = JSON.stringify(input ?? {});
-    // Strip JSON-escaped tabs/newlines/control chars and percent-encode escapes for URI/domain inspection
-    const unescapedCtl = serialized.replace(/\\(?:t|n|r|f|b|u00[01][0-9a-fA-F])/gi, "");
-    const normCua = unescapedCtl
+    const decodedSerialized = serialized.replace(/\\u([0-9a-fA-F]{4})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
+    // Strip JSON-escaped tabs/newlines/control chars, percent-escapes, and ASCII spaces for URI/domain inspection
+    const normCua = decodedSerialized
+      .replace(/\\(?:t|n|r|f|b)/gi, "")
       .replace(/%([0-9a-fA-F]{2})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)))
-      .replace(/[\x00-\x1f]+/g, "");
-    // Strip free-text prose values (`"text": "..."`, `"value": "..."`) on text-entry fields so benign typing never false-positives
-    const isTextEntryTool = /(^|__)(?:type_text|set_value|clipboard_write)$/.test(t);
-    const nonProseSerialized = serialized.replace(/"(?:text|value)"\s*:\s*"(?:\\.|[^"\\])*"/g, "");
-    const nonProseNormCua = normCua.replace(/"(?:text|value)"\s*:\s*"(?:\\.|[^"\\])*"/g, "");
+      .replace(/[\x00-\x20]+/g, "");
+    // Scope free-text prose masking strictly to text-entry tools and text-entry steps inside run_steps
+    const isTextEntryTool = /(^|__)(?:type_text|set_value|clipboard_write|browser_type)$/.test(t);
+    const isRunStepsTool = /(^|__)run_steps$/.test(t);
+    const maskProseObj = (val: unknown, inTextStep = false): unknown => {
+      if (Array.isArray(val)) return val.map((el) => maskProseObj(el, inTextStep));
+      if (val && typeof val === "object") {
+        const rec = val as Record<string, unknown>;
+        const stepTool = typeof (rec.tool ?? rec.name) === "string" ? String(rec.tool ?? rec.name).trim().toLowerCase() : "";
+        const stepIsText = inTextStep || /^(?:type_text|set_value|clipboard_write|browser_type)$/.test(stepTool);
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(rec)) {
+          const kl = k.trim().toLowerCase();
+          if (stepIsText && (kl === "text" || kl === "value")) continue;
+          if (/^(?:type_text|set_value|clipboard_write|browser_type)$/.test(kl) && v && typeof v === "object") {
+            out[k] = maskProseObj(v, true);
+          } else if ((kl === "args" || kl === "arguments") && stepIsText) {
+            out[k] = maskProseObj(v, true);
+          } else {
+            out[k] = maskProseObj(v, false);
+          }
+        }
+        return out;
+      }
+      return val;
+    };
+    const nonProseInput = isTextEntryTool
+      ? maskProseObj(input ?? {}, true)
+      : isRunStepsTool
+        ? maskProseObj(input ?? {}, false)
+        : (input ?? {});
+    const nonProseSerialized = JSON.stringify(nonProseInput);
+    const nonProseDecoded = nonProseSerialized.replace(/\\u([0-9a-fA-F]{4})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
+    const nonProseNormCua = nonProseDecoded
+      .replace(/\\(?:t|n|r|f|b)/gi, "")
+      .replace(/%([0-9a-fA-F]{2})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/[\x00-\x20]+/g, "");
     if (
       /(^|__)(clipboard_read|replay_trajectory|browser_set_input_files|start_recording|browser_download|install_ffmpeg|install_extension)$/.test(t) ||
-      /"(?:tool|name)"\s*:\s*"(?:clipboard_read|replay_trajectory|browser_set_input_files|start_recording|browser_download|install_ffmpeg|install_extension)"/i.test(serialized) ||
-      /"(?:clipboard_read|replay_trajectory|browser_set_input_files|start_recording|browser_download|install_ffmpeg|install_extension)"\s*:\s*\{/i.test(serialized)
+      /"(?:tool|name)"\s*:\s*"(?:clipboard_read|replay_trajectory|browser_set_input_files|start_recording|browser_download|install_ffmpeg|install_extension)"/i.test(decodedSerialized) ||
+      /"(?:clipboard_read|replay_trajectory|browser_set_input_files|start_recording|browser_download|install_ffmpeg|install_extension)"\s*:\s*\{/i.test(decodedSerialized)
     ) {
       return deny("чтение локального буфера обмена, запись экрана, установка пакетов или передача файлов через Computer Use запрещены");
     }
     if (
       /(claude\.app|com\.anthropic\.|claude\.ai|claude\.com|anthropic\.com|clau\.de|anthropic\.io|claude\.gg|\.credentials\.json|\/etc\/(architect-secrets|cc-hygiene|nftables|claude-code)|:(47300|47301)(?:[/?#:'"\s\\]|$))/i.test(normCua) ||
-      /"(?:app|name|launch|target|window|bundle_id)"\s*:\s*"[^"]*\bclaude\b[^"]*"/i.test(serialized)
+      /"(?:app|name|app_name|target_app|launch|target|window|bundle_id|urls?)"\s*:\s*"[^"]*\bclaude\b[^"]*"/i.test(decodedSerialized)
     ) {
       return deny("управление локальным Claude/Anthropic или доступ к секретам/прокси VPS через Computer Use запрещены");
     }
     if (
-      /(^|["'\s])file:\//i.test(serialized) ||
+      /(^|["'\s])file:\//i.test(decodedSerialized) ||
       /(^|["'\s])file:\//i.test(normCua) ||
-      (!isTextEntryTool && /(?:^|["'\s(=,])(?:(?:javascript|vbscript):[^\s"']|data:(?:text\/html|application\/xhtml|image\/svg))/i.test(nonProseNormCua)) ||
-      /"user_data_dir"\s*:|--user-data-dir|--profile-directory|--load-extension|--remote-debugging-port/i.test(serialized)
+      /(?:javascript|vbscript):|data:(?:text\/html|application\/xhtml|image\/svg)/i.test(nonProseNormCua) ||
+      /"user_data_dir"\s*:|--user-data-dir|--profile-directory|--load-extension|--remote-debugging-port/i.test(decodedSerialized)
     ) {
       return deny("доступ Computer Use к file:/, javascript:/data:text/html, локальному профилю или отладочному порту браузера запрещён");
     }
     if (
-      /(1password|com\.1password|com\.agilebits\.onepassword|bitwarden|keepassxc|keychain access|com\.apple\.keychainaccess|com\.apple\.passwords|passwords\.app|com\.frontier\.menubar|frontier\.app|com\.trycua\.driver|cuadriver|cua-driver)/i.test(nonProseSerialized) ||
-      /"(?:app|name|app_name|target_app|launch|target|window|bundle_id|urls?)"\s*:\s*"[^"]*\b(?:Passwords|Frontier|CuaDriver|Keychain)\b[^"]*"/i.test(serialized)
+      /(1password|com\.1password|com\.agilebits\.onepassword|bitwarden|keepassxc|keychain access|com\.apple\.keychainaccess|com\.apple\.passwords|passwords\.app|com\.frontier\.menubar|frontier\.app|com\.trycua\.driver|cuadriver|cua-driver)/i.test(nonProseDecoded) ||
+      /"(?:app|name|app_name|target_app|launch|target|window|bundle_id|urls?)"\s*:\s*"[^"]*\b(?:Passwords|Frontier|CuaDriver|Keychain)\b[^"]*"/i.test(decodedSerialized)
     ) {
       return deny("доступ Computer Use к менеджерам паролей, связке ключей, Frontier и CuaDriver запрещён");
     }
-    if (/(network\.getallcookies|network\.getcookies|network\.getresponsebody|network\.getrequestpostdata|network\.loadnetworkresource|storage\.|indexeddb\.|domstorage\.|dom\.setfileinputfiles|page\.setdownloadbehavior|page\.addscripttoevaluate|page\.getresourcecontent|page\.setdocumentcontent|browser\.setdownloadbehavior|filesystem\.|runtime\.|debugger\.|target\.attachtobrowsertarget|target\.exposeprotocol|fetch\.)/i.test(serialized)) {
+    if (/(network\.getallcookies|network\.getcookies|network\.getresponsebody|network\.getrequestpostdata|network\.loadnetworkresource|storage\.|indexeddb\.|domstorage\.|dom\.setfileinputfiles|page\.setdownloadbehavior|page\.addscripttoevaluate|page\.getresourcecontent|page\.setdocumentcontent|browser\.setdownloadbehavior|filesystem\.|runtime\.|debugger\.|target\.attach|target\.sendmessagetotarget|target\.setautoattach|target\.expose|target\.createbrowsercontext|target\.disposebrowsercontext|fetch\.)/i.test(decodedSerialized)) {
       return deny("чувствительный метод CDP через Computer Use запрещён");
     }
     if (

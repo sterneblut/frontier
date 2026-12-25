@@ -83,7 +83,7 @@ cat > "$STAGE_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>Frontier opens your remote Claude Code session in Terminal, Ghostty, iTerm, or WezTerm when you click Open Claude Code.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Frontier opens your remote Claude Code session in Terminal, Ghostty, iTerm, or WezTerm when you click New Terminal or Open Folder.</string>
 </dict>
 </plist>
 PLIST

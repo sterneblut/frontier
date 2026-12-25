@@ -760,15 +760,6 @@ case "$cmd" in
       FRONTIER_REFRESH_HOST_KEY="$REFRESH_HOST_KEY" FRONTIER_ADMIN_USER="$ADMIN_USER" FRONTIER_SSH_KEY="$SSH_KEY" "$REPO_ROOT/linux/setup-linux-client.sh" "${SETUP_EXTRA[@]+"${SETUP_EXTRA[@]}"}" "$VPS_IP" "$CF_LOC" "$VPS_TZ"
     fi
 
-    # Offer quarantine if local browser extensions, apps or daemons are active
-    if [[ -t 0 ]] && "$(helper_bin cc-mac-quarantine.sh)" status 2>/dev/null | grep -Eq '\[(SYS )?ACTIVE'; then
-      echo ""
-      read -r -p "$(t "Найдены локальные расширения Claude в браузерах. Поставить их на паузу (карантин), чтобы не смешивать IP? [Y/n] " "Local browser Claude extensions were found. Pause them (quarantine) so your local IP does not mix with the server? [Y/n] ")" q_ans
-      if is_yes_default "$q_ans"; then
-        "$(helper_bin cc-mac-quarantine.sh)" on
-      fi
-    fi
-
     # Finish sign-in and optional Telegram pairing right inside the same interactive flow
     if [[ -t 0 ]] && ssh -o BatchMode=yes -o ConnectTimeout=5 frontier-vps true 2>/dev/null; then
       if ! ssh -o BatchMode=yes -o ConnectTimeout=8 frontier-vps 'test -f /home/claude/.claude/.credentials.json || /usr/local/bin/claude auth status >/dev/null 2>&1' 2>/dev/null; then
@@ -876,7 +867,6 @@ case "$cmd" in
       done
     fi
     ssh -O exit frontier-vps 2>/dev/null || true
-    rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" 2>/dev/null || true
     if [[ "$(uname -s)" == "Darwin" ]]; then
       DOMAIN="gui/$(id -u)"
       # Boot out com.frontier.menubar LAST (or keep it alive when toggled from the menu bar switch)
@@ -888,6 +878,7 @@ case "$cmd" in
     elif command -v systemctl >/dev/null 2>&1; then
       systemctl --user stop frontier-port-watcher.service frontier-vps-link.service frontier-cua-bridge.service frontier-mac-bridge.service 2>/dev/null || true
     fi
+    rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" "$HOME/.frontier/runtime-status.json" 2>/dev/null || true
     echo "$(t "Локальные службы Frontier остановлены. Сессии на сервере продолжают работать." "Local Frontier services stopped. Sessions on the server keep running.")"
     ;;
   shell|ssh)
