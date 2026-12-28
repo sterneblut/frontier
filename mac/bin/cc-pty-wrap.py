@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import glob
 import json
 import os
 import pty
@@ -39,12 +40,15 @@ from pathlib import Path
 from typing import Callable
 
 DARWIN_IP_BOUND_IF = 25
+DARWIN_SIOCGIFADDR = 0xC0206921
 UTUN_RE = re.compile(r"^utun\d+$")
 # Strictly > Mosh 3.0s idle server HEARTBEAT_INTERVAL + global RTT + jitter so idle sessions never rebind/stall
 MOSH_UDP_REBIND_STALL_S = 4.2
 
 BRACKET_START = b"\x1b[200~"
 BRACKET_END = b"\x1b[201~"
+ROAM_ANSI_RESET = b"\x18\x1b\\\x1b[?2026l\x1b[0m"
+ROAM_REATTACH_EXIT_CODES = (255, 129, 137, 141, 143)
 CONNECTED_OSC_MARKERS = (
     b"\x1b]0;[VPS \xc2\xb7",
     b"\x1b]1;[VPS \xc2\xb7",
@@ -674,6 +678,156 @@ def _local_route_ipv4() -> str:
             pass
 
 
+def _darwin_iface_ipv4(iface: str) -> str:
+    """Zero-subprocess ~10us Darwin SIOCGIFADDR lookup for physical underlay IPv4."""
+    if sys.platform != "darwin" or not iface:
+        return ""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        req = struct.pack("16s16s", iface.encode("ascii", "ignore")[:15], b"")
+        res = fcntl.ioctl(s.fileno(), DARWIN_SIOCGIFADDR, req)
+        ip = socket.inet_ntoa(res[20:24])
+        return "" if ip.startswith(("127.", "169.254.")) else ip
+    except OSError:
+        return ""
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _darwin_default_phys_if() -> str:
+    if sys.platform != "darwin":
+        return ""
+    try:
+        out = subprocess.check_output(
+            ["/sbin/route", "-n", "get", "default"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.3,
+        )
+        for line in out.splitlines():
+            m = re.match(r"^\s*interface:\s*(\S+)", line)
+            if m:
+                cand = m.group(1)
+                if not cand.startswith(("utun", "lo")):
+                    return cand
+    except Exception:
+        pass
+    return "en0"
+
+
+def _local_network_fingerprint(phys_if_hint: str = "en0") -> tuple[str, str]:
+    """Return `(route_ip, phys_if_ip)` so physical Wi-Fi/hotspot changes are detected even under split-VPN."""
+    route_ip = _local_route_ipv4()
+    if sys.platform != "darwin":
+        return route_ip, ""
+    phys_ip = _darwin_iface_ipv4(phys_if_hint)
+    if not phys_ip:
+        for cand in ("en0", "en1", "en2", "en3", "en4", "en5", "en6", "en7", "en8"):
+            if cand == phys_if_hint:
+                continue
+            phys_ip = _darwin_iface_ipv4(cand)
+            if phys_ip:
+                break
+    return route_ip, phys_ip
+
+
+def _resolve_cm_tty_alias() -> str:
+    explicit = (os.environ.get("CC_SSH_TTY_ALIAS") or "").strip()
+    if explicit:
+        return explicit
+    base = (os.environ.get("CC_SSH_ALIAS") or "").strip()
+    if not base:
+        tenv = FRONTIER_DIR / "target.env"
+        if tenv.is_file():
+            try:
+                for raw in tenv.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    s = raw.strip()
+                    if s.startswith("CC_SSH_ALIAS="):
+                        base = s.split("=", 1)[1].strip().strip("'\"")
+            except OSError:
+                pass
+    base = base or "frontier-vps"
+    return base if base.endswith("-tty") else f"{base}-tty"
+
+
+def _evict_dead_cm_tty(forced: bool = False) -> None:
+    """Evict stale/dead `~/.frontier/cm-tty-*` sockets under reconnect.lock with 3s freshness guard."""
+    tty_socks = glob.glob(str(FRONTIER_DIR / "cm-tty-*"))
+    if not tty_socks:
+        return
+    tty_alias = _resolve_cm_tty_alias()
+    FRONTIER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = FRONTIER_DIR / "reconnect.lock"
+    lock_fd = None
+    try:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        tty_socks = glob.glob(str(FRONTIER_DIR / "cm-tty-*"))
+        if not tty_socks:
+            return
+        if not forced:
+            now_s = time.time()
+            for sp in tty_socks:
+                try:
+                    if (now_s - os.path.getmtime(sp)) < 3.0:
+                        return
+                except OSError:
+                    continue
+            try:
+                chk = subprocess.run(
+                    ["ssh", "-n", "-O", "check", tty_alias],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.0,
+                )
+                if chk.returncode == 0:
+                    return
+            except Exception:
+                pass
+        try:
+            subprocess.run(
+                ["ssh", "-n", "-O", "exit", tty_alias],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            )
+        except Exception:
+            pass
+        if not forced:
+            try:
+                chk2 = subprocess.run(
+                    ["ssh", "-n", "-O", "check", tty_alias],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.5,
+                )
+                if chk2.returncode == 0:
+                    return
+            except Exception:
+                pass
+        for sock_p in glob.glob(str(FRONTIER_DIR / "cm-tty-*")):
+            try:
+                os.unlink(sock_p)
+            except OSError:
+                pass
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
 def run_pty(
     cmd: list[str],
     connect_timeout_s: float | None = None,
@@ -728,7 +882,13 @@ def run_pty(
             udp_relay.close()
         raise
 
+    winch_dirty = False
+    roam_reconnecting = False
+
     def _on_winch(_signum: int, _frame: object) -> None:
+        nonlocal winch_dirty
+        if roam_reconnecting or master_fd < 0:
+            winch_dirty = True
         if master_fd >= 0:
             sync_winsize(0, master_fd)
         if pid > 0:
@@ -799,16 +959,29 @@ def run_pty(
 
     # Roaming TCP supervisor state (0ms banner-free reattach on Wi-Fi/hotspot/VPN roam or lid wake)
     roam_backoff_s = 0.15
-    roam_reconnecting = False
     roam_buf = bytearray()
     roam_last_probe_mono = time.monotonic()
     roam_last_wall = time.time()
-    roam_last_ip = _local_route_ipv4() if roaming_ssh else ""
+    roam_phys_if = _darwin_default_phys_if() if roaming_ssh else ""
+    roam_last_phys_refresh = time.monotonic()
+    roam_last_net = _local_network_fingerprint(roam_phys_if) if roaming_ssh else ("", "")
     roam_last_rx_ts = time.monotonic()
     roam_last_tx_ts = 0.0
     roam_route_changed_ts = 0.0
     roam_verify_deadline: float | None = None
     roam_forced_kill = False
+    roam_kill_deadline: float | None = None
+
+    def _check_double_ctrl_c(chunk: bytes) -> bool:
+        nonlocal last_ctrl_c_ts
+        cnt = chunk.count(b"\x03")
+        if cnt == 0:
+            return False
+        now_c = time.monotonic()
+        if cnt >= 2 or (now_c - last_ctrl_c_ts) < 0.6:
+            return True
+        last_ctrl_c_ts = now_c
+        return False
 
     # Opt-in Mosh banner & RX silence watchdog
     mosh_banner_since: float | None = None
@@ -944,7 +1117,7 @@ def run_pty(
 
     def _handle_master_output(chunk: bytes, now_ts: float) -> None:
         nonlocal roam_reconnecting, roam_backoff_s, roam_verify_deadline, roam_route_changed_ts, roam_last_rx_ts
-        nonlocal mosh_banner_since, mosh_banner_tail
+        nonlocal mosh_banner_since, mosh_banner_tail, winch_dirty
         if not chunk:
             return
         if roam_reconnecting:
@@ -962,8 +1135,16 @@ def run_pty(
                 roam_verify_deadline = None
                 roam_route_changed_ts = 0.0
                 roam_last_rx_ts = now_ts
+                if master_fd >= 0:
+                    sync_winsize(0, master_fd)
+                if pid > 0:
+                    try:
+                        os.kill(pid, signal.SIGWINCH)
+                    except OSError:
+                        pass
+                winch_dirty = False
                 send_ui_hud("info", "Подключено" if is_ru_lang() else "Reconnected")
-                write_all(1, flush_chunk)
+                write_all(1, ROAM_ANSI_RESET + flush_chunk)
             return
         roam_verify_deadline = None
         roam_route_changed_ts = 0.0
@@ -984,6 +1165,8 @@ def run_pty(
                 timeout = min(timeout, max(0.005, ESC_HOLD_TIMEOUT_S - (time.monotonic() - esc_ts)))
             if in_paste:
                 timeout = min(timeout, max(0.01, DROP_PASTE_TIMEOUT_S - (time.monotonic() - paste_start_ts)))
+            if roam_kill_deadline is not None:
+                timeout = min(timeout, max(0.02, roam_kill_deadline - time.monotonic()))
 
             rlist: list[object] = [master_fd] if (stdin_eof or len(tx_buf) >= 262144) else [0, master_fd]
             rem_sock_snap = udp_relay.rem_sock if udp_relay is not None else None
@@ -1034,25 +1217,32 @@ def run_pty(
                 child_status = _terminate_child(pid)
                 break
 
-            # Roaming TCP supervisor: fast recovery on lid sleep-wake or route change with active TX
+            # Roaming TCP supervisor: fast recovery on lid sleep-wake or route/underlay change with active TX
             # (never kills a healthy idle session on an unrelated split-VPN interface change;
             #  OpenSSH ServerAliveInterval=3 / CountMax=2 reaps genuinely dead idle links in ~6s).
             if roaming_ssh and connected_marked and not roam_reconnecting and not stop_requested:
                 if (now - roam_last_probe_mono) >= 0.5:
                     wall_now = time.time()
                     sleep_jump = (wall_now - roam_last_wall) - (now - roam_last_probe_mono)
-                    cur_ip = _local_route_ipv4()
+                    cur_net = _local_network_fingerprint(roam_phys_if)
+                    if sys.platform == "darwin" and not cur_net[1] and (now - roam_last_phys_refresh) >= 5.0:
+                        roam_phys_if = _darwin_default_phys_if()
+                        roam_last_phys_refresh = now
+                        cur_net = _local_network_fingerprint(roam_phys_if)
                     roam_last_probe_mono = now
                     roam_last_wall = wall_now
                     if sleep_jump > 3.0:
-                        roam_last_ip = cur_ip or roam_last_ip
+                        roam_last_net = (cur_net[0] or roam_last_net[0], cur_net[1] or roam_last_net[1])
                         if roam_verify_deadline is None:
                             roam_verify_deadline = now + 1.2
-                    elif cur_ip and roam_last_ip and cur_ip != roam_last_ip:
-                        roam_last_ip = cur_ip
-                        roam_route_changed_ts = now
-                    elif cur_ip and not roam_last_ip:
-                        roam_last_ip = cur_ip
+                    else:
+                        route_changed = bool(cur_net[0] and roam_last_net[0] and cur_net[0] != roam_last_net[0])
+                        phys_changed = bool(cur_net[1] and roam_last_net[1] and cur_net[1] != roam_last_net[1])
+                        if route_changed or phys_changed:
+                            roam_last_net = (cur_net[0] or roam_last_net[0], cur_net[1] or roam_last_net[1])
+                            roam_route_changed_ts = now
+                        else:
+                            roam_last_net = (cur_net[0] or roam_last_net[0], cur_net[1] or roam_last_net[1])
                 if (
                     roam_route_changed_ts > 0.0
                     and (now - roam_route_changed_ts) <= 10.0
@@ -1064,8 +1254,16 @@ def run_pty(
                     roam_verify_deadline = None
                     roam_route_changed_ts = 0.0
                     roam_forced_kill = True
+                    roam_kill_deadline = now + 1.0
                     try:
                         os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+            if roam_kill_deadline is not None and now >= roam_kill_deadline:
+                roam_kill_deadline = None
+                if pid > 0:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
                     except OSError:
                         pass
 
@@ -1117,13 +1315,14 @@ def run_pty(
                     stdin_eof = True
                     continue
                 if roam_reconnecting:
-                    if data == b"\x03":
-                        now_c = time.monotonic()
-                        if (now_c - last_ctrl_c_ts) < 0.6:
+                    if b"\x03" in data:
+                        if _check_double_ctrl_c(data):
                             child_status = _terminate_child(pid)
                             child_status = (130 << 8)
                             break
-                        last_ctrl_c_ts = now_c
+                        rem_data = data.replace(b"\x03", b"")
+                        if rem_data:
+                            queue_master(rem_data)
                     else:
                         queue_master(data)
                 else:
@@ -1176,13 +1375,15 @@ def run_pty(
                     exited_status = _terminate_child(pid)
 
             if exited_status is not None:
+                roam_kill_deadline = None
                 exit_rc = os.WEXITSTATUS(exited_status) if os.WIFEXITED(exited_status) else (128 + os.WTERMSIG(exited_status) if os.WIFSIGNALED(exited_status) else 1)
+                was_forced_kill = roam_forced_kill
                 should_roam_reattach = (
                     roaming_ssh
                     and connected_marked
                     and not stop_requested
                     and not stdin_eof
-                    and (exit_rc == 255 or roam_forced_kill)
+                    and (exit_rc in ROAM_REATTACH_EXIT_CODES or was_forced_kill)
                 )
                 roam_forced_kill = False
                 if not should_roam_reattach:
@@ -1202,7 +1403,8 @@ def run_pty(
                 master_fd = -1
                 if not roam_reconnecting:
                     roam_reconnecting = True
-                    write_all(1, b"\x1b]0;[VPS \xc2\xb7 ...]\x07")
+                    winch_dirty = True
+                    write_all(1, ROAM_ANSI_RESET + b"\x1b]0;[VPS \xc2\xb7 ...]\x07")
                     send_ui_hud("loading", "Переподключение" if is_ru_lang() else "Reconnecting")
                 # Wait roam_backoff_s while continuing to read fd 0 (buffer typing; double Ctrl+C exits cleanly)
                 wait_until = time.monotonic() + roam_backoff_s
@@ -1224,23 +1426,26 @@ def run_pty(
                             stdin_eof = True
                             abort_reconnect = True
                             break
-                        if d0 == b"\x03":
-                            now_c = time.monotonic()
-                            if (now_c - last_ctrl_c_ts) < 0.6:
+                        if b"\x03" in d0:
+                            if _check_double_ctrl_c(d0):
                                 abort_reconnect = True
                                 break
-                            last_ctrl_c_ts = now_c
+                            rem_d0 = d0.replace(b"\x03", b"")
+                            if rem_d0:
+                                queue_master(rem_d0)
                         else:
                             # Never invoke network-dependent Ctrl+V/file helpers while master_fd == -1
                             queue_master(d0)
                 if abort_reconnect or stop_requested or stdin_eof:
                     child_status = (130 << 8)
                     break
+                _evict_dead_cm_tty(forced=was_forced_kill)
                 roam_backoff_s = min(1.6, roam_backoff_s * 1.8)
                 roam_buf.clear()
                 roam_verify_deadline = None
                 roam_route_changed_ts = 0.0
-                roam_last_ip = _local_route_ipv4() or roam_last_ip
+                cur_net = _local_network_fingerprint(roam_phys_if)
+                roam_last_net = (cur_net[0] or roam_last_net[0], cur_net[1] or roam_last_net[1])
                 roam_last_probe_mono = time.monotonic()
                 roam_last_wall = time.time()
                 pid, master_fd = _spawn_child()
@@ -1499,6 +1704,131 @@ def self_test() -> int:
             assert got_file.exists() and "ROAM_OK_TOKEN" in got_file.read_text(), f"Buffered input lost: {got_file.exists()}"
             assert b"Network is unreachable" not in out_seen, f"Offline SSH stderr leaked into TUI: {out_seen!r}"
             assert b"Connection dropped" not in out_seen and b"mosh: Last contact" not in out_seen
+            assert out_seen.count(ROAM_ANSI_RESET) >= 2, f"Expected ANSI reset before reconnect title & flush: {out_seen!r}"
+        finally:
+            try:
+                os.close(m_fd)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    # 7. Verify SIGKILL (exit 137) triggers transparent reattach with ANSI reset & lossless input buffering
+    with tempfile.TemporaryDirectory() as td_kill:
+        cnt_f = Path(td_kill) / "count.txt"
+        got_f = Path(td_kill) / "got.txt"
+        kill_child = Path(td_kill) / "sigkill_ssh.py"
+        kill_child.write_text(
+            "import os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            f"cf = Path({str(cnt_f)!r})\n"
+            f"gf = Path({str(got_f)!r})\n"
+            "n = int(cf.read_text()) + 1 if cf.exists() else 1\n"
+            "cf.write_text(str(n))\n"
+            "if n == 1:\n"
+            "    sys.stdout.buffer.write(b'\\x1b]0;[VPS \\xc2\\xb7 SG] killtest\\x07')\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    time.sleep(0.06)\n"
+            "    os.kill(os.getpid(), signal.SIGKILL)\n"
+            "sys.stdout.buffer.write(b'\\x1b]0;[VPS \\xc2\\xb7 SG] killtest\\x07')\n"
+            "sys.stdout.buffer.flush()\n"
+            "gf.write_text(sys.stdin.readline().strip())\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        m_fd, s_fd = pty.openpty()
+        proc = subprocess.Popen(
+            [sys.executable, __file__, "--roaming-ssh", "--", sys.executable, str(kill_child)],
+            stdin=s_fd,
+            stdout=s_fd,
+            stderr=s_fd,
+            close_fds=True,
+        )
+        os.close(s_fd)
+        os.set_blocking(m_fd, False)
+        out_k = bytearray()
+        sent_k = False
+        dl_k = time.monotonic() + 8.0
+        try:
+            while time.monotonic() < dl_k:
+                rr, _, _ = select.select([m_fd], [], [], 0.03)
+                if m_fd in rr:
+                    try:
+                        ch = os.read(m_fd, 4096)
+                        if ch:
+                            out_k.extend(ch)
+                    except OSError:
+                        pass
+                if not sent_k and b"[VPS \xc2\xb7 ...]" in out_k:
+                    os.write(m_fd, b"AFTER_SIGKILL_OK\n")
+                    sent_k = True
+                if proc.poll() is not None:
+                    break
+            rc_k = proc.wait(timeout=3.0)
+            assert rc_k == 0, f"Expected exit 0 after SIGKILL reattach, got {rc_k}"
+            assert cnt_f.read_text().strip() == "2", f"Expected 2 child spawns, got {cnt_f.read_text()!r}"
+            assert got_f.exists() and got_f.read_text().strip() == "AFTER_SIGKILL_OK"
+            assert ROAM_ANSI_RESET + b"\x1b]0;[VPS \xc2\xb7 ...]" in out_k, f"Missing ANSI reset before reconnect title: {out_k!r}"
+            assert ROAM_ANSI_RESET + b"\x1b]0;[VPS \xc2\xb7 SG]" in out_k, f"Missing ANSI reset before reattach flush: {out_k!r}"
+        finally:
+            try:
+                os.close(m_fd)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    # 8. Verify coalesced double Ctrl+C (`b"\\x03\\x03"`) during reconnect aborts cleanly with exit 130
+    with tempfile.TemporaryDirectory() as td_cc:
+        cnt_c = Path(td_cc) / "count.txt"
+        cc_child = Path(td_cc) / "drop_ssh.py"
+        cc_child.write_text(
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            f"cf = Path({str(cnt_c)!r})\n"
+            "n = int(cf.read_text()) + 1 if cf.exists() else 1\n"
+            "cf.write_text(str(n))\n"
+            "if n == 1:\n"
+            "    sys.stdout.buffer.write(b'\\x1b]0;[VPS \\xc2\\xb7 SG] cctest\\x07')\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    time.sleep(0.05)\n"
+            "    sys.exit(255)\n"
+            "time.sleep(10.0)\n"
+            "sys.exit(255)\n",
+            encoding="utf-8",
+        )
+        m_fd, s_fd = pty.openpty()
+        proc = subprocess.Popen(
+            [sys.executable, __file__, "--roaming-ssh", "--", sys.executable, str(cc_child)],
+            stdin=s_fd,
+            stdout=s_fd,
+            stderr=s_fd,
+            close_fds=True,
+        )
+        os.close(s_fd)
+        os.set_blocking(m_fd, False)
+        out_c = bytearray()
+        sent_cc = False
+        dl_c = time.monotonic() + 6.0
+        try:
+            while time.monotonic() < dl_c:
+                rr, _, _ = select.select([m_fd], [], [], 0.03)
+                if m_fd in rr:
+                    try:
+                        ch = os.read(m_fd, 4096)
+                        if ch:
+                            out_c.extend(ch)
+                    except OSError:
+                        pass
+                if not sent_cc and b"[VPS \xc2\xb7 ...]" in out_c:
+                    os.write(m_fd, b"\x03\x03")
+                    sent_cc = True
+                if proc.poll() is not None:
+                    break
+            rc_c = proc.wait(timeout=3.0)
+            assert rc_c == 130, f"Expected exit 130 on coalesced Ctrl+C Ctrl+C, got {rc_c}"
         finally:
             try:
                 os.close(m_fd)

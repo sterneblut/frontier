@@ -33,6 +33,7 @@ jobs:
         run: |
           actionlint .github/workflows/*.yml
           shellcheck -S warning \
+            .githooks/pre-commit \
             bin/frontier bin/install.sh \
             iac/*.sh iac/configs/*.sh \
             linux/setup-linux-client.sh \
@@ -41,6 +42,11 @@ jobs:
             mac/bin/cc-push-clip-image mac/bin/cc-push-drop-file \
             vps/bin/pbpaste vps/bin/cc-visual-inspect vps/bin/cc-e2e-audit \
             tests/verify_live_vps.sh
+
+      - name: Compile Linux mosh_nodf interposer
+        run: |
+          gcc -shared -fPIC -Wall -Wextra -Werror -o /tmp/libmosh_nodf.so iac/configs/mosh_nodf.c -ldl
+          rm -f /tmp/libmosh_nodf.so
 
       - name: Validate nftables ruleset & systemd unit syntax
         run: |
@@ -62,9 +68,11 @@ jobs:
 
       - name: Python syntax & unit/security tests
         run: |
-          python3 -m py_compile mac/bin/cc-ssh-dial.py mac/bin/cc-mac-bridge.py mac/bin/cc-cua-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py iac/configs/cc-safe-write.py vps/bin/cc-cua-mcp vps/bin/cc-x11-clip-sync.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py vps/bin/cc-tool-guard.py tests/check_repo_hygiene.py
+          python3 -m py_compile mac/bin/cc-ssh-dial.py mac/bin/cc-mac-bridge.py mac/bin/cc-cua-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py mac/bin/cc-vps-link iac/configs/cc-safe-write.py vps/bin/cc-cua-mcp vps/bin/cc-x11-clip-sync.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py vps/bin/cc-tool-guard.py tests/check_repo_hygiene.py
           python3 mac/bin/cc-ssh-dial.py --self-test
+          python3 mac/bin/cc-pty-wrap.py --self-test
           python3 mac/bin/cc-cua-bridge.py --self-test
+          python3 mac/bin/cc-vps-link --self-test
           python3 vps/bin/cc-x11-clip-sync.py --self-test
           python3 tests/test_hygiene_and_bridge.py
 
@@ -94,3 +102,45 @@ jobs:
 
       - name: Repository hygiene and secret scan
         run: python3 tests/check_repo_hygiene.py
+
+  macos-verify:
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Compile macOS Swift helpers into temporary directory
+        run: |
+          SWIFT_TMP=$(mktemp -d)
+          trap 'rm -rf "$SWIFT_TMP"' EXIT
+          swiftc -O -framework AppKit -framework Foundation -framework Network -framework Carbon -framework CoreImage -framework UserNotifications \
+            mac/app/FrontierApp.swift -o "$SWIFT_TMP/Frontier"
+          swiftc -O -framework AppKit -framework Foundation \
+            mac/app/PasteboardHelper.swift -o "$SWIFT_TMP/cc-pasteboard"
+          swiftc -O -framework AppKit -framework CoreGraphics -framework Foundation \
+            mac/app/IconGen.swift -o "$SWIFT_TMP/icongen"
+
+      - name: Check Bash 3.2 and Zsh syntax + macOS setup dry-run
+        run: |
+          /bin/bash -n \
+            .githooks/pre-commit \
+            bin/frontier \
+            iac/*.sh iac/configs/*.sh \
+            mac/setup-mac.sh mac/app/build-apps.sh mac/shell/init.bash \
+            mac/bin/claude-shim mac/bin/frontier-shell mac/bin/cc-auth-browser mac/bin/cc-smart-paste \
+            mac/bin/cc-push-clip-image mac/bin/cc-push-drop-file \
+            tests/verify_live_vps.sh
+          zsh -n mac/shell/init.zsh
+          TMP_MAC=$(mktemp -d)
+          HOME="$TMP_MAC" bash mac/setup-mac.sh --dry-run 203.0.113.10 DE Europe/Berlin | grep -q "MAC_SETUP_DRY_RUN_OK"
+          rm -rf "$TMP_MAC"
+
+      - name: Run Apple Python 3.9 unit & self-test suites
+        run: |
+          /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py'
+          /usr/bin/python3 mac/bin/cc-ssh-dial.py --self-test
+          /usr/bin/python3 mac/bin/cc-pty-wrap.py --self-test
+          /usr/bin/python3 mac/bin/cc-cua-bridge.py --self-test
+          /usr/bin/python3 mac/bin/cc-vps-link --self-test

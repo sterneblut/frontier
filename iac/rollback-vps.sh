@@ -64,6 +64,10 @@ fi
 PREV_DIR=$(readlink -f /opt/frontier/previous)
 CUR_DIR=$(readlink -f /opt/frontier/current 2>/dev/null || true)
 [[ -d "$PREV_DIR" ]] || { echo "ROLLBACK ERROR: target $PREV_DIR missing" >&2; exit 1; }
+chmod 700 /opt/frontier/releases "$PREV_DIR" 2>/dev/null || true
+install -d -m 750 -o root -g root /var/log/cc-hygiene
+chown root:root /opt/frontier/releases /var/log/cc-hygiene
+chmod 750 /var/log/cc-hygiene
 
 ln -sfnT "$PREV_DIR" /opt/frontier/current
 if [[ -n "$CUR_DIR" && "$CUR_DIR" != "$PREV_DIR" && -d "$CUR_DIR" ]]; then
@@ -84,9 +88,23 @@ fi
 install -m 755 "$PREV_DIR/vps/bin/xdg-open" /usr/local/bin/xdg-open
 ln -sf /usr/local/bin/xdg-open /usr/local/bin/open
 ln -sf /usr/local/bin/xdg-open /usr/local/bin/to-mac
+if [[ -f "$PREV_DIR/iac/configs/mosh_nodf.c" ]] && command -v gcc >/dev/null 2>&1; then
+  install -d -m 755 -o root -g root /usr/local/lib/frontier
+  if gcc -shared -fPIC -O2 -Wall -Wextra "$PREV_DIR/iac/configs/mosh_nodf.c" -o /usr/local/lib/frontier/.libmosh_nodf.so.new -ldl; then
+    chown root:root /usr/local/lib/frontier/.libmosh_nodf.so.new
+    chmod 755 /usr/local/lib/frontier/.libmosh_nodf.so.new
+    mv -Tf /usr/local/lib/frontier/.libmosh_nodf.so.new /usr/local/lib/frontier/libmosh_nodf.so
+  else
+    rm -f /usr/local/lib/frontier/.libmosh_nodf.so.new
+  fi
+elif [[ ! -f "$PREV_DIR/iac/configs/mosh_nodf.c" ]]; then
+  rm -f /usr/local/lib/frontier/libmosh_nodf.so
+fi
 if [[ -f "$PREV_DIR/vps/bin/code" ]]; then
   install -m 755 "$PREV_DIR/vps/bin/code" /usr/local/bin/code
-  ln -sf /usr/local/bin/code /usr/local/bin/cursor
+  for _ide_link in cursor windsurf agy zed; do
+    ln -sf /usr/local/bin/code "/usr/local/bin/$_ide_link"
+  done
 fi
 [[ -f "$PREV_DIR/vps/bin/pbcopy" ]] && install -m 755 "$PREV_DIR/vps/bin/pbcopy" /usr/local/bin/pbcopy
 [[ -f "$PREV_DIR/vps/bin/pbpaste" ]] && install -m 755 "$PREV_DIR/vps/bin/pbpaste" /usr/local/bin/pbpaste
@@ -293,8 +311,41 @@ systemctl daemon-reload
 systemctl reenable cc-ipv6-lock.service >/dev/null 2>&1 || true
 systemctl restart cc-ipv6-lock.service
 
+if [[ -f "$PREV_DIR/iac/configs/frontier-tmpfiles.conf" ]]; then
+  sudo -u claude -H bash -lc '
+set -euo pipefail
+mkdir -p "$HOME/.config/user-tmpfiles.d"
+cat > "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
+chmod 644 "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
+' < "$PREV_DIR/iac/configs/frontier-tmpfiles.conf"
+  sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now systemd-tmpfiles-clean.timer 2>/dev/null || true
+fi
+install -d -m 755 -o root -g root /etc/tmpfiles.d /etc/logrotate.d
+cat > /etc/tmpfiles.d/frontier-vps-tmp.conf <<'TMPEOF'
+# Frontier VPS temporary artifact retention (3d cleanup)
+e /tmp/cc-* - - - 3d
+e /tmp/lo-profile.* - - - 3d
+e /tmp/playwright* - - - 3d
+e /tmp/.org.chromium.* - - - 3d
+TMPEOF
+chmod 644 /etc/tmpfiles.d/frontier-vps-tmp.conf
+cat > /etc/logrotate.d/cc-hygiene <<'LREOF'
+/var/log/cc-hygiene/events.jsonl {
+    weekly
+    size 5M
+    rotate 4
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    create 0640 root root
+}
+LREOF
+chmod 644 /etc/logrotate.d/cc-hygiene
+
 if [[ -f "$PREV_DIR/iac/configs/nftables.conf" ]] && nft -c -f "$PREV_DIR/iac/configs/nftables.conf" >/dev/null 2>&1; then
-  install -m 644 "$PREV_DIR/iac/configs/nftables.conf" /etc/nftables.conf
+  install -m 600 -o root -g root "$PREV_DIR/iac/configs/nftables.conf" /etc/nftables.conf
   nft -f /etc/nftables.conf
 fi
 if [[ -f "$PREV_DIR/iac/configs/sshd-00-frontier.conf" ]]; then
@@ -321,10 +372,10 @@ txt = (
 )
 open(dst, "w", encoding="utf-8").write(txt)
 PY
-  install -m 644 "$STAGE_DIR/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
+  install -m 600 -o root -g root "$STAGE_DIR/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
   if ! sshd -t; then
     if [[ -f "$STAGE_DIR/00-frontier.conf.prev" ]]; then
-      cp -a "$STAGE_DIR/00-frontier.conf.prev" /etc/ssh/sshd_config.d/00-frontier.conf
+      install -m 600 -o root -g root "$STAGE_DIR/00-frontier.conf.prev" /etc/ssh/sshd_config.d/00-frontier.conf
     else
       rm -f /etc/ssh/sshd_config.d/00-frontier.conf
     fi
@@ -433,6 +484,8 @@ try:
                 preserved["skipAutoPermissionPrompt"] = old["skipAutoPermissionPrompt"]
             if isinstance(old.get("autoContinueAtUsageLimit"), bool):
                 preserved["autoContinueAtUsageLimit"] = old["autoContinueAtUsageLimit"]
+            if isinstance(old.get("hooks"), dict):
+                preserved["hooks"] = old["hooks"]
 except Exception:
     pass
 
@@ -453,6 +506,28 @@ if "skipAutoPermissionPrompt" in preserved:
     d["skipAutoPermissionPrompt"] = preserved["skipAutoPermissionPrompt"]
 if "autoContinueAtUsageLimit" in preserved:
     d["autoContinueAtUsageLimit"] = preserved["autoContinueAtUsageLimit"]
+if isinstance(d.get("hooks"), dict) and isinstance(preserved.get("hooks"), dict):
+    merged_hooks = dict(preserved["hooks"])
+    for ev, groups in d["hooks"].items():
+        if ev not in merged_hooks or not isinstance(merged_hooks[ev], list):
+            merged_hooks[ev] = groups
+        else:
+            existing_cmds = {
+                str((h or {}).get("command") or "")
+                for grp in merged_hooks[ev]
+                if isinstance(grp, dict)
+                for h in (grp.get("hooks") or [])
+                if isinstance(h, dict)
+            }
+            for grp in groups if isinstance(groups, list) else []:
+                if not isinstance(grp, dict):
+                    continue
+                grp_cmds = [str((h or {}).get("command") or "") for h in (grp.get("hooks") or []) if isinstance(h, dict)]
+                if not all(c in existing_cmds for c in grp_cmds if c):
+                    merged_hooks[ev].append(grp)
+    d["hooks"] = merged_hooks
+elif isinstance(preserved.get("hooks"), dict):
+    d["hooks"] = preserved["hooks"]
 
 open(dst_p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY

@@ -8,6 +8,21 @@ TARGET_ENV="$HOME/.frontier/target.env"
 # shellcheck disable=SC1090
 [[ -r "$TARGET_ENV" ]] && source "$TARGET_ENV"
 
+TMP_MUX=""
+TMP_BACKUP_DIR=""
+cleanup_verify() {
+  local rc=$?
+  if [[ -n "$TMP_MUX" ]]; then
+    ssh -S "$TMP_MUX" -O exit frontier-vps 2>/dev/null || true
+    rm -f "$TMP_MUX" 2>/dev/null || true
+  fi
+  if [[ -n "$TMP_BACKUP_DIR" ]]; then
+    rm -rf "$TMP_BACKUP_DIR" 2>/dev/null || true
+  fi
+  return "$rc"
+}
+trap cleanup_verify EXIT
+
 echo "================================================================="
 echo "1. HYGIENE, PRIVILEGE SEPARATION, METADATA BLOCK & FAIL-CLOSED"
 echo "================================================================="
@@ -253,9 +268,11 @@ PY
 import json, os
 mcfg = json.load(open("/etc/claude-code/managed-settings.json", encoding="utf-8"))
 assert os.stat("/etc/claude-code/managed-settings.json").st_uid == 0
-assert "hooks" in mcfg and "UserPromptSubmit" in mcfg["hooks"] and "PreToolUse" in mcfg["hooks"]
+assert "hooks" in mcfg and "UserPromptSubmit" in mcfg["hooks"] and "PreToolUse" in mcfg["hooks"] and "Notification" in mcfg["hooks"]
 ucfg = json.load(open("/home/claude/.claude/settings.json", encoding="utf-8"))
-assert "hooks" not in ucfg, "User settings.json must not duplicate managed-settings hooks"
+u_hooks_txt = json.dumps(ucfg.get("hooks") or {})
+for managed_cmd in ("/usr/local/bin/cc-prompt-guard.py", "/usr/local/bin/cc-tool-guard.py", "/usr/local/bin/cc-notify --from-hook"):
+    assert managed_cmd not in u_hooks_txt, f"User settings.json must not duplicate managed hook {managed_cmd}"
 print("MANAGED_SETTINGS_HOOKS_PERSIST_OK")
 PY
 
@@ -287,7 +304,8 @@ ssh -S "$TMP_MUX" -O exit frontier-vps 2>/dev/null || true
 rm -f "$TMP_MUX" 2>/dev/null || true
 echo "CHAOS_MUX_HEAL_OK"
 
-"$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/iac/backup-logs.sh" frontier-vps
+TMP_BACKUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frontier-verify-backup.XXXXXX")"
+"$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/iac/backup-logs.sh" --out "$TMP_BACKUP_DIR/probe.tar.gz.age" frontier-vps
 echo "BACKUP_DECRYPT_VERIFY_OK"
 
 echo "ALL_LIVE_VERIFICATION_CHECKS_PASSED"

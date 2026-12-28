@@ -91,8 +91,8 @@ if [[ "${1:-}" == "--auto-shell" ]] || [[ $# -eq 0 && "${FRONTIER_AUTO_SHELL:-0}
   _early_ip=""
   _early_wrap="1"
   if [[ -r "$HOME/.frontier/target.env" ]]; then
-    _early_ip=$(awk -F= '/^CC_EXPECTED_IPV4=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print v; exit}' "$HOME/.frontier/target.env" 2>/dev/null || true)
-    _early_wrap=$(awk -F= '/^FRONTIER_WRAP_CLAUDE=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print tolower(v); exit}' "$HOME/.frontier/target.env" 2>/dev/null || true)
+    _early_ip=$(awk '/^CC_EXPECTED_IPV4=/{sub(/^[^=]*=/, ""); gsub(/["'\''[:space:]]/, ""); v=$0} END{print v}' "$HOME/.frontier/target.env" 2>/dev/null || true)
+    _early_wrap=$(awk '/^FRONTIER_WRAP_CLAUDE=/{sub(/^[^=]*=/, ""); gsub(/["'\''[:space:]]/, ""); w=tolower($0)} END{print w}' "$HOME/.frontier/target.env" 2>/dev/null || true)
     [[ -z "$_early_wrap" ]] && _early_wrap="1"
   fi
   unset FRONTIER_AUTO_SHELL
@@ -164,14 +164,19 @@ is_protected_port() {
 }
 
 resolve_project_context() {
-  python3 - "$PWD" "${EXPLICIT_PROJECT:-}" "$HOME" "${EXPLICIT_DIR:-}" <<'PY'
-import hashlib, os, posixpath, re, shlex, sys, unicodedata
-raw_cwd, explicit_proj, home_s, explicit_dir = (
+  local no_mkdir="${1:-0}"
+  python3 - "$PWD" "${EXPLICIT_PROJECT:-}" "$HOME" "${EXPLICIT_DIR:-}" "$no_mkdir" <<'PY'
+import hashlib, os, posixpath, re, shlex, subprocess, sys, unicodedata
+from pathlib import Path
+
+raw_cwd, explicit_proj, home_s, explicit_dir, no_mkdir_s = (
     sys.argv[1],
     sys.argv[2].strip(),
     os.path.realpath(sys.argv[3]),
     sys.argv[4].strip(),
+    sys.argv[5].strip(),
 )
+no_mkdir = (no_mkdir_s == "1")
 
 CYR_MAP = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
@@ -185,6 +190,10 @@ CYR_MAP = {
 OS_CONTAINERS = {
     "desktop", "downloads", "documents", "library", "applications",
     "public", "movies", "music", "pictures", "tmp", "private",
+}
+FORBIDDEN_SEGMENTS = {
+    ".ssh", ".gnupg", ".aws", ".kube", ".claude", ".architect", ".frontier",
+    ".codex", "Keychains", ".netrc", ".docker",
 }
 
 def translit(s: str) -> str:
@@ -211,6 +220,46 @@ def clean_slug(s: str) -> str:
         return res
     return "proj-" + hashlib.sha1(s.encode("utf-8")).hexdigest()[:8]
 
+def is_container_dir(d: str) -> bool:
+    b = os.path.basename(d)
+    return (
+        d in (home_s, "/", "/tmp", "/private/tmp", "/Users", "/System", "/Library", "/Applications", "/etc", "/var", "/private")
+        or any(d.startswith(p + "/") for p in ("/System", "/Library", "/etc", "/private/etc"))
+        or (os.path.dirname(d) == home_s and b.lower() in OS_CONTAINERS)
+    )
+
+def is_safe_uploadable_dir(d: str) -> bool:
+    if is_container_dir(d) or not os.path.isdir(d):
+        return False
+    try:
+        rel_parts = Path(d).relative_to(Path(home_s)).parts
+    except ValueError:
+        rel_parts = Path(d).parts[1:]
+    if not rel_parts:
+        return False
+    if d.startswith(home_s + "/") and rel_parts[0] in ("Library", "Applications"):
+        return False
+    if any(seg in FORBIDDEN_SEGMENTS or seg.startswith(".") for seg in rel_parts):
+        return False
+    if any(seg.lower().endswith((".app", ".pkg", ".bundle", ".keychain", ".keychain-db")) for seg in rel_parts):
+        return False
+    try:
+        with os.scandir(d) as it:
+            for entry in it:
+                if entry.name != ".DS_Store":
+                    return True
+    except OSError:
+        return False
+    return False
+
+def emit(sess: str, cd_cmd: str, slug: str = "", upload_src: str = "", rel_sub: str = "", has_files: str = "0") -> None:
+    print(sess)
+    print(cd_cmd)
+    print(slug)
+    print(upload_src)
+    print(rel_sub)
+    print(has_files)
+
 if explicit_dir:
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in explicit_dir):
         sys.stderr.write("Invalid control characters in --dir path\n")
@@ -236,8 +285,7 @@ if explicit_dir:
             sess = clean_slug(posixpath.basename(norm))
             nq = shlex.quote(norm)
             cd_cmd = f"{{ cd -- {nq} 2>/dev/null || {{ mkdir -p /home/claude/projects/workspace && cd /home/claude/projects/workspace; }}; }}"
-        print(sess)
-        print(cd_cmd)
+        emit(sess, cd_cmd)
         sys.exit(0)
     # Bare project name or relative subpath -> check /home/claude/projects/<rel>, /home/claude/<rel>, else create under projects/
     rel_norm = posixpath.normpath(raw_d).lstrip("/")
@@ -248,33 +296,62 @@ if explicit_dir:
     p1 = shlex.quote(f"/home/claude/projects/{rel_norm}")
     p2 = shlex.quote(f"/home/claude/{rel_norm}")
     cd_cmd = f"{{ cd -- {p1} 2>/dev/null || cd -- {p2} 2>/dev/null || {{ mkdir -p -- {p1} && cd -- {p1}; }}; }}"
-    print(sess)
-    print(cd_cmd)
+    emit(sess, cd_cmd)
     sys.exit(0)
 
 if explicit_proj:
     slug = clean_slug(explicit_proj)
     p1 = shlex.quote(f"/home/claude/projects/{slug}")
     p2 = shlex.quote(f"/home/claude/{slug}")
-    print(slug)
-    print(f"{{ cd -- {p1} 2>/dev/null || cd -- {p2} 2>/dev/null || {{ mkdir -p -- {p1} && cd -- {p1}; }}; }}")
+    emit(slug, f"{{ cd -- {p1} 2>/dev/null || cd -- {p2} 2>/dev/null || {{ mkdir -p -- {p1} && cd -- {p1}; }}; }}")
     sys.exit(0)
 
 cwd = os.path.realpath(raw_cwd)
-base = os.path.basename(cwd)
-is_container = (
-    cwd in (home_s, "/", "/tmp", "/private/tmp", "/Users")
-    or (os.path.dirname(cwd) == home_s and base.lower() in OS_CONTAINERS)
-)
-if is_container:
-    print("workspace")
-    print("{ mkdir -p /home/claude/projects/workspace && cd /home/claude/projects/workspace; }")
+if is_container_dir(cwd):
+    emit("workspace", "{ mkdir -p /home/claude/projects/workspace && cd /home/claude/projects/workspace; }")
+    sys.exit(0)
+
+git_root = ""
+try:
+    gr = subprocess.run(
+        ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=0.5,
+    )
+    if gr.returncode == 0:
+        cand_root = os.path.realpath(gr.stdout.strip())
+        if cand_root and os.path.isdir(cand_root) and not is_container_dir(cand_root):
+            git_root = cand_root
+except Exception:
+    git_root = ""
+
+rel_sub = ""
+if git_root:
+    slug = clean_slug(os.path.basename(git_root))
+    upload_src = git_root
+    rel_raw = os.path.relpath(cwd, git_root)
+    if rel_raw != ".":
+        rel_posix = posixpath.normpath(rel_raw.replace(os.sep, "/")).lstrip("/")
+        if (
+            rel_posix
+            and rel_posix not in (".", "..")
+            and not rel_posix.startswith("../")
+            and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel_posix)
+        ):
+            rel_sub = rel_posix
 else:
-    slug = clean_slug(base)
-    p1 = shlex.quote(f"/home/claude/projects/{slug}")
-    p2 = shlex.quote(f"/home/claude/{slug}")
-    print(slug)
-    print(f"{{ cd -- {p1} 2>/dev/null || cd -- {p2} 2>/dev/null || {{ mkdir -p -- {p1} && cd -- {p1}; }}; }}")
+    slug = clean_slug(os.path.basename(cwd))
+    upload_src = cwd
+
+target_rel = f"{slug}/{rel_sub}" if rel_sub else slug
+p1 = shlex.quote(f"/home/claude/projects/{target_rel}")
+p2 = shlex.quote(f"/home/claude/{target_rel}")
+if no_mkdir:
+    cd_cmd = f"{{ cd -- {p1} 2>/dev/null || cd -- {p2} 2>/dev/null || {{ mkdir -p /home/claude/projects/workspace && cd /home/claude/projects/workspace; }}; }}"
+else:
+    cd_cmd = f"{{ cd -- {p1} 2>/dev/null || cd -- {p2} 2>/dev/null || {{ mkdir -p -- {p1} && cd -- {p1}; }}; }}"
+
+has_files = "1" if is_safe_uploadable_dir(upload_src) else "0"
+emit(slug, cd_cmd, slug, upload_src, rel_sub, has_files)
 PY
 }
 
@@ -660,7 +737,8 @@ printf "%s\n" "$ENTRY"
 }
 
 evict_dead_mux() {
-  python3 - "$SSH_ALIAS" <<'PY' 2>/dev/null || true
+  local target_alias="${1:-$SSH_ALIAS}"
+  python3 - "$target_alias" <<'PY' 2>/dev/null || true
 from __future__ import annotations
 import fcntl, os, subprocess, sys, time
 from pathlib import Path
@@ -822,7 +900,10 @@ mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
     tmux set-option -t frontier-login -q @frontier_login_run {shlex.quote(run_id)} 2>/dev/null || true
   fi
 )
-printf '\\033]0;[VPS · {safe_loc}] login\\007'
+tmux set-option -g @frontier_loc {shlex.quote(safe_loc)} 2>/dev/null || true
+tmux set-option -g set-titles on 2>/dev/null || true
+tmux set-option -g set-titles-string '[VPS · #{{@frontier_loc}}] #S' 2>/dev/null || true
+tmux set-hook -g client-attached 'refresh-client -S' 2>/dev/null || true
 tmux attach-session -d -t '=frontier-login' || true
 """
 
@@ -1263,7 +1344,7 @@ HELP
     [[ -r "$WATCHER_PY" ]] || WATCHER_PY="$HOME/.local/bin/cc-port-watcher.py"
     [[ -r "$WATCHER_PY" ]] || WATCHER_PY="$SCRIPT_DIR/cc-port-watcher.py"
     python3 - "$SSH_ALIAS" "$SOCKS_PORT" "$UPSTREAM_SOCKS_PORT" "$FORCE" "$NO_RESTART_WATCHER" "$WATCHER_PY" <<'PY'
-import fcntl, glob, os, platform, shutil, socket, subprocess, sys
+import fcntl, glob, os, platform, shutil, socket, subprocess, sys, time
 from pathlib import Path
 
 alias, socks_s, up_s, force_s, no_watcher_s, watcher_py = sys.argv[1:7]
@@ -1276,16 +1357,16 @@ fdir = home / ".frontier"
 fdir.mkdir(mode=0o700, parents=True, exist_ok=True)
 lock_path = fdir / "reconnect.lock"
 
-def check_cm() -> bool:
+def check_cm(target_alias: str = alias) -> bool:
     try:
         r = subprocess.run(
-            ["ssh", "-O", "check", alias],
+            ["ssh", "-O", "check", target_alias],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0,
         )
         if r.returncode != 0:
             return False
         r2 = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, "true"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", target_alias, "true"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8.0,
         )
         return r2.returncode == 0
@@ -1305,6 +1386,45 @@ def run_quiet(cmd: list[str], timeout: float = 8.0) -> None:
     except Exception:
         pass
 
+def evict_control_path_for(target_alias: str) -> None:
+    run_quiet(["ssh", "-O", "exit", target_alias], timeout=2.0)
+    try:
+        g_out = subprocess.check_output(
+            ["ssh", "-G", target_alias], text=True, stderr=subprocess.DEVNULL, timeout=2.0
+        )
+        for ln in g_out.splitlines():
+            parts = ln.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "controlpath":
+                raw = parts[1].strip()
+                if raw and raw.lower() != "none":
+                    cm_p = Path(os.path.expanduser(raw))
+                    if cm_p.exists() or cm_p.is_symlink():
+                        cm_p.unlink()
+                break
+    except Exception:
+        pass
+
+def evict_stale_tty_mux(force_evict: bool) -> None:
+    tty_socks = glob.glob(str(fdir / "cm-tty-*"))
+    if not force_evict and not tty_socks:
+        return
+    if not force_evict:
+        try:
+            chk = subprocess.run(
+                ["ssh", "-n", "-O", "check", "frontier-vps-tty"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0,
+            )
+            if chk.returncode == 0:
+                return
+        except Exception:
+            pass
+    evict_control_path_for("frontier-vps-tty")
+    for p in glob.glob(str(fdir / "cm-tty-*")):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
 lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
 try:
     os.fchmod(lock_fd, 0o600)
@@ -1316,6 +1436,7 @@ try:
         (fdir / "mosh-udp-blocked.ts").unlink()
     except OSError:
         pass
+    evict_stale_tty_mux(force)
     cm_ok = False if force else check_cm()
     bridge_socks_ok = False if force else check_port(socks_port)
     up_socks_ok = False if force else check_port(up_port)
@@ -1331,29 +1452,14 @@ try:
         sys.exit(0)
 
     if force or not cm_ok:
-        run_quiet(["ssh", "-O", "exit", alias], timeout=2.0)
+        evict_control_path_for(alias)
+        evict_stale_tty_mux(True)
         if force:
-            for p in glob.glob(str(fdir / "cm-*")):
+            for p in set(glob.glob(str(fdir / "cm-*")) + glob.glob(str(fdir / "cm-tty-*"))):
                 try:
                     os.unlink(p)
                 except OSError:
                     pass
-        else:
-            try:
-                g_out = subprocess.check_output(
-                    ["ssh", "-G", alias], text=True, stderr=subprocess.DEVNULL, timeout=2.0
-                )
-                for ln in g_out.splitlines():
-                    parts = ln.split(None, 1)
-                    if len(parts) == 2 and parts[0].lower() == "controlpath":
-                        raw = parts[1].strip()
-                        if raw and raw.lower() != "none":
-                            cm_p = Path(os.path.expanduser(raw))
-                            if cm_p.exists() or cm_p.is_symlink():
-                                cm_p.unlink()
-                        break
-            except Exception:
-                pass
         try:
             (fdir / "mirrored-ports.json").unlink()
         except OSError:
@@ -1650,33 +1756,71 @@ if [[ -n "$IMPORT_MAC_DIR" ]]; then
   EXPLICIT_DIR="$IMPORT_RESOLVED_REMOTE_DIR"
 fi
 
-CTX="$(resolve_project_context)"
-AUTO_SESSION="$(printf '%s\n' "$CTX" | sed -n '1p')"
-CD_CMD="$(printf '%s\n' "$CTX" | sed -n '2p')"
-
 QUOTED_CLAUDE_ARGS=""
+NON_INTERACTIVE=0
+ONE_SHOT_SUBCMD=0
+CLAUDE_CONTINUE_ONLY=0
 if (( CLAUDE_PASSTHROUGH == 1 )); then
-  NON_INTERACTIVE=0
-  ONE_SHOT_SUBCMD=0
   if [[ ! -t 0 || ! -t 1 ]]; then
     NON_INTERACTIVE=1
   fi
   ARG_COUNT=${#CLAUDE_ARGS[@]}
   if (( ARG_COUNT > 0 )); then
     QUOTED_CLAUDE_ARGS="$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' "${CLAUDE_ARGS[@]}")"
-    case "${CLAUDE_ARGS[0]}" in
-      auth|mcp|plugin|plugins|agents|doctor|logs|stop|kill|rm|update|upgrade|setup-token|install|uninstall|attach|remote-control|auto-mode|purge|ultrareview|import|gateway|respawn)
+    _past_dd=0
+    _first_pos=""
+    _saw_continue=0
+    _only_continue=1
+    _skip_next_val=0
+    for a in "${CLAUDE_ARGS[@]}"; do
+      if (( _past_dd == 0 )); then
+        if [[ "$a" == "--" ]]; then
+          _past_dd=1
+          _only_continue=0
+          continue
+        fi
+        if (( _skip_next_val == 1 )); then
+          _skip_next_val=0
+          _only_continue=0
+          continue
+        fi
+        case "$a" in
+          -p|--print|-v|--version|-h|--help|--bg|--background|--json)
+            NON_INTERACTIVE=1
+            _only_continue=0
+            ;;
+          -c|--continue)
+            _saw_continue=1
+            ;;
+          --model|--effort|--permission-mode|--output-format|--input-format|--mcp-config|--add-dir|--allowedTools|--disallowedTools|--append-system-prompt|--system-prompt|--resume|-r|--session-id|--settings|--fallback-model|--max-turns|--max-budget-usd|--agent|--agents)
+            _skip_next_val=1
+            _only_continue=0
+            ;;
+          -*)
+            _only_continue=0
+            ;;
+          *)
+            _only_continue=0
+            if [[ -z "$_first_pos" ]]; then
+              _first_pos="$a"
+            fi
+            ;;
+        esac
+      else
+        _only_continue=0
+        if [[ -z "$_first_pos" ]]; then
+          _first_pos="$a"
+        fi
+      fi
+    done
+    case "$_first_pos" in
+      auth|mcp|plugin|plugins|agents|doctor|logs|stop|kill|rm|update|upgrade|setup-token|install|uninstall|auto-mode|purge|ultrareview|import|gateway|respawn)
         ONE_SHOT_SUBCMD=1
         ;;
     esac
-    for a in "${CLAUDE_ARGS[@]}"; do
-      case "$a" in
-        -p|--print|-v|--version|-h|--help|--bg|--background|--json)
-          NON_INTERACTIVE=1
-          break
-          ;;
-      esac
-    done
+    if (( _saw_continue == 1 && _only_continue == 1 )); then
+      CLAUDE_CONTINUE_ONLY=1
+    fi
   fi
 
   # Transparent root-isolated upgrade when user runs `claude update` or `claude upgrade`
@@ -1704,7 +1848,21 @@ if (( CLAUDE_PASSTHROUGH == 1 )); then
     run_clean_logout
     exit $?
   fi
+fi
 
+NO_MKDIR_FLAG=0
+if (( CLAUDE_PASSTHROUGH == 1 && NON_INTERACTIVE == 1 )); then
+  NO_MKDIR_FLAG=1
+fi
+CTX="$(resolve_project_context "$NO_MKDIR_FLAG")"
+AUTO_SESSION="$(printf '%s\n' "$CTX" | sed -n '1p')"
+CD_CMD="$(printf '%s\n' "$CTX" | sed -n '2p')"
+CTX_SLUG="$(printf '%s\n' "$CTX" | sed -n '3p')"
+CTX_UPLOAD_SRC="$(printf '%s\n' "$CTX" | sed -n '4p')"
+CTX_REL_SUBDIR="$(printf '%s\n' "$CTX" | sed -n '5p')"
+CTX_HAS_LOCAL_FILES="$(printf '%s\n' "$CTX" | sed -n '6p')"
+
+if (( CLAUDE_PASSTHROUGH == 1 )); then
   # Non-interactive pipes (-p, --version, stdin pipes) & management subcommands (auth, doctor, mcp)
   # run directly over SSH; interactive TUI launches (claude, claude -c, claude -r, claude "<prompt>")
   # fall through into persistent tmux so lid-close, Wi-Fi switches, screenshots & file drops all work natively.
@@ -1712,6 +1870,12 @@ if (( CLAUDE_PASSTHROUGH == 1 )); then
     REMOTE_EXEC="${CD_CMD}; export COLORTERM=truecolor BROWSER=/usr/local/bin/xdg-open; exec /usr/local/bin/claude${QUOTED_CLAUDE_ARGS:+ ${QUOTED_CLAUDE_ARGS}}"
     set +e
     if (( NON_INTERACTIVE == 1 )); then
+      # Evict dead ControlMaster before invoking ssh with piped stdin so piped bytes are never lost
+      if [[ ! -t 0 ]]; then
+        if ! ssh -n -O check "$SSH_ALIAS" </dev/null >/dev/null 2>&1; then
+          evict_dead_mux
+        fi
+      fi
       # Prevent interactive `claude -p "..."` from hanging waiting for TTY stdin EOF while preserving piped stdin
       SSH_STDIN_OPT=()
       [[ -t 0 ]] && SSH_STDIN_OPT=(-n)
@@ -1741,6 +1905,46 @@ if (( CLAUDE_PASSTHROUGH == 1 )); then
       exit 77
     fi
     exit "$RC"
+  fi
+
+  # Interactive empty-folder guard: if local project folder has files and does not exist on VPS yet,
+  # ask before silently opening an empty remote directory.
+  if [[ -t 0 && -t 1 && "${FRONTIER_NO_UPLOAD_PROMPT:-0}" != "1" && -z "$EXPLICIT_DIR" && -z "$EXPLICIT_PROJECT" && -z "$IMPORT_MAC_DIR" && "$CTX_HAS_LOCAL_FILES" == "1" && -n "$CTX_SLUG" && -n "$CTX_UPLOAD_SRC" ]]; then
+    _slug_q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$CTX_SLUG")"
+    _exists_rc=0
+    set +e
+    ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" \
+      "test -d /home/claude/projects/${_slug_q} || test -d /home/claude/${_slug_q}" >/dev/null 2>&1
+    _exists_rc=$?
+    set -e
+    if (( _exists_rc == 1 )); then
+      printf '\nFolder /home/claude/projects/%s does not exist on server yet:\n' "$CTX_SLUG" >&2
+      printf '  1) Copy this folder to /home/claude/projects/%s and open (default)\n' "$CTX_SLUG" >&2
+      printf '  2) Open empty folder on server\n' >&2
+      printf '  q) Cancel\n' >&2
+      printf 'Choice [1/2/q]: ' >&2
+      _uf_ans=""
+      read -r _uf_ans || _uf_ans="q"
+      case "$_uf_ans" in
+        ""|1)
+          IMPORT_RESOLVED_REMOTE_DIR=""
+          import_mac_dir_to_server "$CTX_UPLOAD_SRC" || exit $?
+          if [[ -n "$CTX_REL_SUBDIR" ]]; then
+            EXPLICIT_DIR="${IMPORT_RESOLVED_REMOTE_DIR}/${CTX_REL_SUBDIR}"
+          else
+            EXPLICIT_DIR="$IMPORT_RESOLVED_REMOTE_DIR"
+          fi
+          CTX="$(resolve_project_context 0)"
+          AUTO_SESSION="$(printf '%s\n' "$CTX" | sed -n '1p')"
+          CD_CMD="$(printf '%s\n' "$CTX" | sed -n '2p')"
+          ;;
+        2)
+          ;;
+        *)
+          exit 0
+          ;;
+      esac
+    fi
   fi
 fi
 
@@ -1828,24 +2032,43 @@ else
 fi
 
 FORCE_FRESH_SLOT=0
-if (( FORCE_NEW_SESSION == 1 )) || [[ -z "$EXPLICIT_SESSION" && -n "$QUOTED_CLAUDE_ARGS" ]]; then
+if (( FORCE_NEW_SESSION == 1 )); then
+  FORCE_FRESH_SLOT=1
+elif [[ -z "$EXPLICIT_SESSION" && -n "$QUOTED_CLAUDE_ARGS" ]] && (( CLAUDE_CONTINUE_ONLY == 0 )); then
   FORCE_FRESH_SLOT=1
 fi
 EXPLICIT_FLAG=0
 [[ -n "$EXPLICIT_SESSION" ]] && EXPLICIT_FLAG=1
 
-FRONTIER_CLIENT_ID="$(ensure_client_id)"
-_mosh_state_out="$(collect_client_mosh_state)"
-LIVE_CLIENT_MOSH_SPIDS="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="LIVE"{print $2; exit}')"
-DEAD_CLIENT_MOSH_SPIDS="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="DEAD"{print $2; exit}')"
-DEAD_CLIENT_MOSH_FILES="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="FILES"{sub(/^FILES=/,""); print; exit}')"
-CLIENT_STATE_TS="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="TS"{print $2; exit}')"
-[[ "$CLIENT_STATE_TS" =~ ^[0-9]+$ ]] || CLIENT_STATE_TS="0"
+_has_mosh_tombstones=0
+if [[ -d "$CLIENT_LEASE_DIR" ]]; then
+  for _mf in "$CLIENT_LEASE_DIR"/*.mosh; do
+    if [[ -e "$_mf" ]]; then
+      _has_mosh_tombstones=1
+      break
+    fi
+  done
+fi
+if [[ "$MODE" == "mosh" || $_has_mosh_tombstones -eq 1 ]]; then
+  FRONTIER_CLIENT_ID="$(ensure_client_id)"
+  _mosh_state_out="$(collect_client_mosh_state)"
+  LIVE_CLIENT_MOSH_SPIDS="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="LIVE"{print $2; exit}')"
+  DEAD_CLIENT_MOSH_SPIDS="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="DEAD"{print $2; exit}')"
+  DEAD_CLIENT_MOSH_FILES="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="FILES"{sub(/^FILES=/,""); print; exit}')"
+  CLIENT_STATE_TS="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="TS"{print $2; exit}')"
+  [[ "$CLIENT_STATE_TS" =~ ^[0-9]+$ ]] || CLIENT_STATE_TS="0"
+else
+  FRONTIER_CLIENT_ID=""
+  LIVE_CLIENT_MOSH_SPIDS=""
+  DEAD_CLIENT_MOSH_SPIDS=""
+  DEAD_CLIENT_MOSH_FILES=""
+  CLIENT_STATE_TS="0"
+fi
 
-REMOTE_SESSION_CMD="$(python3 - "$CD_CMD" "$SESSION" "$EXPLICIT_FLAG" "$FORCE_FRESH_SLOT" "$CLIENT_TAB_TOKEN" "$SAFE_CF_LOC" "$TMUX_INNER" "$WANT_MODE" "$REAP_WIZARD_SESSIONS_SH" "$FRONTIER_CLIENT_ID" "$LIVE_CLIENT_MOSH_SPIDS" "$DEAD_CLIENT_MOSH_SPIDS" "$CLIENT_STATE_TS" <<'PY'
+REMOTE_SESSION_CMD="$(python3 - "$CD_CMD" "$SESSION" "$EXPLICIT_FLAG" "$FORCE_FRESH_SLOT" "$CLIENT_TAB_TOKEN" "$SAFE_CF_LOC" "$TMUX_INNER" "$WANT_MODE" "$REAP_WIZARD_SESSIONS_SH" "$FRONTIER_CLIENT_ID" "$LIVE_CLIENT_MOSH_SPIDS" "$DEAD_CLIENT_MOSH_SPIDS" "$CLIENT_STATE_TS" "$MODE" <<'PY'
 import shlex, sys
 
-cd_cmd, base_sess, explicit_flag, fresh_flag, tab_token, cf_loc, tmux_inner, want_mode, reap_sh, client_id, live_spids_csv, dead_spids_csv, client_start_ts = sys.argv[1:14]
+cd_cmd, base_sess, explicit_flag, fresh_flag, tab_token, cf_loc, tmux_inner, want_mode, reap_sh, client_id, live_spids_csv, dead_spids_csv, client_start_ts, transport_mode = sys.argv[1:15]
 reap_mosh_py = r'''
 import glob, os, sys, time
 
@@ -2016,6 +2239,13 @@ for name in candidates:
 print(base)
 '''.strip()
 
+run_reap_mosh = (transport_mode == "mosh" or bool(live_spids_csv) or bool(dead_spids_csv))
+reap_mosh_line = (
+    f'  /usr/bin/python3 -I -c {shlex.quote(reap_mosh_py)} "$RDIR" {shlex.quote(client_id)} {shlex.quote(live_spids_csv)} {shlex.quote(dead_spids_csv)} {shlex.quote(client_start_ts)} 2>/dev/null || true'
+    if run_reap_mosh
+    else "  :"
+)
+
 script = f"""export COLORTERM=truecolor
 _ORIG_UMASK="$(umask)"
 umask 077
@@ -2025,15 +2255,27 @@ mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
 TAB_FILE="$RDIR/frontier-tab-{tab_token}"
 TABRC_FILE="$RDIR/frontier-tabrc-{tab_token}"
 LOCK_FILE="$RDIR/frontier-tmux.lock"
-find "$RDIR" -maxdepth 1 -name 'frontier-tab-*' -mtime +7 -delete 2>/dev/null || true
-find "$RDIR" -maxdepth 1 -name 'frontier-tabrc-*' -mtime +1 -delete 2>/dev/null || true
-find "$RDIR" -maxdepth 1 -name 'frontier-entry-*.sh' -mtime +3 -delete 2>/dev/null || true
-find "$RDIR" -maxdepth 1 -name 'frontier-tty-*.tabref' -mtime +3 -delete 2>/dev/null || true
-find "$RDIR" -maxdepth 1 -name 'frontier-rc-*' -mtime +1 -delete 2>/dev/null || true
-find "$RDIR" -maxdepth 1 -name 'frontier-claim-*' -mmin +5 -delete 2>/dev/null || true
+GC_STAMP="$RDIR/.frontier-gc.stamp"
+_gc_now="$(date +%s)"
+_gc_last=0
+[ -r "$GC_STAMP" ] && read -r _gc_last < "$GC_STAMP" 2>/dev/null || true
+case "$_gc_last" in ''|*[!0-9]*) _gc_last=0 ;; esac
+if [ $(( _gc_now - _gc_last )) -gt 3600 ]; then
+  printf '%s\\n' "$_gc_now" > "$GC_STAMP" 2>/dev/null || true
+  find "$RDIR" -maxdepth 1 -name 'frontier-tab-*' -mtime +7 -delete 2>/dev/null || true
+  find "$RDIR" -maxdepth 1 -name 'frontier-tabrc-*' -mtime +1 -delete 2>/dev/null || true
+  find "$RDIR" -maxdepth 1 -name 'frontier-entry-*.sh' -mtime +3 -delete 2>/dev/null || true
+  find "$RDIR" -maxdepth 1 -name 'frontier-tty-*.tabref' -mtime +3 -delete 2>/dev/null || true
+  find "$RDIR" -maxdepth 1 -name 'frontier-rc-*' -mtime +1 -delete 2>/dev/null || true
+  find "$RDIR" -maxdepth 1 -name 'frontier-claim-*' -mmin +5 -delete 2>/dev/null || true
+fi
 _register_tty_tabref() {{
   _ftty="$(tty 2>/dev/null | tr '/' '_' || true)"
   [ -n "$_ftty" ] && printf '%s\\n' "$TAB_FILE" > "$RDIR/frontier-tty-${{_ftty}}.tabref" 2>/dev/null || true
+  tmux set-option -g @frontier_loc {shlex.quote(cf_loc)} 2>/dev/null || true
+  tmux set-option -g set-titles on 2>/dev/null || true
+  tmux set-option -g set-titles-string '[VPS · #{{@frontier_loc}}] #S' 2>/dev/null || true
+  tmux set-hook -g client-attached 'refresh-client -S' 2>/dev/null || true
   tmux set-hook -g client-session-changed 'run-shell -b "r=\\"/run/user/\\$(id -u)\\"; [ -d \\"\\$r\\" ] || r=\\"/tmp/frontier-u\\$(id -u)\\"; t=\\"\\$(printf \\"%s\\" \\"#{{client_tty}}\\" | tr \\"/\\" \\"_\\")\\"; ref=\\"\\$r/frontier-tty-\\${{t}}.tabref\\"; [ -f \\"\\$ref\\" ] && tf=\\"\\$(cat \\"\\$ref\\" 2>/dev/null)\\" && [ -n \\"\\$tf\\" ] && printf \\"%s\\\\n\\" \\"#{{session_name}}\\" > \\"\\$tf\\" 2>/dev/null || true"' 2>/dev/null || true
 }}
 if [ -f "$TAB_FILE" ]; then
@@ -2041,7 +2283,6 @@ if [ -f "$TAB_FILE" ]; then
   RC_FILE="$RDIR/frontier-rc-$TGT"
   if [ -n "$TGT" ] && tmux has-session -t "=$TGT" 2>/dev/null; then
     _register_tty_tabref
-    printf '\\033]0;[VPS · {cf_loc}] %s\\007' "$TGT"
     tmux attach-session -d -t "=$TGT" || true
     if ! tmux has-session -t "=$TGT" 2>/dev/null; then
       _erc=0
@@ -2069,7 +2310,7 @@ TARGET_DIR="$( {{ {cd_cmd} && pwd -P; }} 2>/dev/null || echo /home/claude )"
 TGT="$(
   exec 9>"$LOCK_FILE"
   flock -w 5 9 || true
-  /usr/bin/python3 -I -c {shlex.quote(reap_mosh_py)} "$RDIR" {shlex.quote(client_id)} {shlex.quote(live_spids_csv)} {shlex.quote(dead_spids_csv)} {shlex.quote(client_start_ts)} 2>/dev/null || true
+{reap_mosh_line}
   if [ "{want_mode}" = "claude" ]; then
 {reap_sh}
   fi
@@ -2090,7 +2331,6 @@ TGT="$(
 [ -n "$TGT" ] || TGT={shlex.quote(base_sess)}
 RC_FILE="$RDIR/frontier-rc-$TGT"
 _register_tty_tabref
-printf '\\033]0;[VPS · {cf_loc}] %s\\007' "$TGT"
 tmux attach-session -d -t "=$TGT" || true
 if ! tmux has-session -t "=$TGT" 2>/dev/null; then
   _erc=0

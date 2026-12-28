@@ -1492,10 +1492,10 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertEqual(p_pty.returncode, 0, p_pty.stderr)
         self.assertIn("PTY_WRAP_SELF_TEST_OK", p_pty.stdout)
 
-        # 2. Frontier.app native contracts: zero HUD pill, zero AVFoundation voice bloat, dynamic image Cmd+V,
-        #    self-explanatory menu (toggleCuaBridge, closeTmuxSession, nonBlockingTCPProbe), zero UserNotifications / osascript toast
+        # 2. Frontier.app native contracts: zero HUD pill, zero AVFoundation voice bloat, native UserNotifications,
+        #    dynamic image/file Cmd+V with active-tab guard, self-explanatory menu
         swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
-        self.assertNotIn("import UserNotifications", swift_src)
+        self.assertIn("import UserNotifications", swift_src)
         self.assertNotIn("import AVFoundation", swift_src)
         self.assertNotIn("FrontierHUDPanel", swift_src)
         self.assertNotIn("display notification", swift_src)
@@ -1663,10 +1663,10 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIn("cmp -s", ipv6_lock)
         self.assertNotIn("$(cat \"$dropin_file\")", ipv6_lock)
 
-        # FrontierApp.swift Wave-6 visual & UX contracts: .image-only dynamic Cmd+V, zero HUD pill/AVFoundation, native menu bar
+        # FrontierApp.swift Wave-11 visual & UX contracts: image + Finder file dynamic Cmd+V guarded by active VPS tab, zero HUD pill/AVFoundation
         swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
-        self.assertIn("&& kind == .image", swift_src)
-        self.assertNotIn("kind == .image || kind == .files", swift_src)
+        self.assertIn("kind == .image || kind == .files", swift_src)
+        self.assertIn("queryActiveTerminalTabTitle", swift_src)
         self.assertNotIn("FrontierHUDPanel", swift_src)
         self.assertNotIn("import AVFoundation", swift_src)
 
@@ -2300,14 +2300,23 @@ EXPECTED_SETTINGS_SHA256=""
                     text=True, capture_output=True, timeout=5,
                 )
                 self.assertIn("REMOTE_ROUTE", r_on.stdout)
-                # Case 2: target.env explicitly sets FRONTIER_WRAP_CLAUDE='0' -> LOCAL_ROUTE
+                # Case 2: target.env explicitly sets FRONTIER_WRAP_CLAUDE='0' while CC_EXPECTED_IPV4 is set -> fail closed (exit 77)
                 (td_h / ".frontier" / "target.env").write_text("CC_EXPECTED_IPV4='203.0.113.10'\nFRONTIER_WRAP_CLAUDE='0'\n", encoding="utf-8")
                 r_off = subprocess.run(
                     [sh_name, "-i", "-c", f'. "{init_p}"; claude'],
                     env={"HOME": str(td_h), "PATH": f"{mock_local}:/usr/bin:/bin"},
                     text=True, capture_output=True, timeout=5,
                 )
-                self.assertIn("LOCAL_ROUTE", r_off.stdout)
+                self.assertEqual(r_off.returncode, 77, r_off.stderr)
+                self.assertNotIn("LOCAL_ROUTE", r_off.stdout)
+                # Case 2b: explicit FRONTIER_LOCAL=1 overrides paused state -> LOCAL_ROUTE
+                r_loc_ov = subprocess.run(
+                    [sh_name, "-i", "-c", f'. "{init_p}"; FRONTIER_LOCAL=1 claude'],
+                    env={"HOME": str(td_h), "PATH": f"{mock_local}:/usr/bin:/bin"},
+                    text=True, capture_output=True, timeout=5,
+                )
+                self.assertEqual(r_loc_ov.returncode, 0, r_loc_ov.stderr)
+                self.assertIn("LOCAL_ROUTE", r_loc_ov.stdout)
                 # Case 3: unconfigured Mac (no target.env) -> LOCAL_ROUTE
                 (td_h / ".frontier" / "target.env").unlink()
                 r_un = subprocess.run(
@@ -2538,11 +2547,14 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertEqual(r_loc.returncode, 0, r_loc.stderr)
             self.assertEqual(r_loc.stdout.strip(), "SHIM_LOCAL:--version")
 
-            # FRONTIER_WRAP_CLAUDE=0 delegates to local ~/.local/bin/claude
+            # FRONTIER_WRAP_CLAUDE=0 with CC_EXPECTED_IPV4 set fails closed (exit 77) unless FRONTIER_LOCAL=1
             tenv.write_text("CC_EXPECTED_IPV4='203.0.113.10'\nFRONTIER_WRAP_CLAUDE='0'\n", encoding="utf-8")
             r_off = subprocess.run(["/bin/sh", "-c", "claude --version"], env=base_env, text=True, capture_output=True)
-            self.assertEqual(r_off.returncode, 0, r_off.stderr)
-            self.assertEqual(r_off.stdout.strip(), "SHIM_LOCAL:--version")
+            self.assertEqual(r_off.returncode, 77, r_off.stderr)
+            self.assertNotIn("SHIM_LOCAL", r_off.stdout)
+            r_off_loc = subprocess.run(["/bin/sh", "-c", "FRONTIER_LOCAL=1 claude --version"], env=base_env, text=True, capture_output=True)
+            self.assertEqual(r_off_loc.returncode, 0, r_off_loc.stderr)
+            self.assertEqual(r_off_loc.stdout.strip(), "SHIM_LOCAL:--version")
 
             # Also verify init.bash moves ~/.frontier/bin AHEAD of ~/.local/bin even if ~/.frontier/bin appeared later
             init_b = REPO / "mac" / "shell" / "init.bash"
@@ -2577,7 +2589,7 @@ EXPECTED_SETTINGS_SHA256=""
             r_norec = subprocess.run(
                 ["/bin/bash", str(shim), "--version"],
                 cwd=str(fbin),
-                env={"HOME": str(td_p), "PATH": str(fbin)},
+                env={"HOME": str(td_p), "PATH": str(fbin), "FRONTIER_LOCAL": "1"},
                 text=True, capture_output=True, timeout=5,
             )
             self.assertEqual(r_norec.returncode, 127)
@@ -4149,6 +4161,265 @@ elif args and args[0] == "kill-session":
         self.assertIn("isAllowedLocalUploadDir", app_src)
         self.assertIn("|| exit 254", fs_src)
         self.assertIn("RE_STAGE_TRIES", fs_src)
+
+    def test_wave11_transport_native_ux_and_shadow_guard_regressions(self):
+        import http.client as _http_client
+        import http.server as _http_server
+        import threading as _threading
+        import urllib.parse as _urlparse
+        import urllib.request as _urlreq
+
+        # 1. `frontier-shell --reconnect` survives dead upstream SOCKS port (no NameError on time.sleep) and evicts cm-tty-*
+        with tempfile.TemporaryDirectory() as td_rc:
+            td_p = Path(td_rc)
+            fdir = td_p / ".frontier"
+            mbin = td_p / "mbin"
+            fdir.mkdir(parents=True)
+            mbin.mkdir(parents=True)
+            (fdir / "target.env").write_text("CC_EXPECTED_IPV4='203.0.113.10'\nCC_UPSTREAM_SOCKS_PORT='61999'\n", encoding="utf-8")
+            cm_main = fdir / "cm-claude@203.0.113.10:22"
+            cm_tty = fdir / "cm-tty-claude@203.0.113.10:22"
+            cm_main.write_text("", encoding="utf-8")
+            cm_tty.write_text("", encoding="utf-8")
+            for tool_name in ("launchctl", "systemctl"):
+                tp = mbin / tool_name
+                tp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                tp.chmod(0o755)
+            mock_ssh_rc = mbin / "ssh"
+            mock_ssh_rc.write_text("#!/bin/sh\nexit 255\n", encoding="utf-8")
+            mock_ssh_rc.chmod(0o755)
+            r_rc = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--reconnect", "--no-restart-watcher"],
+                env={"HOME": str(td_p), "PATH": f"{mbin}:/usr/bin:/bin"},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(r_rc.returncode, 0, f"stderr={r_rc.stderr}\nstdout={r_rc.stdout}")
+            self.assertNotIn("NameError", r_rc.stderr)
+            self.assertFalse(cm_tty.exists(), "cm-tty-* mux socket must be evicted on --reconnect")
+
+        # 2. `cc-vps-link --self-test` & `cc-pty-wrap.py --self-test` (SIGKILL 137 reattach, Ctrl+C Ctrl+C, ?2026l)
+        r_vl = subprocess.run([sys.executable, str(REPO / "mac" / "bin" / "cc-vps-link"), "--self-test"], text=True, capture_output=True, timeout=15)
+        self.assertEqual(r_vl.returncode, 0, r_vl.stderr)
+        self.assertIn("CC_VPS_LINK_SELF_TEST_OK", r_vl.stdout)
+        r_pw = subprocess.run([sys.executable, str(REPO / "mac" / "bin" / "cc-pty-wrap.py"), "--self-test"], text=True, capture_output=True, timeout=25)
+        self.assertEqual(r_pw.returncode, 0, r_pw.stderr)
+        self.assertIn("PTY_WRAP_SELF_TEST_OK", r_pw.stdout)
+
+        # 3. `claude-shim` last-line precedence in target.env & fail-closed exit 77
+        with tempfile.TemporaryDirectory() as td_sh:
+            td_p = Path(td_sh)
+            fbin = td_p / ".frontier" / "bin"
+            lbin = td_p / ".local" / "bin"
+            fbin.mkdir(parents=True)
+            lbin.mkdir(parents=True)
+            shim = fbin / "claude"
+            shim.write_text((REPO / "mac" / "bin" / "claude-shim").read_text(encoding="utf-8"), encoding="utf-8")
+            shim.chmod(0o755)
+            (fbin / "frontier-shell").write_text("#!/bin/sh\necho REMOTE_LAST\n", encoding="utf-8")
+            (fbin / "frontier-shell").chmod(0o755)
+            (lbin / "claude").write_text("#!/bin/sh\necho LOCAL_LAST\n", encoding="utf-8")
+            (lbin / "claude").chmod(0o755)
+            tenv = td_p / ".frontier" / "target.env"
+            # First line says 1, last line says 0 -> last line wins -> fail closed exit 77
+            tenv.write_text("CC_EXPECTED_IPV4='203.0.113.10'\nFRONTIER_WRAP_CLAUDE='1'\nFRONTIER_WRAP_CLAUDE='0'\n", encoding="utf-8")
+            env_sh = {"HOME": str(td_p), "PATH": f"{fbin}:{lbin}:/usr/bin:/bin"}
+            r_fc = subprocess.run([str(shim), "--version"], env=env_sh, text=True, capture_output=True, timeout=5)
+            self.assertEqual(r_fc.returncode, 77, r_fc.stderr)
+            # First line says 0, last line says 1 -> last line wins -> REMOTE_LAST
+            tenv.write_text("CC_EXPECTED_IPV4='203.0.113.10'\nFRONTIER_WRAP_CLAUDE='0'\nFRONTIER_WRAP_CLAUDE='1'\n", encoding="utf-8")
+            r_on = subprocess.run([str(shim), "--version"], env=env_sh, text=True, capture_output=True, timeout=5)
+            self.assertEqual(r_on.returncode, 0, r_on.stderr)
+            self.assertEqual(r_on.stdout.strip(), "REMOTE_LAST")
+
+        # 4. `xdg-open` ephemeral 127.0.0.1 token HTTP preview for .html/.svg (200/nosniff, 403 wrong token/symlink/dotfile/.., 405 POST)
+        xdg = load_mod("vps_xdg_open_w11", REPO / "vps" / "bin" / "xdg-open")
+        with tempfile.TemporaryDirectory() as td_html:
+            fake_home = Path(td_html).resolve()
+            proj = fake_home / "projects" / "demo"
+            proj.mkdir(parents=True)
+            rep = proj / "report.html"
+            rep.write_text("<h1>Wave11 OK</h1>", encoding="utf-8")
+            (proj / ".secret.html").write_text("secret", encoding="utf-8")
+            outside = fake_home / "outside.txt"
+            outside.write_text("outside", encoding="utf-8")
+            (proj / "escape.html").symlink_to(outside)
+
+            prev_home = os.environ.get("FRONTIER_HTML_PREVIEW_ROOT")
+            os.environ["FRONTIER_HTML_PREVIEW_ROOT"] = str(fake_home)
+            srv, url, port, tok, _wd = xdg.start_html_preview_server(rep, idle_sec=10.0)
+            t_srv = _threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t_srv.start()
+            try:
+                with _urlreq.urlopen(url, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertIn(b"Wave11 OK", resp.read())
+                for bad_path in (
+                    "/wrongtoken/report.html",
+                    f"/{tok}/.secret.html",
+                    f"/{tok}/escape.html",
+                    f"/{tok}/../outside.txt",
+                ):
+                    conn = _http_client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    conn.request("GET", bad_path)
+                    r_bad = conn.getresponse()
+                    r_bad.read()
+                    conn.close()
+                    self.assertEqual(r_bad.status, 403, f"Expected 403 for {bad_path}, got {r_bad.status}")
+                conn_p = _http_client.HTTPConnection("127.0.0.1", port, timeout=3)
+                conn_p.request("POST", f"/{tok}/report.html", body=b"x")
+                r_post = conn_p.getresponse()
+                r_post.read()
+                conn_p.close()
+                self.assertEqual(r_post.status, 405)
+            finally:
+                srv.shutdown()
+                t_srv.join(timeout=2)
+                srv.server_close()
+                if prev_home is None:
+                    os.environ.pop("FRONTIER_HTML_PREVIEW_ROOT", None)
+                else:
+                    os.environ["FRONTIER_HTML_PREVIEW_ROOT"] = prev_home
+
+        # 5. `cc-mac-bridge.py`: OAuth redirect_uri routing, port-collision mapping, & Vite Host/Origin QR proxy
+        bridge_w11 = load_mod("cc_mac_bridge_w11", REPO / "mac" / "bin" / "cc-mac-bridge.py")
+        res_oauth = bridge_w11.handle_payload({
+            "action": "open_url",
+            "url": "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fauth%2Fcallback",
+            "dry_run": True,
+        })
+        self.assertTrue(res_oauth["ok"], res_oauth)
+        self.assertEqual(res_oauth["route"], "cc-auth-browser")
+
+        # Port collision mapping + live QR proxy test (403 unauth -> 302 cookie -> 200 with rewritten Host/Origin)
+        received_headers = {}
+
+        class _EchoHandler(_http_server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                received_headers["host"] = self.headers.get("Host")
+                received_headers["origin"] = self.headers.get("Origin")
+                received_headers["cookie"] = self.headers.get("Cookie")
+                body = b"VITE_OK"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        up_srv = _http_server.HTTPServer(("127.0.0.1", 0), _EchoHandler)
+        up_port = int(up_srv.server_address[1])
+        t_up = _threading.Thread(target=up_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t_up.start()
+        try:
+            qr_info = bridge_w11.QR_PROXY_MANAGER.start_proxy(remote_port=5173, local_port=up_port, lan_ip="127.0.0.1")
+            self.assertTrue(qr_info["ok"], qr_info)
+            p_port = int(qr_info["proxy_port"])
+            p_path = _urlparse.urlsplit(qr_info["url"]).path
+            # Unauthenticated -> 403
+            c1 = _http_client.HTTPConnection("127.0.0.1", p_port, timeout=3)
+            c1.request("GET", "/")
+            r1 = c1.getresponse()
+            r1.read()
+            c1.close()
+            self.assertEqual(r1.status, 403)
+            # Token entry -> 302 + Set-Cookie _fqr=...
+            c2 = _http_client.HTTPConnection("127.0.0.1", p_port, timeout=3)
+            c2.request("GET", p_path)
+            r2 = c2.getresponse()
+            r2.read()
+            set_cookie = r2.getheader("Set-Cookie") or ""
+            c2.close()
+            self.assertEqual(r2.status, 302)
+            self.assertIn("_fqr=", set_cookie)
+            cookie_kv = set_cookie.split(";", 1)[0]
+            # Authenticated request -> 200 with Host/Origin rewritten to localhost:5173 & _fqr stripped
+            c3 = _http_client.HTTPConnection("127.0.0.1", p_port, timeout=3)
+            c3.request("GET", "/app", headers={"Cookie": cookie_kv, "Origin": f"http://127.0.0.1:{p_port}"})
+            r3 = c3.getresponse()
+            body3 = r3.read()
+            c3.close()
+            self.assertEqual(r3.status, 200)
+            self.assertEqual(body3, b"VITE_OK")
+            self.assertEqual(received_headers["host"], "localhost:5173")
+            self.assertEqual(received_headers["origin"], "http://localhost:5173")
+            self.assertFalse(received_headers.get("cookie") and "_fqr=" in str(received_headers.get("cookie")))
+            # P0-2: start_qr_proxy / stop_qr_proxy / list_qr_proxies MUST fail closed on VPS-forwarded socket (local_only=False)
+            self.assertFalse(bridge_w11.handle_payload({"action": "start_qr_proxy", "remote_port": 5173})["ok"])
+            self.assertFalse(bridge_w11.handle_payload({"action": "stop_qr_proxy", "remote_port": 5173})["ok"])
+            self.assertFalse(bridge_w11.handle_payload({"action": "list_qr_proxies"})["ok"])
+            self.assertEqual(bridge_w11.handle_payload({"action": "list_qr_proxies"}, local_only=True)["ports"], [5173])
+            # P1-3: protocol-relative open redirect normalized to single leading slash + bare-LF header smuggling -> 400
+            c_red = _http_client.HTTPConnection("127.0.0.1", p_port, timeout=3)
+            c_red.request("GET", f"{p_path.rstrip('/')}//evil.example")
+            r_red = c_red.getresponse()
+            r_red.read()
+            loc_red = r_red.getheader("Location") or ""
+            c_red.close()
+            self.assertEqual(r_red.status, 302)
+            self.assertEqual(loc_red, "/evil.example")
+            import socket as _sock_smug
+            with _sock_smug.create_connection(("127.0.0.1", p_port), timeout=3) as s_smug:
+                s_smug.sendall(f"GET /ok\nX-Smuggled: evil HTTP/1.1\r\nCookie: {cookie_kv}\r\n\r\n".encode("latin-1"))
+                smug_resp = s_smug.recv(1024)
+            self.assertTrue(smug_resp.startswith(b"HTTP/1.1 400"), smug_resp)
+            self.assertEqual(bridge_w11.handle_payload({"action": "stop_qr_proxy", "remote_port": 5173}, local_only=True)["stopped"], [5173])
+        finally:
+            bridge_w11.QR_PROXY_MANAGER.stop_proxy(None)
+            up_srv.shutdown()
+            t_up.join(timeout=2)
+            up_srv.server_close()
+
+        # 6. `cc-tool-guard.py` Wave-11 lockdown (ancestor Grep/Glob, /etc/ssh, /usr/local/bin/claude, // '' $HOME symlink Bash)
+        tg = load_mod("cc_tool_guard_w11", REPO / "vps" / "bin" / "cc-tool-guard.py")
+        with tempfile.TemporaryDirectory() as td_tg:
+            sym_etc = Path(td_tg) / "innocent_link"
+            sym_etc.symlink_to("/etc/ssh")
+            for blocked_call in (
+                {"tool_name": "Grep", "tool_input": {"pattern": "foo", "path": "/opt"}},
+                {"tool_name": "Glob", "tool_input": {"pattern": "*", "path": "/usr/local/bin"}},
+                {"tool_name": "Grep", "tool_input": {"pattern": "foo", "path": "/home/claude/.claude"}},
+                {"tool_name": "Read", "tool_input": {"file_path": "/etc/ssh/sshd_config.d/00-frontier.conf"}},
+                {"tool_name": "Read", "tool_input": {"file_path": "/usr/local/bin/claude"}},
+                {"tool_name": "Bash", "tool_input": {"command": "cat /e''tc//nftables.conf"}},
+                {"tool_name": "Bash", "tool_input": {"command": "cat $HOME/.claude/settings.json"}},
+                {"tool_name": "Bash", "tool_input": {"command": "python3 -c \"open('.claude/settings.json')\""}},
+                {"tool_name": "Bash", "tool_input": {"command": f"ls {sym_etc}"}},
+            ):
+                err = tg.evaluate(blocked_call)
+                self.assertIsNotNone(err, f"Expected deny for {blocked_call}")
+            # P0-1: Normal project Grep, /home/claude Grep/Glob, and benign project settings.json reads remain allowed
+            self.assertIsNone(tg.evaluate({"tool_name": "Grep", "tool_input": {"pattern": "TODO", "path": "/home/claude/projects/webapp"}}))
+            self.assertIsNone(tg.evaluate({"tool_name": "Grep", "tool_input": {"pattern": "TODO", "path": "/home/claude"}, "cwd": "/home/claude"}))
+            self.assertIsNone(tg.evaluate({"tool_name": "Glob", "tool_input": {"pattern": "*.md", "path": "."}, "cwd": "/home/claude"}))
+            self.assertIsNone(tg.evaluate({"tool_name": "Bash", "tool_input": {"command": "python3 -c \"import json; json.load(open('settings.json'))\""}}))
+
+        # 6b. P2-8: cc-port-watcher excludes --serve-html preview & /.windsurf-server/ internal ports
+        pw_w11 = load_mod("cc_port_watcher_w11", REPO / "mac" / "bin" / "cc-port-watcher.py")
+        def _pw_row(idx: int, port: int, inode: str) -> str:
+            return f"  {idx}: 0100007F:{port:04X} 00000000:0000 0A 00000000:00000000 00000000 00000000  1001        0 {inode} 1 00000000"
+        tcp_w11 = "\n".join([
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+            _pw_row(0, 42001, "91001"),
+            _pw_row(1, 42002, "91002"),
+            _pw_row(2, 5173, "91003"),
+        ])
+        owners_w11 = {
+            "91001": ("python3", "/usr/bin/python3", "python3 /usr/local/bin/xdg-open --serve-html /home/claude/projects/demo/report.html"),
+            "91002": ("node", "/home/claude/.windsurf-server/bin/node", "node server.js"),
+            "91003": ("node", "/usr/bin/node", "node vite"),
+        }
+        self.assertEqual(pw_w11.filter_proc_ports_with_owners(tcp_w11, "", 1001, owners_w11), {5173: "node"})
+
+        # 7. `cc-cua-bridge.py` Wave-11 parity (VS Code/Cursor/Antigravity, blocked CDP methods & unverified tab switch)
+        cua_w11 = load_mod("cc_cua_bridge_w11", REPO / "mac" / "bin" / "cc-cua-bridge.py")
+        for app_name in ("Visual Studio Code", "Cursor", "Antigravity", "Raycast"):
+            self.assertIsNotNone(cua_w11.inspect_tool_call("get_accessibility_tree", {"app": app_name}))
+        for cdp_m in ("Target.getTargets", "DOM.getOuterHTML", "Network.setCookie"):
+            self.assertIsNotNone(cua_w11.inspect_tool_call("browser", {"steps": [{"cdp": cdp_m}]}))
+            self.assertIsNotNone(cua_w11.inspect_tool_call("browser_cdp", {"cdp_method": cdp_m}))
+        self.assertIsNotNone(cua_w11.inspect_tool_call("browser", {"steps": [{"tab": 2}]}))
 
 
 if __name__ == "__main__":

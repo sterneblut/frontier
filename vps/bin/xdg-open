@@ -2,32 +2,40 @@
 """VPS-side transparent `open` / `xdg-open` shim for Frontier.
 Pushes URLs or file bytes (push-only: VPS never reads arbitrary client files)
 over reverse SSH Unix socket ($CC_MAC_BRIDGE_SOCK -> client ~/.frontier/mac-bridge.sock).
-Supports multi-project synced paths registered in /home/claude/.frontier/projects.json
-and local `file:///...` URIs emitted by Linux tools.
+Supports multi-project synced paths registered in /home/claude/.frontier/projects.json,
+local `file:///...` URIs emitted by Linux tools, and ephemeral loopback HTTP preview
+for local `.html`/`.htm`/`.svg` reports under `/home/claude`.
 """
 from __future__ import annotations
 
 import base64
+import http.server
 import io
 import json
+import mimetypes
 import os
 import secrets
+import select
 import socket
+import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse, urlsplit
 
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
 PROJECTS_FILE = Path(os.environ.get("FRONTIER_VPS_PROJECTS_FILE") or (Path.home() / ".frontier" / "projects.json"))
 DEFAULT_REMOTE_ROOT = Path("/home/claude/frontier").resolve()
 MAX_PUSH_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
+HTML_PREVIEW_EXTS = {".html", ".htm", ".svg"}
 SAFE_OPEN_EXTS = {
     ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".heic", ".avif", ".bmp", ".tiff", ".epub",
     ".csv", ".tsv", ".xlsx", ".docx", ".pptx", ".odt", ".ods", ".odp", ".rtf",
     ".txt", ".md", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".log", ".sql",
-    ".mp4", ".mov", ".mp3", ".wav", ".m4a",
+    ".mp4", ".mov", ".webm", ".mkv", ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac",
 }
 
 POLICY_REFUSAL_MARKERS = (
@@ -37,6 +45,285 @@ POLICY_REFUSAL_MARKERS = (
     "directories and bundles are refused",
     "escapes project root",
 )
+
+
+def get_html_preview_root() -> Path:
+    return Path(os.environ.get("FRONTIER_HTML_PREVIEW_ROOT") or "/home/claude").resolve()
+
+
+def _has_symlink_ancestor(root: Path, target: Path) -> bool:
+    cur = target
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == root or cur == cur.parent:
+            break
+        cur = cur.parent
+    return False
+
+
+def is_safe_html_preview_target(raw_abs: Path, resolved: Path | None = None) -> bool:
+    """Return True iff `raw_abs` is a non-symlink .html/.htm/.svg strictly inside `/home/claude`
+    with zero symlink ancestors under `/home/claude` and zero dotfile path segments."""
+    home_root = get_html_preview_root()
+    if raw_abs.is_symlink():
+        return False
+    try:
+        res = resolved if resolved is not None else raw_abs.resolve(strict=True)
+    except OSError:
+        return False
+    if not res.is_file() or res.suffix.lower() not in HTML_PREVIEW_EXTS:
+        return False
+    try:
+        rel = res.relative_to(home_root)
+    except ValueError:
+        return False
+    if not rel.parts or any(part.startswith(".") for part in rel.parts):
+        return False
+    # Check symlink ancestors along the raw path as well as resolved containment
+    try:
+        raw_rel = raw_abs.relative_to(home_root)
+        if any(part.startswith(".") for part in raw_rel.parts):
+            return False
+        if _has_symlink_ancestor(home_root, raw_abs):
+            return False
+    except ValueError:
+        # Handle e.g. symlinked /tmp alias only if parent matches home_root via non-symlink components
+        raw_home = Path(os.environ.get("FRONTIER_HTML_PREVIEW_ROOT") or "/home/claude")
+        try:
+            raw_rel2 = raw_abs.relative_to(raw_home)
+        except ValueError:
+            return False
+        if any(part.startswith(".") for part in raw_rel2.parts):
+            return False
+        if _has_symlink_ancestor(raw_home, raw_abs):
+            return False
+    return True
+
+
+def _guess_preview_content_type(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in (".html", ".htm"):
+        return "text/html; charset=utf-8"
+    if ext == ".svg":
+        return "image/svg+xml"
+    if ext in (".js", ".mjs"):
+        return "application/javascript; charset=utf-8"
+    if ext == ".css":
+        return "text/css; charset=utf-8"
+    if ext == ".json":
+        return "application/json; charset=utf-8"
+    ctype, _ = mimetypes.guess_type(str(path))
+    return ctype or "application/octet-stream"
+
+
+class _LoopbackPreviewServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+def start_html_preview_server(
+    file_path: Path,
+    *,
+    idle_sec: float | None = None,
+) -> tuple[_LoopbackPreviewServer, str, int, str, threading.Thread]:
+    """Start a read-only token-gated loopback HTTP preview server scoped strictly to `file_path.parent`."""
+    raw_abs = file_path if file_path.is_absolute() else (Path.cwd() / file_path)
+    resolved = raw_abs.resolve(strict=True)
+    if not is_safe_html_preview_target(raw_abs, resolved):
+        raise ValueError(f"path is not eligible for loopback HTML preview: {file_path}")
+
+    home_root = get_html_preview_root()
+    root_dir = resolved.parent.resolve(strict=True)
+    if root_dir != home_root:
+        root_dir.relative_to(home_root)
+
+    token = secrets.token_hex(16)
+    if idle_sec is None:
+        raw_idle = os.environ.get("CC_HTML_PREVIEW_IDLE_SEC") or "900"
+        try:
+            idle_sec = max(0.2, float(raw_idle))
+        except ValueError:
+            idle_sec = 900.0
+    else:
+        idle_sec = max(0.2, float(idle_sec))
+
+    last_activity = [time.monotonic()]
+    default_filename = resolved.name
+
+    class PreviewHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send_simple(self, code: int, body: bytes = b"", content_type: str = "text/plain; charset=utf-8") -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _handle_read(self) -> None:
+            raw_url_path = urlsplit(self.path).path
+            trimmed = raw_url_path.lstrip("/")
+            if "/" in trimmed:
+                req_tok, rel_enc = trimmed.split("/", 1)
+            else:
+                req_tok, rel_enc = trimmed, ""
+            if not req_tok or not secrets.compare_digest(req_tok, token):
+                self._send_simple(403, b"Forbidden\n")
+                return
+
+            last_activity[0] = time.monotonic()
+
+            rel_dec = unquote(rel_enc)
+            if not rel_dec or rel_dec.endswith("/"):
+                rel_dec = rel_dec + default_filename
+            if (
+                "\x00" in rel_dec
+                or "\\" in rel_dec
+                or rel_dec.startswith("/")
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in rel_dec)
+            ):
+                self._send_simple(403, b"Forbidden\n")
+                return
+
+            parts = [seg for seg in rel_dec.split("/") if seg != ""]
+            if not parts or any(seg in (".", "..") or seg.startswith(".") for seg in parts):
+                self._send_simple(403, b"Forbidden\n")
+                return
+
+            cur = root_dir
+            for seg in parts:
+                cur = cur / seg
+                if cur.is_symlink():
+                    self._send_simple(403, b"Forbidden\n")
+                    return
+            try:
+                cand = cur.resolve(strict=True)
+                cand.relative_to(root_dir)
+                if root_dir != home_root:
+                    cand.relative_to(home_root)
+            except FileNotFoundError:
+                self._send_simple(404, b"Not Found\n")
+                return
+            except (OSError, ValueError):
+                self._send_simple(403, b"Forbidden\n")
+                return
+
+            if not cand.is_file():
+                self._send_simple(403, b"Forbidden\n")
+                return
+
+            try:
+                data = cand.read_bytes()
+            except OSError:
+                self._send_simple(404, b"Not Found\n")
+                return
+            self._send_simple(200, data, _guess_preview_content_type(cand))
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._handle_read()
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._handle_read()
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._send_simple(405, b"Method Not Allowed\n")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._send_simple(405, b"Method Not Allowed\n")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._send_simple(405, b"Method Not Allowed\n")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._send_simple(405, b"Method Not Allowed\n")
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._send_simple(405, b"Method Not Allowed\n")
+
+    server = _LoopbackPreviewServer(("127.0.0.1", 0), PreviewHandler)
+    port = int(server.server_address[1])
+    url = f"http://127.0.0.1:{port}/{token}/{quote(default_filename)}"
+
+    stop_ev = threading.Event()
+
+    def _watchdog() -> None:
+        step = min(1.0, max(0.05, idle_sec / 5.0))
+        while not stop_ev.wait(step):
+            if (time.monotonic() - last_activity[0]) >= idle_sec:
+                server.shutdown()
+                return
+
+    wd = threading.Thread(target=_watchdog, daemon=True)
+    wd.start()
+    server._frontier_stop_ev = stop_ev  # type: ignore[attr-defined]
+    return server, url, port, token, wd
+
+
+def run_serve_html_cli(file_arg: str) -> int:
+    try:
+        server, url, port, token, _wd = start_html_preview_server(Path(file_arg))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), flush=True)
+        return 1
+
+    print(json.dumps({"ok": True, "url": url, "port": port, "token": token}), flush=True)
+    if os.environ.get("CC_HTML_PREVIEW_DETACHED") == "1":
+        try:
+            devnull = os.open(os.devnull, os.O_RDWR)
+            os.dup2(devnull, 0)
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+            os.close(devnull)
+        except OSError:
+            pass
+    try:
+        server.serve_forever(poll_interval=0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_ev = getattr(server, "_frontier_stop_ev", None)
+        if stop_ev is not None:
+            stop_ev.set()
+        server.server_close()
+    return 0
+
+
+def spawn_detached_html_preview(target: Path) -> str:
+    env = {**os.environ, "CC_HTML_PREVIEW_DETACHED": "1"}
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "--serve-html", str(target)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    try:
+        ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+        if not ready:
+            proc.terminate()
+            raise RuntimeError("timed out starting local HTML preview server")
+        line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
+    finally:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+    if not line:
+        raise RuntimeError("HTML preview server exited without returning a URL")
+    info = json.loads(line)
+    if not info.get("ok") or not info.get("url"):
+        raise RuntimeError(str(info.get("error") or "failed to start HTML preview server"))
+    return str(info["url"])
 
 
 def load_synced_projects() -> list[tuple[str, Path]]:
@@ -227,6 +514,19 @@ def handle_target(arg: str, *, reveal: bool = False, force_downloads: bool = Fal
         print(f"cc-open error: opening unsynced directories is refused (use 'to-mac {p}' or 'frontier pull {p}')", file=sys.stderr)
         return 1
 
+    # Ephemeral token-gated loopback HTTP preview for local .html/.htm/.svg files strictly inside /home/claude
+    if not force_downloads and not reveal and p.suffix.lower() in HTML_PREVIEW_EXTS and is_safe_html_preview_target(raw_abs, p):
+        try:
+            preview_url = spawn_detached_html_preview(p)
+        except Exception as exc:
+            print(f"cc-open error: {exc}", file=sys.stderr)
+            return 1
+        res = send_request({"action": "open_url", "url": preview_url})
+        if not res.get("ok"):
+            print(f"cc-open error: {res.get('error', 'unknown')}", file=sys.stderr)
+            return 1
+        return 0
+
     # Check if file resides inside any synced project directory.
     if not force_downloads:
         for proj_name, remote_root in load_synced_projects():
@@ -334,6 +634,9 @@ def parse_args(argv: list[str]) -> tuple[list[str], bool]:
 
 
 def main() -> int:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--serve-html":
+        return run_serve_html_cli(sys.argv[2])
+
     invoked = Path(sys.argv[0]).name
     force_downloads = (invoked == "to-mac")
     args, reveal = parse_args(sys.argv[1:])

@@ -5,16 +5,27 @@ set -euo pipefail
 
 export DISPLAY="${DISPLAY:-:99}"
 if ! command -v xclip >/dev/null 2>&1; then
-  echo "pbpaste: xclip not installed on server" >&2
+  echo "pbpaste: xclip is not installed on this server" >&2
   exit 1
 fi
 
-TARGETS="$(xclip -selection clipboard -t TARGETS -o 2>/dev/null || true)"
+TARGETS_RC=0
+TARGETS="$(xclip -selection clipboard -t TARGETS -o 2>/dev/null)" || TARGETS_RC=$?
+if (( TARGETS_RC != 0 )) && [[ -z "$TARGETS" ]]; then
+  echo "pbpaste: server clipboard unavailable or empty (use pbcopy to set text, or Ctrl+V for images)" >&2
+  exit 1
+fi
+
 for mime in UTF8_STRING text/plain\;charset=utf-8 text/plain STRING TEXT; do
   if printf '%s\n' "$TARGETS" | grep -qFx "$mime"; then
     exec xclip -selection clipboard -t "$mime" -o
   fi
 done
 
-echo "pbpaste: server clipboard does not contain text (empty or holds image/png)" >&2
+if printf '%s\n' "$TARGETS" | grep -qE '^image/'; then
+  echo "pbpaste: server clipboard holds an image, not text (paste images directly with Ctrl+V)" >&2
+  exit 1
+fi
+
+echo "pbpaste: server clipboard has no text (copy text with pbcopy first)" >&2
 exit 1

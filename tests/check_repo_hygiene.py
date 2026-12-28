@@ -45,6 +45,23 @@ SHADOW_HYGIENE_RE = re.compile(
     r"one\s+static\s+ip\s+for\s+anthropic|один\s+статический\s+ip\s+для\s+anthropic",
     re.I,
 )
+DEPLOYED_CONFIG_SHADOW_FILES = {
+    "iac/configs/claude-wrapper.sh",
+    "iac/configs/sysctl-99-cc-hygiene.conf",
+    "iac/configs/resolved-99-frontier.conf",
+    "iac/configs/cc-hygiene-monitor.service",
+    "iac/configs/cc-hygiene-monitor.timer",
+    "iac/configs/cc-hygiene-asn.service",
+    "iac/configs/cc-hygiene-asn.timer",
+    "iac/configs/cc-ipv6-lock.service",
+    "iac/configs/cc-ipv6-lock.sh",
+    "iac/configs/CLAUDE-vps.md",
+}
+DEPLOYED_CONFIG_SHADOW_RE = re.compile(
+    r"anti-ban|single-ipv4|socks5|client\s+ssh\s+ip|ip/asn\s+reputation|"
+    r"asn/ip\s+reputation|cc-hygiene\s+periodic|description=.*cc-hygiene|ipv6\s*&\s*isp-dns|zero\s+ipv6",
+    re.I,
+)
 FORBIDDEN_FILE_RE = re.compile(r"(config\.local\.json|CLAUDE\.local\.md|mac/bin/cc-pasteboard$|vps-backups/|mac-quarantine-backup/)")
 META_EXEMPT = {".githooks/pre-commit", ".github/workflows/ci.yml", "tests/check_repo_hygiene.py"}
 
@@ -95,6 +112,8 @@ def main() -> int:
                 errors.append(f"{f}:{idx}: forbidden completion wording: {line.strip()[:100]}")
             if SHADOW_HYGIENE_RE.search(line):
                 errors.append(f"{f}:{idx}: shadow-hygiene exposure phrase: {line.strip()[:100]}")
+            if f in DEPLOYED_CONFIG_SHADOW_FILES and DEPLOYED_CONFIG_SHADOW_RE.search(line):
+                errors.append(f"{f}:{idx}: revealing deployed config comment/description: {line.strip()[:100]}")
 
     if errors:
         print("\n".join(errors), file=sys.stderr)

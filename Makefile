@@ -23,6 +23,7 @@ help:
 lint:
 	actionlint .github/workflows/*.yml
 	shellcheck -S warning \
+		.githooks/pre-commit \
 		bin/frontier bin/install.sh \
 		iac/*.sh iac/configs/*.sh \
 		linux/setup-linux-client.sh \
@@ -33,9 +34,14 @@ lint:
 		tests/verify_live_vps.sh
 
 test:
-	python3 -m py_compile mac/bin/cc-ssh-dial.py mac/bin/cc-mac-bridge.py mac/bin/cc-cua-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py iac/configs/cc-safe-write.py vps/bin/cc-cua-mcp vps/bin/cc-x11-clip-sync.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py vps/bin/cc-tool-guard.py tests/check_repo_hygiene.py
+	@if [ "$$(uname -s)" = "Linux" ]; then \
+		gcc -shared -fPIC -Wall -Wextra -Werror -o /tmp/libmosh_nodf.so iac/configs/mosh_nodf.c -ldl && rm -f /tmp/libmosh_nodf.so; \
+	fi
+	python3 -m py_compile mac/bin/cc-ssh-dial.py mac/bin/cc-mac-bridge.py mac/bin/cc-cua-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py mac/bin/cc-vps-link iac/configs/cc-safe-write.py vps/bin/cc-cua-mcp vps/bin/cc-x11-clip-sync.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py vps/bin/cc-tool-guard.py tests/check_repo_hygiene.py
 	python3 mac/bin/cc-ssh-dial.py --self-test
+	python3 mac/bin/cc-pty-wrap.py --self-test
 	python3 mac/bin/cc-cua-bridge.py --self-test
+	python3 mac/bin/cc-vps-link --self-test
 	python3 vps/bin/cc-x11-clip-sync.py --self-test
 	python3 tests/test_hygiene_and_bridge.py
 	python3 tests/check_repo_hygiene.py

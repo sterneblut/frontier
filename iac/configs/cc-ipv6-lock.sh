@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Post-boot IPv6 & ISP-DNS lock (runs after network-online.target & systemd-resolved.service).
+# Post-boot server network and resolver configuration helper.
 # Installed to /usr/local/libexec/cc-ipv6-lock (root:root 0755).
-# Persists systemd-networkd drop-ins and dhclient hooks so DHCPv4 renewals / resolved restarts
-# never re-inject provider ISP DNS or search domains (e.g. cloud provider resolvers / openstacklocal).
+# Persists systemd-networkd drop-ins and dhclient hooks so DHCP renewals
+# keep consistent resolver defaults across restarts.
 set -euo pipefail
 
 sysctl -w \

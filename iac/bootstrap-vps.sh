@@ -250,7 +250,7 @@ systemctl reenable cc-ipv6-lock.service
 systemctl restart cc-ipv6-lock.service
 
 cat > /etc/profile.d/00-frontier-locale.sh <<PEOF
-# Managed by Frontier: enforce server timezone/locale and strip client SSH IP metadata
+# Managed by Frontier: configure default server timezone and locale
 export TZ="${EXPECTED_TZ}"
 export LANG="${VPS_LOCALE}"
 unset SSH_CONNECTION SSH_CLIENT SSH_TTY LANGUAGE
@@ -320,7 +320,7 @@ if command -v ufw >/dev/null 2>&1; then
   ufw --force disable >/dev/null 2>&1 || true
 fi
 systemctl disable --now ufw 2>/dev/null || true
-install -m 644 "$STAGE/iac/configs/nftables.conf" /etc/nftables.conf
+install -m 600 -o root -g root "$STAGE/iac/configs/nftables.conf" /etc/nftables.conf
 nft -c -f /etc/nftables.conf
 systemctl enable --now nftables
 nft -f /etc/nftables.conf
@@ -361,7 +361,7 @@ txt = (
 )
 open(dst, "w", encoding="utf-8").write(txt)
 PY
-install -m 644 "$TOOL_TMP/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
+install -m 600 -o root -g root "$TOOL_TMP/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
 rm -f /etc/ssh/sshd_config.d/99-frontier.conf /etc/systemd/system/ssh.socket.d/99-ipv4-only.conf
 install -d -m 755 /etc/systemd/system/ssh.socket.d
 if (( SSH_PORT_443 == 1 )); then
@@ -436,22 +436,22 @@ echo "--- [5/8] Upstream toolchains (${UNAME_M}: Node 24 SHA256, uv, Typst, Duck
 chown root:root /usr/local/bin /usr/local/lib 2>/dev/null || true
 chmod 755 /usr/local/bin /usr/local/lib 2>/dev/null || true
 if [[ ! -x /usr/local/bin/node ]]; then
-  SHASUMS=$(curl -4 -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt)
+  SHASUMS=$(curl -4 -fsSL --connect-timeout 15 --max-time 120 https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt)
   NODE_LINE=$(printf '%s\n' "$SHASUMS" | grep -m1 "linux-${NODE_ARCH}.tar.xz")
   NODE_SHA=$(printf '%s\n' "$NODE_LINE" | awk '{print $1}')
   NODE_VER=$(printf '%s\n' "$NODE_LINE" | awk '{print $2}')
-  curl -4 -fsSL "https://nodejs.org/dist/latest-v24.x/${NODE_VER}" -o "$TOOL_TMP/node24.tar.xz"
+  curl -4 -fsSL --connect-timeout 15 --max-time 120 "https://nodejs.org/dist/latest-v24.x/${NODE_VER}" -o "$TOOL_TMP/node24.tar.xz"
   echo "${NODE_SHA}  ${TOOL_TMP}/node24.tar.xz" | sha256sum -c - >/dev/null
   tar -xJf "$TOOL_TMP/node24.tar.xz" -C /usr/local --strip-components=1
   rm -f "$TOOL_TMP/node24.tar.xz"
 fi
 
 if [[ ! -x /usr/local/bin/uv ]]; then
-  curl -4 -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh >/dev/null
+  curl -4 -LsSf --connect-timeout 15 --max-time 120 https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh >/dev/null
 fi
 
 if [[ ! -x /usr/local/bin/typst ]]; then
-  curl -4 -fsSL "https://github.com/typst/typst/releases/latest/download/typst-${RUST_ARCH}-unknown-linux-musl.tar.xz" -o "$TOOL_TMP/typst.tar.xz"
+  curl -4 -fsSL --connect-timeout 15 --max-time 120 "https://github.com/typst/typst/releases/latest/download/typst-${RUST_ARCH}-unknown-linux-musl.tar.xz" -o "$TOOL_TMP/typst.tar.xz"
   tar -xJf "$TOOL_TMP/typst.tar.xz" -C "$TOOL_TMP"
   install -m 755 "$TOOL_TMP"/typst-*/typst /usr/local/bin/typst
   rm -rf "$TOOL_TMP/typst.tar.xz" "$TOOL_TMP"/typst-*
@@ -459,16 +459,16 @@ fi
 
 if [[ ! -x /usr/local/bin/duckdb ]]; then
   mkdir -p "$TOOL_TMP/duckdb_home"
-  curl -4 -fsSL https://install.duckdb.org | env HOME="$TOOL_TMP/duckdb_home" sh >/dev/null
+  curl -4 -fsSL --connect-timeout 15 --max-time 120 https://install.duckdb.org | env HOME="$TOOL_TMP/duckdb_home" sh >/dev/null
   install -m 755 "$TOOL_TMP/duckdb_home/.duckdb/cli/latest/duckdb" /usr/local/bin/duckdb
   rm -rf "$TOOL_TMP/duckdb_home"
 fi
 
 if [[ ! -x /usr/local/bin/qsv ]]; then
-  QSV_TAG=$(curl -4 -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/dathere/qsv/releases/latest | awk -F/ '{print $NF}')
+  QSV_TAG=$(curl -4 -fsSLI --connect-timeout 15 --max-time 120 -o /dev/null -w '%{url_effective}' https://github.com/dathere/qsv/releases/latest | awk -F/ '{print $NF}')
   if [[ -n "$QSV_TAG" ]]; then
-    curl -4 -fsSL "https://github.com/dathere/qsv/releases/download/${QSV_TAG}/qsv-${QSV_TAG}-${RUST_ARCH}-unknown-linux-musl.zip" -o "$TOOL_TMP/qsv.zip" 2>/dev/null || \
-      curl -4 -fsSL "https://github.com/dathere/qsv/releases/download/${QSV_TAG}/qsv-${QSV_TAG}-${RUST_ARCH}-unknown-linux-gnu.zip" -o "$TOOL_TMP/qsv.zip" 2>/dev/null || true
+    curl -4 -fsSL --connect-timeout 15 --max-time 120 "https://github.com/dathere/qsv/releases/download/${QSV_TAG}/qsv-${QSV_TAG}-${RUST_ARCH}-unknown-linux-musl.zip" -o "$TOOL_TMP/qsv.zip" 2>/dev/null || \
+      curl -4 -fsSL --connect-timeout 15 --max-time 120 "https://github.com/dathere/qsv/releases/download/${QSV_TAG}/qsv-${QSV_TAG}-${RUST_ARCH}-unknown-linux-gnu.zip" -o "$TOOL_TMP/qsv.zip" 2>/dev/null || true
     if [[ -s "$TOOL_TMP/qsv.zip" ]]; then
       unzip -qo "$TOOL_TMP/qsv.zip" -d "$TOOL_TMP/qsv_ext"
       QSV_BIN=$(find "$TOOL_TMP/qsv_ext" -maxdepth 2 -type f -name 'qsv' | head -n1)
@@ -479,14 +479,14 @@ if [[ ! -x /usr/local/bin/qsv ]]; then
 fi
 
 if [[ ! -x /usr/local/bin/yq ]]; then
-  curl -4 -fsSL "https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${GO_ARCH}" -o "$TOOL_TMP/yq_bin" && \
+  curl -4 -fsSL --connect-timeout 15 --max-time 120 "https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${GO_ARCH}" -o "$TOOL_TMP/yq_bin" && \
     install -m 755 "$TOOL_TMP/yq_bin" /usr/local/bin/yq && rm -f "$TOOL_TMP/yq_bin" || true
 fi
 
 if ! command -v hurl >/dev/null 2>&1; then
-  HURL_TAG=$(curl -4 -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/Orange-OpenSource/hurl/releases/latest | awk -F/ '{print $NF}')
+  HURL_TAG=$(curl -4 -fsSLI --connect-timeout 15 --max-time 120 -o /dev/null -w '%{url_effective}' https://github.com/Orange-OpenSource/hurl/releases/latest | awk -F/ '{print $NF}')
   if [[ -n "$HURL_TAG" ]]; then
-    curl -4 -fsSL "https://github.com/Orange-OpenSource/hurl/releases/download/${HURL_TAG}/hurl-${HURL_TAG}-${RUST_ARCH}-unknown-linux-gnu.tar.gz" -o "$TOOL_TMP/hurl.tar.gz" 2>/dev/null || true
+    curl -4 -fsSL --connect-timeout 15 --max-time 120 "https://github.com/Orange-OpenSource/hurl/releases/download/${HURL_TAG}/hurl-${HURL_TAG}-${RUST_ARCH}-unknown-linux-gnu.tar.gz" -o "$TOOL_TMP/hurl.tar.gz" 2>/dev/null || true
     if [[ -s "$TOOL_TMP/hurl.tar.gz" ]]; then
       mkdir -p "$TOOL_TMP/hurl_ext" && tar -xzf "$TOOL_TMP/hurl.tar.gz" -C "$TOOL_TMP/hurl_ext" 2>/dev/null || true
       HURL_BIN=$(find "$TOOL_TMP/hurl_ext" -type f -name 'hurl' | head -n1)
@@ -499,20 +499,16 @@ if [[ -x /usr/local/bin/hurl ]] && ! /usr/local/bin/hurl --version >/dev/null 2>
   rm -f /usr/local/bin/hurl /usr/local/bin/hurlfmt
 fi
 
-if [[ ! -x /usr/local/bin/odiff ]]; then
-  npm install -g --prefix /usr/local odiff-bin >/dev/null 2>&1 || true
-fi
-
-if [[ "$RESOLVED_PROFILE" == "full" && ! -x /usr/local/bin/lighthouse ]]; then
-  npm install -g --prefix /usr/local lighthouse >/dev/null 2>&1 || true
-fi
-
-if [[ ! -x /usr/local/bin/agent-browser ]]; then
-  npm install -g --prefix /usr/local agent-browser >/dev/null 2>&1 || true
+NPM_PKGS=()
+[[ ! -x /usr/local/bin/odiff ]] && NPM_PKGS+=(odiff-bin)
+[[ "$RESOLVED_PROFILE" == "full" && ! -x /usr/local/bin/lighthouse ]] && NPM_PKGS+=(lighthouse)
+[[ ! -x /usr/local/bin/agent-browser ]] && NPM_PKGS+=(agent-browser)
+if (( ${#NPM_PKGS[@]} > 0 )); then
+  npm install -g --prefix /usr/local --no-audit --no-fund "${NPM_PKGS[@]}" >/dev/null 2>&1 || true
 fi
 
 if [[ ! -x /usr/local/bin/lightpanda ]]; then
-  curl -4 -fsSL "https://github.com/lightpanda-io/browser/releases/download/nightly/lightpanda-${LP_ARCH}-linux" -o "$TOOL_TMP/lightpanda" 2>/dev/null && \
+  curl -4 -fsSL --connect-timeout 15 --max-time 120 "https://github.com/lightpanda-io/browser/releases/download/nightly/lightpanda-${LP_ARCH}-linux" -o "$TOOL_TMP/lightpanda" 2>/dev/null && \
     [[ -s "$TOOL_TMP/lightpanda" ]] && install -m 755 "$TOOL_TMP/lightpanda" /usr/local/bin/lightpanda || true
   rm -f "$TOOL_TMP/lightpanda"
 fi
@@ -537,7 +533,7 @@ if [[ ! -x /usr/local/lib/frontier/claude-real ]]; then
   CLAUDE_STAGE_HOME="$TOOL_TMP/claude-home"
   mkdir -p "$CLAUDE_STAGE_HOME"
   chmod 700 "$CLAUDE_STAGE_HOME"
-  curl -4 -fsSL https://claude.ai/install.sh | env -u SUDO_USER -u SUDO_UID -u SUDO_GID CLAUDE_INSTALL_ALLOW_SUDO=1 HOME="$CLAUDE_STAGE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" bash
+  curl -4 -fsSL --connect-timeout 15 --max-time 120 https://claude.ai/install.sh | env -u SUDO_USER -u SUDO_UID -u SUDO_GID CLAUDE_INSTALL_ALLOW_SUDO=1 HOME="$CLAUDE_STAGE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" bash
   CANDIDATE="$CLAUDE_STAGE_HOME/.local/bin/claude"
   if [[ -e "$CANDIDATE" ]]; then
     SRC_CLAUDE=$(realpath "$CANDIDATE")
@@ -564,15 +560,21 @@ if [[ "$RESOLVED_PROFILE" == "full" ]]; then
 fi
 
 echo "--- [7/8] Install VPS helpers & immutable settings.json ---"
-install -d -m 755 /opt/frontier /opt/frontier/releases /usr/local/libexec /var/log/cc-hygiene /etc/cc-hygiene /run/cc-hygiene
+install -d -m 755 -o root -g root /opt/frontier /usr/local/libexec /etc/cc-hygiene /run/cc-hygiene
+install -d -m 700 -o root -g root /opt/frontier/releases
+install -d -m 750 -o root -g root /var/log/cc-hygiene
+chmod 700 /opt/frontier/releases
+chown root:root /opt/frontier/releases /var/log/cc-hygiene
+chmod 750 /var/log/cc-hygiene
 if [[ ! -L /opt/frontier/current ]]; then
   BOOT_REL="/opt/frontier/releases/bootstrap"
-  install -d -m 755 "$BOOT_REL/vps" "$BOOT_REL/iac"
+  install -d -m 700 -o root -g root "$BOOT_REL" "$BOOT_REL/vps" "$BOOT_REL/iac"
   rsync -a --delete "$STAGE/vps/" "$BOOT_REL/vps/"
   rsync -a --delete "$STAGE/iac/" "$BOOT_REL/iac/"
   chmod 755 "$BOOT_REL"/vps/bin/* "$BOOT_REL"/iac/cc-hygiene.sh
   python3 -c 'import datetime,json,sys; open(sys.argv[1],"w",encoding="utf-8").write(json.dumps({"commit":"bootstrap","shortCommit":"bootstrap","deployedAtUtc":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},indent=2)+"\n")' "$BOOT_REL/RELEASE.json"
   chown -R root:root "$BOOT_REL"
+  chmod 700 "$BOOT_REL"
   ln -sfn "$BOOT_REL" /opt/frontier/current
 fi
 chmod -R a+rX /opt/frontier/playwright-browsers || true
@@ -600,7 +602,7 @@ if [[ ! -x /usr/local/bin/cua-driver ]]; then
   if [[ -n "$CUA_TAR" ]]; then
     CUA_TMP="$(mktemp -d /run/frontier-cua-install.XXXXXX)"
     chmod 700 "$CUA_TMP"
-    if curl -4 -fsSL --max-time 45 \
+    if curl -4 -fsSL --connect-timeout 15 --max-time 120 \
       "https://github.com/trycua/cua/releases/download/cua-driver-rs-v${CUA_VER}/${CUA_TAR}" \
       -o "$CUA_TMP/${CUA_TAR}" \
       && printf '%s  %s\n' "$CUA_SHA" "$CUA_TMP/${CUA_TAR}" | sha256sum -c - >/dev/null 2>&1; then
@@ -629,7 +631,9 @@ if [[ -f "$STAGE/iac/configs/mosh_nodf.c" ]] && command -v gcc >/dev/null 2>&1; 
   mv -Tf /usr/local/lib/frontier/.libmosh_nodf.so.new /usr/local/lib/frontier/libmosh_nodf.so
 fi
 install -m 755 "$STAGE/vps/bin/code" /usr/local/bin/code
-ln -sf /usr/local/bin/code /usr/local/bin/cursor
+for _ide_link in cursor windsurf agy zed; do
+  ln -sf /usr/local/bin/code "/usr/local/bin/$_ide_link"
+done
 install -m 755 "$STAGE/vps/bin/pbcopy" /usr/local/bin/pbcopy
 install -m 755 "$STAGE/vps/bin/pbpaste" /usr/local/bin/pbpaste
 install -m 755 "$STAGE/vps/bin/cc-notify" /usr/local/bin/cc-notify
@@ -640,15 +644,92 @@ install -m 755 "$STAGE/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$STAGE/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
 [[ -f "$STAGE/vps/bin/cc-x11-clip-sync.py" ]] && install -m 755 "$STAGE/vps/bin/cc-x11-clip-sync.py" /usr/local/bin/cc-x11-clip-sync
 rm -f /etc/tmpfiles.d/frontier-inbox.conf
-if [[ ! -L /home/claude && ! -L /home/claude/.config && -d /home/claude/.config && "$(stat -c %u /home/claude/.config 2>/dev/null || echo 1)" == "0" ]]; then
-  chown -R --no-dereference claude:claude /home/claude/.config
-fi
+python3 -I - <<'FIXCFG_PY'
+import os, pwd, stat
+pw = pwd.getpwnam("claude")
+uid, gid = pw.pw_uid, pw.pw_gid
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+
+def fix_dir(dir_fd: int, depth: int) -> None:
+    if depth > 4:
+        return
+    st = os.fstat(dir_fd)
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    if st.st_uid == 0:
+        os.fchown(dir_fd, uid, gid)
+    for entry in os.scandir(dir_fd):
+        try:
+            est = os.lstat(entry.name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if stat.S_ISLNK(est.st_mode):
+            continue
+        if stat.S_ISDIR(est.st_mode):
+            try:
+                sub_fd = os.open(entry.name, flags, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                fix_dir(sub_fd, depth + 1)
+            finally:
+                os.close(sub_fd)
+        elif stat.S_ISREG(est.st_mode) and est.st_uid == 0:
+            try:
+                f_fd = os.open(entry.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                os.fchown(f_fd, uid, gid)
+            finally:
+                os.close(f_fd)
+
+try:
+    h_fd = os.open("/home/claude", flags)
+except OSError:
+    raise SystemExit(0)
+try:
+    try:
+        c_fd = os.open(".config", flags, dir_fd=h_fd)
+    except OSError:
+        raise SystemExit(0)
+    try:
+        if os.fstat(c_fd).st_uid == 0:
+            fix_dir(c_fd, 0)
+    finally:
+        os.close(c_fd)
+finally:
+    os.close(h_fd)
+FIXCFG_PY
 sudo -u claude -H bash -lc '
 set -euo pipefail
 mkdir -p "$HOME/.config/user-tmpfiles.d"
 cat > "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
 chmod 644 "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
 ' < "$STAGE/iac/configs/frontier-tmpfiles.conf"
+install -d -m 755 -o root -g root /etc/tmpfiles.d /etc/logrotate.d
+cat > /etc/tmpfiles.d/frontier-vps-tmp.conf <<'TMPEOF'
+# Frontier VPS temporary artifact retention (3d cleanup)
+e /tmp/cc-* - - - 3d
+e /tmp/lo-profile.* - - - 3d
+e /tmp/playwright* - - - 3d
+e /tmp/.org.chromium.* - - - 3d
+TMPEOF
+chmod 644 /etc/tmpfiles.d/frontier-vps-tmp.conf
+cat > /etc/logrotate.d/cc-hygiene <<'LREOF'
+/var/log/cc-hygiene/events.jsonl {
+    weekly
+    size 5M
+    rotate 4
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    create 0640 root root
+}
+LREOF
+chmod 644 /etc/logrotate.d/cc-hygiene
 sed "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" "$STAGE/iac/configs/claude-wrapper.sh" > /usr/local/bin/claude
 chmod 755 /usr/local/bin/claude
 install -m 755 "$STAGE/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene

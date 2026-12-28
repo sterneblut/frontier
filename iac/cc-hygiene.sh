@@ -136,6 +136,14 @@ check_env_vars() {
     CLAUDE_CODE_OAUTH_TOKEN
     CLAUDE_CODE_SIMPLE
     CLAUDE_CODE_SAFE_MODE
+    CLAUDE_CODE_ENABLE_TELEMETRY
+    OTEL_METRICS_EXPORTER
+    OTEL_LOGS_EXPORTER
+    XDG_CONFIG_HOME
+    CLAUDE_HOME
+    BUN_CONFIG_CA_BUNDLE
+    BUN_TLS_REJECT_UNAUTHORIZED
+    FRONTIER_CUA_ALLOW_TERMINALS
     AWS_BEARER_TOKEN_BEDROCK
     ANTHROPIC_FOUNDRY_RESOURCE
     NO_PROXY no_proxy
@@ -161,6 +169,13 @@ check_env_vars() {
       add_fail "forbidden env var set: $v"
     fi
   done
+  local otel_v
+  while IFS= read -r otel_v; do
+    [[ -n "$otel_v" ]] || continue
+    if [[ -n "${!otel_v:-}" ]]; then
+      add_fail "forbidden env var set: $otel_v"
+    fi
+  done < <(compgen -v OTEL_EXPORTER_OTLP_ || true)
   for v in ANTHROPIC_MODEL CLAUDE_CODE_SUBAGENT_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_SMALL_FAST_MODEL; do
     if [[ "${!v:-}" == ocx-* ]]; then
       add_fail "third-party proxy model override in env: $v=${!v}"
@@ -386,6 +401,9 @@ FORBIDDEN_ENV = {
     "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS", "BUN_OPTIONS",
     "BASH_ENV", "ENV", "PYTHONSTARTUP", "PYTHONPATH",
     "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE",
+    "CLAUDE_CODE_ENABLE_TELEMETRY", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER",
+    "XDG_CONFIG_HOME", "CLAUDE_HOME", "BUN_CONFIG_CA_BUNDLE", "BUN_TLS_REJECT_UNAUTHORIZED",
+    "FRONTIER_CUA_ALLOW_TERMINALS",
     "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_RESOURCE",
     "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY",
     "TZDIR", "HOSTALIASES", "LOCPATH", "NLSPATH", "GCONV_PATH", "RES_OPTIONS",
@@ -409,7 +427,7 @@ def scan_file(path: Path, label: str) -> list[str]:
     if isinstance(env_map, dict):
         for k, v in env_map.items():
             sv = str(v or "").strip()
-            if k in FORBIDDEN_ENV and sv:
+            if (k in FORBIDDEN_ENV or k.startswith("OTEL_EXPORTER_OTLP_")) and sv:
                 found.append(f"{label}:env.{k}")
             if isinstance(v, str) and v.startswith("ocx-"):
                 found.append(f"{label}:env.{k}={v}")
@@ -570,6 +588,94 @@ check_asn_reputation() {
   if [[ "$sc_ip" =~ ^127\.0\.0\.2$ ]]; then
     add_fail "IP listed in SpamCop ($sc_ip)"
   fi
+  local trace_asn
+  trace_asn=$(curl -4 -fsS --max-time 6 "$TRACE_PRIMARY" 2>/dev/null || curl -4 -fsS --max-time 6 "$TRACE_FALLBACK" 2>/dev/null || true)
+  if [[ -z "$trace_asn" ]]; then
+    add_fail "HTTPS Cloudflare trace unreachable over IPv4"
+  else
+    local t_ip t_loc t_warp
+    t_ip=$(printf '%s\n' "$trace_asn" | awk -F= '$1=="ip"{print $2; exit}')
+    t_loc=$(printf '%s\n' "$trace_asn" | awk -F= '$1=="loc"{print $2; exit}')
+    t_warp=$(printf '%s\n' "$trace_asn" | awk -F= '$1=="warp"{print $2; exit}')
+    if [[ "$t_ip" != "$EXPECTED_IPV4" ]]; then
+      add_fail "HTTPS trace IPv4 mismatch: got=${t_ip:-NONE} expected=$EXPECTED_IPV4"
+    fi
+    if [[ -n "${EXPECTED_CF_LOC:-}" && "$t_loc" != "$EXPECTED_CF_LOC" ]]; then
+      add_fail "HTTPS trace country mismatch: got=${t_loc:-NONE} expected=$EXPECTED_CF_LOC"
+    fi
+    if [[ -n "$t_warp" && "$t_warp" != "off" ]]; then
+      add_fail "unexpected Cloudflare WARP state: warp=$t_warp"
+    fi
+  fi
+  # HTTPS ASN/country stability check against persisted baseline (non-fatal if third-party lookup is offline)
+  local asn_json=""
+  asn_json=$(curl -4 -fsS --max-time 6 "https://ipwho.is/${EXPECTED_IPV4}" 2>/dev/null || true)
+  if [[ -n "$asn_json" ]]; then
+    local baseline_file="${ASN_BASELINE_FILE:-/var/log/cc-hygiene/asn-baseline.json}"
+    local can_write="0"
+    if [[ "$(id -u)" == "0" && -d "$(dirname "$baseline_file")" && -w "$(dirname "$baseline_file")" ]]; then
+      can_write="1"
+    fi
+    local asn_err
+    asn_err=$(/usr/bin/python3 -I - "$asn_json" "$baseline_file" "$EXPECTED_IPV4" "${EXPECTED_CF_LOC:-}" "$can_write" <<'PY'
+import datetime, json, os, sys, tempfile
+raw, base_path, exp_ip, exp_loc, can_write_s = sys.argv[1:6]
+can_write = (can_write_s == "1")
+try:
+    d = json.loads(raw)
+except Exception:
+    sys.exit(0)
+if not isinstance(d, dict) or d.get("success") is False:
+    sys.exit(0)
+conn = d.get("connection") if isinstance(d.get("connection"), dict) else {}
+asn = str(conn.get("asn") or "")
+org = str(conn.get("org") or conn.get("isp") or "")
+cc = str(d.get("country_code") or "").upper()
+if not asn and not cc:
+    sys.exit(0)
+errs = []
+if exp_loc and cc and cc != exp_loc.upper():
+    errs.append(f"geo country mismatch ({cc} != {exp_loc.upper()})")
+if os.path.isfile(base_path) and not os.path.islink(base_path):
+    try:
+        prev = json.load(open(base_path, encoding="utf-8"))
+        if isinstance(prev, dict) and prev.get("ip") == exp_ip:
+            prev_asn = str(prev.get("asn") or "")
+            prev_cc = str(prev.get("country") or "").upper()
+            if prev_asn and asn and prev_asn != asn:
+                errs.append(f"ASN changed ({prev_asn} -> {asn})")
+            if prev_cc and cc and prev_cc != cc:
+                errs.append(f"baseline country changed ({prev_cc} -> {cc})")
+    except Exception:
+        pass
+elif can_write and not errs:
+    payload = {
+        "ip": exp_ip,
+        "country": cc,
+        "asn": asn,
+        "org": org,
+        "updatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(base_path), prefix=".asn-baseline.")
+        try:
+            os.fchmod(fd, 0o640)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            os.replace(tmp, base_path)
+        except Exception:
+            os.unlink(tmp)
+    except OSError:
+        pass
+if errs:
+    print("; ".join(errs))
+PY
+)
+    if [[ -n "$asn_err" ]]; then
+      add_fail "ASN/country baseline drift: $asn_err"
+    fi
+  fi
   local code
   code=$(curl -4 -sS -o /dev/null -w "%{http_code}" --max-time 8 https://api.anthropic.com 2>/dev/null || echo "000")
   if [[ "$code" == "000" ]]; then
@@ -647,9 +753,19 @@ case "$MODE" in
     echo "2. Stopping background Claude agents..."
     "${CLAUDE_REAL_BIN:-claude}" daemon stop 2>/dev/null || true
     if (( LOGOUT_RC != 0 )); then
+      if [[ ! -e /home/claude/.claude/.credentials.json ]]; then
+        log_event "DECOMMISSION" "already logged out on $EXPECTED_IPV4 (credentials absent)"
+        echo "3. Credentials already absent on $EXPECTED_IPV4. Wait 15 minutes before signing in on a new IP."
+        exit 0
+      fi
       log_event "DECOMMISSION_WARN" "auth logout exited ${LOGOUT_RC} on $EXPECTED_IPV4"
       echo "WARNING: 'claude auth logout' returned exit ${LOGOUT_RC}. Verify /home/claude/.claude/.credentials.json is removed before shutting down." >&2
       exit "$LOGOUT_RC"
+    fi
+    if [[ -e /home/claude/.claude/.credentials.json ]]; then
+      log_event "DECOMMISSION_WARN" "credentials still present after logout on $EXPECTED_IPV4"
+      echo "WARNING: /home/claude/.claude/.credentials.json still exists after logout." >&2
+      exit 1
     fi
     log_event "DECOMMISSION" "clean logout completed on $EXPECTED_IPV4"
     echo "3. Clean logout complete. Wait 15 minutes before signing in on a new IP."

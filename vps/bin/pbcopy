@@ -20,7 +20,15 @@ import time
 
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
 PBCOPY_SHA_PATH = f"/run/user/{os.getuid()}/cc-pbcopy.sha256"
+CLIP_IMAGE_TOKEN_PATH = f"/run/user/{os.getuid()}/cc-clip/.token"
 MAX_BYTES = 2 * 1024 * 1024
+
+
+def _invalidate_image_reaper_token() -> None:
+    try:
+        os.unlink(CLIP_IMAGE_TOKEN_PATH)
+    except OSError:
+        pass
 
 
 def _retry_budget_s() -> float:
@@ -91,6 +99,9 @@ def main() -> int:
         print("pbcopy: input exceeds 2 MiB cap", file=sys.stderr)
         return 1
     text = data.decode("utf-8", errors="replace")
+
+    # Invalidate any pending image-clipboard reaper token so it never touches newly copied text
+    _invalidate_image_reaper_token()
 
     # Best-effort mirror to local Xvfb :99 clipboard even when DISPLAY is unset (e.g. non-tmux SSH)
     if shutil.which("xclip"):

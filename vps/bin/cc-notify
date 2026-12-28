@@ -4,47 +4,82 @@
 Usage:
   cc-notify "Build finished"
   cc-notify "Frontier" "Tests passed"
+  cc-notify --from-hook < notification_event.json
 """
 from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import socket
+import subprocess
 import sys
 import time
 
 SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
+SESSION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+SKIP_HOOK_TYPES = {"heartbeat", "ping", "status", "debug"}
 
 
-def _retry_budget_s() -> float:
+def _retry_budget_s(*, from_hook: bool = False) -> float:
     raw = os.environ.get("CC_BRIDGE_RETRY_SEC")
     if raw is not None:
         try:
             return max(0.0, float(raw))
         except ValueError:
             return 0.0
+    if from_hook:
+        return 0.5
     return 4.5 if SOCK_PATH.startswith("/run/user/") else 0.3
 
 
-def main() -> int:
-    if len(sys.argv) < 2:
-        print('Usage: cc-notify ["Title"] "Message"', file=sys.stderr)
-        return 2
-    if len(sys.argv) == 2:
-        title, body = "Frontier VPS", sys.argv[1]
-    else:
-        title, body = sys.argv[1], " ".join(sys.argv[2:])
+def _detect_tmux_session() -> str:
+    if not os.environ.get("TMUX") or not shutil.which("tmux"):
+        return ""
+    try:
+        r = subprocess.run(
+            ["tmux", "display-message", "-p", "#S"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if r.returncode == 0:
+            sess = r.stdout.strip()
+            if SESSION_RE.fullmatch(sess):
+                return sess
+    except Exception:
+        pass
+    return ""
 
-    payload = (json.dumps({"action": "notify", "title": title, "body": body}, ensure_ascii=False) + "\n").encode("utf-8")
-    deadline = time.monotonic() + _retry_budget_s()
-    resp: dict = {}
+
+def _send_notification(
+    title: str,
+    message: str,
+    *,
+    subtitle: str = "",
+    session: str = "",
+    from_hook: bool = False,
+) -> tuple[bool, str]:
+    payload_obj: dict[str, str] = {
+        "action": "notify",
+        "title": title,
+        "body": message,
+        "message": message,
+    }
+    if subtitle:
+        payload_obj["subtitle"] = subtitle
+    if session and SESSION_RE.fullmatch(session):
+        payload_obj["session"] = session
+    payload = (json.dumps(payload_obj, ensure_ascii=False) + "\n").encode("utf-8")
+    deadline = time.monotonic() + _retry_budget_s(from_hook=from_hook)
     last_err: Exception | None = None
     while True:
         try:
             if not os.path.exists(SOCK_PATH):
                 raise FileNotFoundError(f"client bridge socket unavailable at {SOCK_PATH}")
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(8.0)
+                s.settimeout(2.0 if from_hook else 8.0)
                 s.connect(SOCK_PATH)
                 s.sendall(payload)
                 s.shutdown(socket.SHUT_WR)
@@ -58,23 +93,100 @@ def main() -> int:
             if not raw_resp:
                 raise ConnectionResetError("empty response from client bridge")
             resp = json.loads(raw_resp)
-            last_err = None
-            break
+            if not resp.get("ok"):
+                return False, str(resp.get("error") or "unknown error")
+            return True, ""
         except OSError as exc:
             last_err = exc
             if time.monotonic() >= deadline:
                 break
-            time.sleep(0.25)
+            time.sleep(0.15 if from_hook else 0.25)
         except Exception as exc:
-            print(f"cc-notify: {exc}", file=sys.stderr)
-            return 1
+            return False, str(exc)
+    return False, str(last_err or f"client bridge socket unavailable at {SOCK_PATH}")
 
-    if last_err is not None:
-        print(f"cc-notify: {last_err}", file=sys.stderr)
-        return 1
 
-    if not resp.get("ok"):
-        print(f"cc-notify: {resp.get('error', 'unknown error')}", file=sys.stderr)
+def _handle_from_hook() -> int:
+    try:
+        raw = sys.stdin.buffer.read(65536).decode("utf-8", errors="replace").strip()
+    except Exception:
+        return 0
+    if not raw:
+        return 0
+    try:
+        evt = json.loads(raw)
+    except Exception:
+        return 0
+    if not isinstance(evt, dict):
+        return 0
+
+    ntype = str(evt.get("notification_type") or evt.get("type") or "").strip().lower()
+    if ntype in SKIP_HOOK_TYPES:
+        return 0
+
+    raw_msg = evt.get("message")
+    if raw_msg is None:
+        raw_msg = evt.get("body")
+    message = str(raw_msg or "").strip()
+    if not message:
+        return 0
+
+    raw_title = str(evt.get("title") or "").strip()
+    title = raw_title or "Claude Code"
+
+    subtitle = str(evt.get("subtitle") or "").strip()
+    if not subtitle:
+        cwd = str(evt.get("cwd") or "").strip()
+        if cwd:
+            base = os.path.basename(cwd.rstrip("/"))
+            if base:
+                subtitle = base
+
+    session = str(evt.get("session") or "").strip()
+    if not SESSION_RE.fullmatch(session):
+        session = _detect_tmux_session()
+
+    try:
+        _send_notification(title, message, subtitle=subtitle, session=session, from_hook=True)
+    except Exception:
+        pass
+    return 0
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if "--from-hook" in args:
+        return _handle_from_hook()
+
+    session = ""
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print('Usage: cc-notify [--session <name>] ["Title"] "Message" | cc-notify --from-hook')
+            return 0
+        if a == "--session" and i + 1 < len(args):
+            session = args[i + 1].strip()
+            i += 2
+            continue
+        positional.append(a)
+        i += 1
+
+    if not positional:
+        print('Usage: cc-notify ["Title"] "Message"', file=sys.stderr)
+        return 2
+    if len(positional) == 1:
+        title, body = "Frontier", positional[0]
+    else:
+        title, body = positional[0], " ".join(positional[1:])
+
+    if not session or not SESSION_RE.fullmatch(session):
+        session = _detect_tmux_session()
+
+    ok, err = _send_notification(title, body, session=session, from_hook=False)
+    if not ok:
+        print(f"cc-notify: {err}", file=sys.stderr)
         return 1
     return 0
 

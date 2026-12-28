@@ -24,6 +24,8 @@ import ipaddress
 import json
 import os
 import re
+import secrets
+import selectors
 import shlex
 import shutil
 import socket
@@ -34,11 +36,12 @@ import threading
 import time
 import unicodedata
 from pathlib import Path, PurePosixPath
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urlparse, urlsplit, urlunparse
 
 HOME = Path.home()
 FRONTIER_DIR = HOME / ".frontier"
 SOCK_PATH = Path(os.environ.get("CC_MAC_BRIDGE_LOCAL_SOCK") or (FRONTIER_DIR / "mac-bridge.sock"))
+LOCAL_CTL_SOCK_PATH = Path(os.environ.get("CC_MAC_BRIDGE_LOCAL_CTL_SOCK") or (FRONTIER_DIR / "mac-bridge-local.sock"))
 TARGET_ENV_FILE = FRONTIER_DIR / "target.env"
 PROJECTS_FILE = Path(os.environ.get("CC_BRIDGE_PROJECTS_FILE") or (FRONTIER_DIR / "projects.json"))
 MIRRORED_PORTS_FILE = FRONTIER_DIR / "mirrored-ports.json"
@@ -67,9 +70,10 @@ _PULL_REQ_STATES: dict[str, dict] = {}
 # Strictly non-active document/media/text formats (no .html/.htm/.svg, no legacy macro .doc/.xls/.ppt)
 SAFE_OPEN_EXTS = {
     ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".heic", ".avif", ".bmp", ".tiff", ".epub",
     ".csv", ".tsv", ".xlsx", ".docx", ".pptx", ".odt", ".ods", ".odp", ".rtf",
     ".txt", ".md", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".log", ".sql",
-    ".mp4", ".mov", ".mp3", ".wav", ".m4a",
+    ".mp4", ".mov", ".webm", ".mkv", ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac",
 }
 # Extensions refused even for reveal-only ~/Downloads delivery (macOS/Windows executables & launchers)
 UNSAFE_DOWNLOAD_EXTS = {
@@ -77,6 +81,82 @@ UNSAFE_DOWNLOAD_EXTS = {
     ".terminal", ".webloc", ".inetloc", ".url", ".exe", ".msi", ".bat", ".cmd",
     ".ps1", ".vbs", ".jar", ".lnk",
 }
+
+ANTHROPIC_DOMAINS = (
+    "claude.ai",
+    "claude.com",
+    "anthropic.com",
+    "clau.de",
+    "anthropic.io",
+    "claude.gg",
+    "claude-ai.com",
+    "anthropic.ai",
+)
+OAUTH_REDIRECT_KEYS = {"redirect_uri", "continue", "return_to", "next", "callback", "state"}
+SUPPORTED_IDE_EDITORS = ("code", "cursor", "windsurf", "agy", "zed")
+SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def get_ssh_alias() -> str:
+    env_alias = (os.environ.get("CC_SSH_ALIAS") or "").strip()
+    if env_alias and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", env_alias):
+        return env_alias
+    tenv = _load_target_env_map()
+    t_alias = (tenv.get("CC_SSH_ALIAS") or "").strip()
+    if t_alias and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", t_alias):
+        return t_alias
+    return SSH_ALIAS or "frontier-vps"
+
+
+def _is_quarantined_or_translocated(path_str: str) -> bool:
+    """Reject AppTranslocated, ~/Downloads-hosted, or unapproved Gatekeeper-quarantined CLI binaries."""
+    try:
+        raw_p = Path(path_str)
+        res_p = raw_p.resolve(strict=False)
+    except OSError:
+        return True
+    s_raw = str(raw_p)
+    s_res = str(res_p)
+    if "/AppTranslocation/" in s_raw or "/AppTranslocation/" in s_res:
+        return True
+    dl_roots = []
+    for base in (HOME / "Downloads", DOWNLOADS_DIR):
+        try:
+            dl_roots.append(base.resolve(strict=False))
+        except OSError:
+            pass
+    for dl_root in dl_roots:
+        for cand_p in (raw_p, res_p):
+            try:
+                cand_p.relative_to(dl_root)
+                return True
+            except ValueError:
+                pass
+    if sys.platform == "darwin" and os.path.exists("/usr/bin/xattr"):
+        check_targets = [s_res]
+        for anc in (res_p, *res_p.parents):
+            if anc.name.lower().endswith(".app"):
+                check_targets.append(str(anc))
+                break
+        for tgt in check_targets:
+            try:
+                r = subprocess.run(
+                    ["/usr/bin/xattr", "-p", "com.apple.quarantine", tgt],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                if r.returncode == 0 and r.stdout.strip():
+                    first_hex = r.stdout.strip().split(";", 1)[0]
+                    try:
+                        flags = int(first_hex, 16)
+                        if (flags & 0x0040) == 0:
+                            return True
+                    except ValueError:
+                        return True
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+    return False
 
 
 def resolve_ide_cli(editor: str) -> str | None:
@@ -87,7 +167,6 @@ def resolve_ide_cli(editor: str) -> str | None:
             "/usr/local/bin/code",
             "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
             str(HOME / "Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
-            str(HOME / "Downloads/Visual Studio Code.app/Contents/Resources/app/bin/code"),
         ]
     elif editor == "cursor":
         candidates = [
@@ -97,12 +176,39 @@ def resolve_ide_cli(editor: str) -> str | None:
             "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
             str(HOME / "Applications/Cursor.app/Contents/Resources/app/bin/cursor"),
         ]
+    elif editor == "windsurf":
+        candidates = [
+            str(HOME / ".local/bin/windsurf"),
+            "/opt/homebrew/bin/windsurf",
+            "/usr/local/bin/windsurf",
+            "/Applications/Windsurf.app/Contents/Resources/app/bin/windsurf",
+            str(HOME / "Applications/Windsurf.app/Contents/Resources/app/bin/windsurf"),
+        ]
+    elif editor == "agy":
+        candidates = [
+            str(HOME / ".local/bin/agy"),
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+            str(HOME / "Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+        ]
+    elif editor == "zed":
+        candidates = [
+            str(HOME / ".local/bin/zed"),
+            "/opt/homebrew/bin/zed",
+            "/usr/local/bin/zed",
+            "/Applications/Zed.app/Contents/MacOS/cli",
+            str(HOME / "Applications/Zed.app/Contents/MacOS/cli"),
+        ]
     else:
         return None
     for c in candidates:
-        if os.path.isfile(c) and os.access(c, os.X_OK):
+        if os.path.isfile(c) and os.access(c, os.X_OK) and not _is_quarantined_or_translocated(c):
             return c
-    return shutil.which(editor)
+    found = shutil.which(editor)
+    if found and not _is_quarantined_or_translocated(found):
+        return found
+    return None
 
 
 def resolve_push_helper() -> Path:
@@ -214,14 +320,29 @@ def load_protected_ports() -> set[int]:
     return ports
 
 
-def load_mirrored_ports() -> set[int]:
+def load_port_mappings() -> dict[int, int]:
+    """Return `{remote_port: local_port}` from `mirrored-ports.json`."""
+    out: dict[int, int] = {}
     if MIRRORED_PORTS_FILE.is_file():
         try:
             d = json.loads(MIRRORED_PORTS_FILE.read_text(encoding="utf-8"))
-            return {int(p) for p in (d.get("ports") or []) if isinstance(p, int)}
+            raw_map = d.get("portMappings")
+            if isinstance(raw_map, dict):
+                for rk, lv in raw_map.items():
+                    if str(rk).isdigit() and isinstance(lv, int):
+                        rp, lp = int(rk), int(lv)
+                        if 1024 <= rp <= 65535 and 1024 <= lp <= 65535:
+                            out[rp] = lp
+            for p in (d.get("ports") or []):
+                if isinstance(p, int) and 1024 <= p <= 65535 and p not in out:
+                    out[p] = p
         except Exception:
             pass
-    return set()
+    return out
+
+
+def load_mirrored_ports() -> set[int]:
+    return set(load_port_mappings().keys())
 
 
 def resolve_project_entry(project_name: str | None) -> tuple[Path | None, str | None]:
@@ -277,19 +398,23 @@ def wait_for_synced_path(raw_target: Path, mut_name: str | None, dry_run: bool) 
     return raw_target.exists()
 
 
-def send_hud_notification(title: str, subtitle: str, style: str = "info") -> bool:
+def send_ui_socket_message(payload_obj: dict) -> bool:
     sock_path = FRONTIER_DIR / "ui.sock"
     if not sock_path.exists():
         return False
-    payload = (json.dumps({"style": style, "title": title, "subtitle": subtitle}, ensure_ascii=False) + "\n").encode("utf-8")
+    payload = (json.dumps(payload_obj, ensure_ascii=False) + "\n").encode("utf-8")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(0.3)
+            s.settimeout(0.35)
             s.connect(str(sock_path))
             s.sendall(payload)
         return True
     except OSError:
         return False
+
+
+def send_hud_notification(title: str, subtitle: str, style: str = "info") -> bool:
+    return send_ui_socket_message({"style": style, "title": title, "subtitle": subtitle})
 
 
 def open_cmd() -> str:
@@ -298,10 +423,131 @@ def open_cmd() -> str:
     return shutil.which("xdg-open") or "xdg-open"
 
 
+def open_path_or_url_on_desktop(target: str) -> None:
+    if sys.platform == "darwin":
+        spawn_detached(["/usr/bin/open", target])
+        return
+
+    def _run_linux() -> None:
+        cmd = [open_cmd(), target]
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            if r.returncode != 0:
+                hydrate_linux_graphical_env(force=True)
+                subprocess.run([open_cmd(), target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run_linux, daemon=True).start()
+
+
+def reveal_path_on_desktop(target: Path) -> None:
+    if sys.platform == "darwin":
+        spawn_detached(["/usr/bin/open", "-R", str(target)])
+        return
+
+    def _run_linux_reveal() -> None:
+        file_uri = f"file://{quote(str(target), safe='/')}"
+        for _attempt in (1, 2):
+            if shutil.which("gdbus"):
+                try:
+                    r = subprocess.run(
+                        [
+                            "gdbus", "call", "--session",
+                            "--dest", "org.freedesktop.FileManager1",
+                            "--object-path", "/org/freedesktop/FileManager1",
+                            "--method", "org.freedesktop.FileManager1.ShowItems",
+                            f"['{file_uri}']", "",
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4,
+                    )
+                    if r.returncode == 0:
+                        return
+                except Exception:
+                    pass
+            if shutil.which("dbus-send"):
+                try:
+                    r = subprocess.run(
+                        [
+                            "dbus-send", "--session",
+                            "--dest=org.freedesktop.FileManager1",
+                            "--type=method_call",
+                            "/org/freedesktop/FileManager1",
+                            "org.freedesktop.FileManager1.ShowItems",
+                            f"array:string:{file_uri}",
+                            "string:",
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4,
+                    )
+                    if r.returncode == 0:
+                        return
+                except Exception:
+                    pass
+            if _attempt == 1:
+                hydrate_linux_graphical_env(force=True)
+        open_path_or_url_on_desktop(str(target.parent if not target.is_dir() else target))
+
+    threading.Thread(target=_run_linux_reveal, daemon=True).start()
+
+
 def is_anthropic_host(host: str) -> bool:
     h = host.lower().rstrip(".")
-    domains = ("claude.ai", "claude.com", "anthropic.com", "clau.de", "anthropic.io", "claude.gg")
-    return h in domains or any(h.endswith("." + d) for d in domains)
+    return h in ANTHROPIC_DOMAINS or any(h.endswith("." + d) for d in ANTHROPIC_DOMAINS)
+
+
+def _deep_unquote(val: str, max_depth: int = 4) -> str:
+    cur = val
+    for _ in range(max_depth):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _string_contains_anthropic_target(raw: str, *, check_bare_host: bool = False) -> bool:
+    if not raw:
+        return False
+    decoded = _deep_unquote(raw)
+    for m in re.finditer(r"https?://([A-Za-z0-9._-]+)", decoded, re.I):
+        if is_anthropic_host(m.group(1)):
+            return True
+    try:
+        p = urlparse(decoded)
+        if p.hostname and is_anthropic_host(p.hostname):
+            return True
+    except ValueError:
+        pass
+    if check_bare_host:
+        for tok in re.findall(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", decoded):
+            if is_anthropic_host(tok):
+                return True
+    return False
+
+
+def url_targets_anthropic(url: str) -> bool:
+    """Return True if URL host OR URL-decoded OAuth/redirect query/fragment targets any Anthropic domain."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host and is_anthropic_host(host):
+        return True
+    if parsed.query:
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True):
+            is_redirect_key = k.strip().lower() in OAUTH_REDIRECT_KEYS
+            if _string_contains_anthropic_target(v, check_bare_host=is_redirect_key):
+                return True
+        if _string_contains_anthropic_target(parsed.query, check_bare_host=False):
+            return True
+    if parsed.fragment and _string_contains_anthropic_target(parsed.fragment, check_bare_host=False):
+        return True
+    return False
 
 
 def is_local_or_loopback_host(host: str) -> bool:
@@ -499,16 +745,21 @@ def is_local_port_in_use(port: int) -> bool:
     return False
 
 
-def record_mirrored_port(port: int) -> None:
+def record_mirrored_port(remote_port: int, local_port: int | None = None) -> None:
     try:
-        ports = load_mirrored_ports()
-        ports.add(port)
+        mappings = load_port_mappings()
+        mappings[remote_port] = local_port if local_port is not None else remote_port
         FRONTIER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=str(FRONTIER_DIR), prefix=".mirrored-ports.", suffix=".tmp")
         try:
             os.fchmod(fd, 0o600)
+            payload = {
+                "ports": sorted(mappings.keys()),
+                "portMappings": {str(rp): lp for rp, lp in sorted(mappings.items())},
+                "ts": int(time.time()),
+            }
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps({"ports": sorted(ports), "ts": int(time.time())}) + "\n")
+                f.write(json.dumps(payload) + "\n")
             os.replace(tmp_name, MIRRORED_PORTS_FILE)
         except Exception:
             try:
@@ -520,26 +771,81 @@ def record_mirrored_port(port: int) -> None:
         pass
 
 
-def ensure_local_port_forward(port: int) -> bool:
-    if not (1024 <= port <= 65535) or port in load_protected_ports():
-        return False
-    if port in load_mirrored_ports():
-        return True
-    if is_local_port_in_use(port):
-        return False
+def _pick_free_local_port(remote_port: int, protected: set[int]) -> int | None:
+    if not is_local_port_in_use(remote_port):
+        return remote_port
+    remapped = remote_port + 10000
+    for offset in range(0, 64):
+        cand = remapped + offset
+        if 1024 <= cand <= 65535 and cand not in protected and not is_local_port_in_use(cand):
+            return cand
+    for _ in range(16):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            ep = int(s.getsockname()[1])
+        except OSError:
+            return None
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        if 1024 <= ep <= 65535 and ep not in protected and not is_local_port_in_use(ep):
+            return ep
+    return None
+
+
+def ensure_local_port_forward(remote_port: int) -> int | None:
+    protected = load_protected_ports()
+    if not (1024 <= remote_port <= 65535) or remote_port in protected:
+        return None
+    mappings = load_port_mappings()
+    if remote_port in mappings:
+        mapped_local = mappings[remote_port]
+        if 1024 <= mapped_local <= 65535 and mapped_local not in protected and is_local_port_in_use(mapped_local):
+            return mapped_local
+    local_port = _pick_free_local_port(remote_port, protected)
+    if local_port is None:
+        return None
+    alias = get_ssh_alias()
     r = subprocess.run(
-        ["ssh", "-O", "forward", "-L", f"127.0.0.1:{port}:127.0.0.1:{port}", SSH_ALIAS],
+        ["ssh", "-O", "forward", "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}", alias],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         timeout=5,
     )
     if r.returncode == 0:
-        record_mirrored_port(port)
-        return True
-    return False
+        try:
+            subprocess.run(
+                ["ssh", "-O", "forward", "-L", f"[::1]:{local_port}:127.0.0.1:{remote_port}", alias],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        record_mirrored_port(remote_port, local_port)
+        return local_port
+    return None
 
 
-def handle_payload(req: dict) -> dict:
+def _rewrite_url_port(url: str, new_port: int) -> str:
+    parsed = urlparse(url)
+    host = parsed.hostname or "127.0.0.1"
+    auth = ""
+    if parsed.username is not None:
+        auth = parsed.username
+        if parsed.password is not None:
+            auth += f":{parsed.password}"
+        auth += "@"
+    netloc = f"{auth}{host}:{new_port}"
+    return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+
+
+def handle_payload(req: dict, *, local_only: bool = False) -> dict:
     global _LAST_CONFIRM_DENY_TS
     action = req.get("action")
     dry_run = bool(req.get("dry_run")) or os.environ.get("CC_BRIDGE_DRY_RUN") == "1"
@@ -559,7 +865,7 @@ def handle_payload(req: dict) -> dict:
             return {"ok": False, "error": "invalid url"}
         host = parsed.hostname.lower().rstrip(".")
 
-        if is_anthropic_host(host):
+        if url_targets_anthropic(url):
             if dry_run:
                 return {"ok": True, "route": "cc-auth-browser", "url": url}
             auth_bin = resolve_auth_browser()
@@ -579,15 +885,21 @@ def handle_payload(req: dict) -> dict:
                 return {"ok": False, "error": f"non-canonical local host '{host}' is refused"}
             if port is None or port in protected_ports or not (1024 <= port <= 65535):
                 return {"ok": False, "error": f"port {port} is protected or invalid"}
-            if not dry_run:
-                if not ensure_local_port_forward(port):
-                    return {"ok": False, "error": f"failed to forward localhost:{port}"}
-                spawn_detached([open_cmd(), url])
-            return {"ok": True, "route": "localhost-forward", "port": port, "url": url}
+            if dry_run:
+                mappings = load_port_mappings()
+                mapped_p = mappings.get(port, port)
+                out_url = _rewrite_url_port(url, mapped_p) if mapped_p != port else url
+                return {"ok": True, "route": "localhost-forward", "port": mapped_p, "remote_port": port, "url": out_url}
+            local_p = ensure_local_port_forward(port)
+            if local_p is None:
+                return {"ok": False, "error": f"failed to forward localhost:{port}"}
+            out_url = _rewrite_url_port(url, local_p) if local_p != port else url
+            open_path_or_url_on_desktop(out_url)
+            return {"ok": True, "route": "localhost-forward", "port": local_p, "remote_port": port, "url": out_url}
 
         if dry_run:
             return {"ok": True, "route": "mac-open-url", "url": url}
-        spawn_detached([open_cmd(), url])
+        open_path_or_url_on_desktop(url)
         return {"ok": True, "route": "mac-open-url"}
 
     if action == "open_synced":
@@ -619,12 +931,10 @@ def handle_payload(req: dict) -> dict:
                 return {"ok": False, "error": err}
         if dry_run:
             return {"ok": True, "route": "reveal-synced" if reveal else "open-synced", "path": str(target)}
-        if reveal and sys.platform == "darwin":
-            spawn_detached(["/usr/bin/open", "-R", str(target)])
-        elif reveal:
-            spawn_detached([open_cmd(), str(target.parent)])
+        if reveal:
+            reveal_path_on_desktop(target)
         else:
-            spawn_detached([open_cmd(), str(target)])
+            open_path_or_url_on_desktop(str(target))
         return {"ok": True, "route": "reveal-synced" if reveal else "open-synced", "path": str(target)}
 
     if action == "deliver_and_open_synced":
@@ -720,12 +1030,10 @@ def handle_payload(req: dict) -> dict:
                 pass
         if dry_run:
             return {"ok": True, "route": "deliver-reveal-synced" if reveal else "deliver-open-synced", "path": str(target), "bytes": len(data)}
-        if reveal and sys.platform == "darwin":
-            spawn_detached(["/usr/bin/open", "-R", str(target)])
-        elif reveal:
-            spawn_detached([open_cmd(), str(target.parent)])
+        if reveal:
+            reveal_path_on_desktop(target)
         else:
-            spawn_detached([open_cmd(), str(target)])
+            open_path_or_url_on_desktop(str(target))
         return {"ok": True, "route": "deliver-reveal-synced" if reveal else "deliver-open-synced", "path": str(target), "bytes": len(data)}
 
     if action == "open_synced_dir":
@@ -752,10 +1060,10 @@ def handle_payload(req: dict) -> dict:
             return {"ok": False, "error": "application bundles are refused"}
         if dry_run:
             return {"ok": True, "route": "reveal-synced-dir" if reveal else "open-synced-dir", "path": str(target)}
-        if reveal and sys.platform == "darwin":
-            spawn_detached(["/usr/bin/open", "-R", str(target)])
+        if reveal:
+            reveal_path_on_desktop(target)
         else:
-            spawn_detached([open_cmd(), str(target)])
+            open_path_or_url_on_desktop(str(target))
         return {"ok": True, "route": "reveal-synced-dir" if reveal else "open-synced-dir", "path": str(target)}
 
     if action == "save_to_downloads":
@@ -800,10 +1108,7 @@ def handle_payload(req: dict) -> dict:
         quarantine_and_strip_exec(dest)
         if dry_run:
             return {"ok": True, "route": "mac-downloads", "path": str(dest), "bytes": len(data)}
-        if sys.platform == "darwin":
-            spawn_detached(["/usr/bin/open", "-R", str(dest)])
-        else:
-            spawn_detached([open_cmd(), str(dl_dir)])
+        reveal_path_on_desktop(dest)
         return {"ok": True, "route": "mac-downloads", "path": str(dest), "bytes": len(data)}
 
     if action == "pull_to_downloads":
@@ -978,10 +1283,7 @@ def handle_payload(req: dict) -> dict:
             except Exception as post_exc:
                 shutil.rmtree(dest, ignore_errors=True) if is_dir else dest.unlink(missing_ok=True)
                 return {"ok": False, "error": f"post-download sanitization failed: {post_exc}"[:200]}
-            if sys.platform == "darwin":
-                spawn_detached(["/usr/bin/open", "-R", str(dest)])
-            else:
-                spawn_detached([open_cmd(), str(dl_dir)])
+            reveal_path_on_desktop(dest)
             return {"ok": True, "route": "pull-downloads", "path": str(dest), "is_dir": is_dir}
 
         if pull_entry is None:
@@ -1029,7 +1331,7 @@ def handle_payload(req: dict) -> dict:
         quarantine_and_strip_exec(dest)
         if dry_run:
             return {"ok": True, "route": "open-pushed-cache", "path": str(dest), "bytes": len(data)}
-        spawn_detached([open_cmd(), str(dest)])
+        open_path_or_url_on_desktop(str(dest))
         return {"ok": True, "route": "open-pushed-cache", "path": str(dest), "bytes": len(data)}
 
     if action == "set_clipboard":
@@ -1062,8 +1364,9 @@ def handle_payload(req: dict) -> dict:
 
     if action == "open_ide":
         editor = str(req.get("editor") or "").strip().lower()
-        if editor not in ("code", "cursor"):
+        if editor not in SUPPORTED_IDE_EDITORS:
             return {"ok": False, "error": f"unsupported editor: {editor}"}
+
         def validate_ide_remote_path(val: object) -> tuple[str | None, str | None]:
             if (
                 not isinstance(val, str)
@@ -1102,25 +1405,49 @@ def handle_payload(req: dict) -> dict:
             return {"ok": False, "error": "invalid line number"}
         if col is not None and (not isinstance(col, int) or isinstance(col, bool) or not (1 <= col <= 1_000_000)):
             return {"ok": False, "error": "invalid column number"}
+        window_mode = str(req.get("window_mode") or "").strip().lower()
+        if window_mode not in ("", "new", "reuse"):
+            window_mode = ""
 
+        alias = get_ssh_alias()
         cli_bin = resolve_ide_cli(editor)
         if not cli_bin and not dry_run:
-            # macOS fallback: open via vscode:// or cursor:// Remote-SSH URI when CLI is not installed in PATH
+            # macOS fallback: open via IDE Remote-SSH URI when CLI is not installed in PATH
             if sys.platform == "darwin" and norm_diff_path is None:
-                scheme = "vscode" if editor == "code" else "cursor"
+                scheme_map = {
+                    "code": "vscode",
+                    "cursor": "cursor",
+                    "windsurf": "windsurf",
+                    "agy": "antigravity",
+                    "zed": "zed",
+                }
+                scheme = scheme_map[editor]
                 enc_path = quote(norm_path, safe="/:")
                 suffix = f":{line}:{col or 1}" if (target_type == "file" and line is not None) else ""
-                uri = f"{scheme}://vscode-remote/ssh-remote+{quote(SSH_ALIAS, safe='')}{enc_path}{suffix}"
+                if editor == "zed":
+                    uri = f"zed://ssh/{quote(alias, safe='')}{enc_path}{suffix}"
+                else:
+                    uri = f"{scheme}://vscode-remote/ssh-remote+{quote(alias, safe='')}{enc_path}{suffix}"
                 spawn_detached(["/usr/bin/open", uri])
                 return {"ok": True, "route": f"ide-{editor}-uri"}
             return {"ok": False, "error": f"{editor} CLI not found on client"}
+
         cli_cmd = cli_bin or editor
-        if norm_diff_path is not None:
-            argv = [cli_cmd, "--remote", f"ssh-remote+{SSH_ALIAS}", "--diff", norm_path, norm_diff_path]
+        win_flags: list[str] = []
+        if window_mode == "new":
+            win_flags = ["-n"] if editor == "zed" else ["--new-window"]
+        elif window_mode == "reuse":
+            win_flags = ["-r"] if editor == "zed" else ["--reuse-window"]
+
+        if editor == "zed":
+            loc = f"{norm_path}:{line}:{col or 1}" if (target_type == "file" and line is not None) else norm_path
+            argv = [cli_cmd, *win_flags, f"ssh://{alias}{loc}"]
+        elif norm_diff_path is not None:
+            argv = [cli_cmd, *win_flags, "--remote", f"ssh-remote+{alias}", "--diff", norm_path, norm_diff_path]
         elif target_type == "file" and line is not None:
-            argv = [cli_cmd, "--remote", f"ssh-remote+{SSH_ALIAS}", "--goto", f"{norm_path}:{line}:{col or 1}"]
+            argv = [cli_cmd, *win_flags, "--remote", f"ssh-remote+{alias}", "--goto", f"{norm_path}:{line}:{col or 1}"]
         else:
-            argv = [cli_cmd, "--remote", f"ssh-remote+{SSH_ALIAS}", norm_path]
+            argv = [cli_cmd, *win_flags, "--remote", f"ssh-remote+{alias}", norm_path]
         if dry_run:
             return {"ok": True, "route": f"ide-{editor}", "argv": argv}
         spawn_detached(argv)
@@ -1234,21 +1561,115 @@ def handle_payload(req: dict) -> dict:
             return re.sub(r" {2,}", " ", s).strip()
 
         title = (_clean_text(str(req.get("title") or "Frontier")) or "Frontier")[:80]
-        body = _clean_text(str(req.get("body") or ""))[:240]
+        subtitle = _clean_text(str(req.get("subtitle") or ""))[:120]
+        raw_msg = req.get("message") if req.get("message") is not None else req.get("body")
+        body = _clean_text(str(raw_msg or ""))[:240]
+        raw_session = str(req.get("session") or "").strip()
+        session = raw_session if SESSION_NAME_RE.fullmatch(raw_session) else ""
         if dry_run:
-            return {"ok": True, "route": "mac-notify", "title": title, "body": body}
+            out_n: dict[str, object] = {"ok": True, "route": "mac-notify", "title": title, "body": body, "message": body}
+            if subtitle:
+                out_n["subtitle"] = subtitle
+            if session:
+                out_n["session"] = session
+            return out_n
         if sys.platform == "darwin":
-            send_hud_notification(title, body, style="info")
-            script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
-            spawn_detached(["/usr/bin/osascript", "-e", script, "--", body, title])
+            ui_payload: dict[str, str] = {
+                "type": "notify",
+                "style": "info",
+                "title": title,
+                "message": body,
+            }
+            if subtitle:
+                ui_payload["subtitle"] = subtitle
+            if session:
+                ui_payload["session"] = session
+            delivered_ui = send_ui_socket_message(ui_payload)
+            if not delivered_ui:
+                script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
+                spawn_detached(["/usr/bin/osascript", "-e", script, "--", body, title])
         elif shutil.which("notify-send"):
             spawn_detached(["notify-send", "--", title, body])
         return {"ok": True, "route": "mac-notify"}
 
+    if action == "start_qr_proxy":
+        if not local_only:
+            return {"ok": False, "error": "start_qr_proxy is restricted to local client control"}
+        remote_port_raw = req.get("remote_port")
+        if not isinstance(remote_port_raw, int) or isinstance(remote_port_raw, bool):
+            return {"ok": False, "error": "invalid remote_port"}
+        remote_port = int(remote_port_raw)
+        if not (1024 <= remote_port <= 65535) or remote_port in protected_ports:
+            return {"ok": False, "error": f"port {remote_port} is protected or invalid"}
+
+        mappings = load_port_mappings()
+        local_port_raw = req.get("local_port")
+        if local_port_raw is None:
+            local_port = mappings.get(remote_port, remote_port)
+        elif isinstance(local_port_raw, int) and not isinstance(local_port_raw, bool):
+            local_port = int(local_port_raw)
+        else:
+            return {"ok": False, "error": "invalid local_port"}
+
+        if not (1024 <= local_port <= 65535) or local_port in protected_ports:
+            return {"ok": False, "error": f"local_port {local_port} is protected or invalid"}
+
+        allow_unlisted = os.environ.get("CC_QR_PROXY_ALLOW_ANY_LOCAL") == "1"
+        if not allow_unlisted and not dry_run:
+            allowed_locals = set(mappings.values())
+            expected_local = mappings.get(remote_port)
+            if expected_local is not None:
+                if local_port != expected_local:
+                    return {"ok": False, "error": f"local_port {local_port} does not match mirrored port for {remote_port}"}
+            elif local_port not in allowed_locals:
+                return {"ok": False, "error": f"port {remote_port} is not currently mirrored"}
+
+        lan_ip_raw = str(req.get("lan_ip") or "").strip()
+        lan_ip = lan_ip_raw or detect_local_lan_ipv4()
+        if not lan_ip or not is_valid_local_lan_ipv4(lan_ip):
+            return {"ok": False, "error": f"invalid or non-local LAN IPv4: '{lan_ip_raw}'"}
+
+        if dry_run:
+            tok = secrets.token_hex(16)
+            return {
+                "ok": True,
+                "url": f"http://{lan_ip}:0/_fqr_{tok}/",
+                "proxy_port": 0,
+                "remote_port": remote_port,
+                "local_port": local_port,
+                "lan_ip": lan_ip,
+            }
+
+        try:
+            return QR_PROXY_MANAGER.start_proxy(
+                remote_port=remote_port,
+                local_port=local_port,
+                lan_ip=lan_ip,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"failed to start QR proxy: {exc}"}
+
+    if action == "stop_qr_proxy":
+        if not local_only:
+            return {"ok": False, "error": "stop_qr_proxy is restricted to local client control"}
+        rp_raw = req.get("remote_port")
+        if rp_raw is not None:
+            if not isinstance(rp_raw, int) or isinstance(rp_raw, bool):
+                return {"ok": False, "error": "invalid remote_port"}
+            stopped = QR_PROXY_MANAGER.stop_proxy(int(rp_raw))
+        else:
+            stopped = QR_PROXY_MANAGER.stop_proxy(None)
+        return {"ok": True, "stopped": stopped}
+
+    if action == "list_qr_proxies":
+        if not local_only:
+            return {"ok": False, "error": "list_qr_proxies is restricted to local client control"}
+        return {"ok": True, "ports": QR_PROXY_MANAGER.list_ports()}
+
     return {"ok": False, "error": f"unsupported action: {action}"}
 
 
-def handle_connection(conn: socket.socket) -> None:
+def handle_connection(conn: socket.socket, *, local_only: bool = False) -> None:
     with conn:
         deadline = time.monotonic() + CONN_DEADLINE_S
         chunks = []
@@ -1272,7 +1693,7 @@ def handle_connection(conn: socket.socket) -> None:
             req = json.loads(raw) if raw else {}
             if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
                 hydrate_linux_graphical_env()
-            resp = handle_payload(req)
+            resp = handle_payload(req, local_only=local_only)
         except Exception as e:
             resp = {"ok": False, "error": str(e)}
         try:
@@ -1285,14 +1706,14 @@ def handle_connection(conn: socket.socket) -> None:
 _LAST_LINUX_ENV_HYDRATE_TS = -1e9
 
 
-def hydrate_linux_graphical_env() -> None:
+def hydrate_linux_graphical_env(force: bool = False) -> None:
     global _LAST_LINUX_ENV_HYDRATE_TS
     if not sys.platform.startswith("linux"):
         return
-    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+    if not force and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         return
     now = time.monotonic()
-    if now - _LAST_LINUX_ENV_HYDRATE_TS < 5.0:
+    if not force and (now - _LAST_LINUX_ENV_HYDRATE_TS < 5.0):
         return
     _LAST_LINUX_ENV_HYDRATE_TS = now
     if not shutil.which("systemctl"):
@@ -1305,8 +1726,449 @@ def hydrate_linux_graphical_env() -> None:
         if "=" not in line:
             continue
         k, v = line.split("=", 1)
-        if k in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") and v and not os.environ.get(k):
-            os.environ[k] = v
+        if k in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") and v:
+            if force or not os.environ.get(k):
+                os.environ[k] = v
+
+
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
+
+def is_valid_local_lan_ipv4(ip_str: str) -> bool:
+    """Return True iff `ip_str` is a non-loopback RFC1918 private IPv4 genuinely bound on this host."""
+    try:
+        ip = ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return False
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return False
+    if not any(ip in net for net in _RFC1918_NETS):
+        return False
+    # Verify this IPv4 is actually bound to a local interface on this machine via non-connecting bind
+    s = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind((ip_str, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def detect_local_lan_ipv4() -> str | None:
+    """Detect a local RFC1918 IPv4 address bound on this host."""
+    for probe_target in (("192.168.255.255", 9), ("10.255.255.255", 9), ("1.1.1.1", 53)):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(probe_target)
+            cand = s.getsockname()[0]
+            if is_valid_local_lan_ipv4(cand):
+                return cand
+        except OSError:
+            continue
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+    return None
+
+
+def _extract_cookie_value(cookie_headers: list[str], name: str) -> str:
+    prefix = f"{name}="
+    for hdr in cookie_headers:
+        for part in hdr.split(";"):
+            item = part.strip()
+            if item.startswith(prefix):
+                return item[len(prefix):].strip()
+    return ""
+
+
+def _strip_cookie_name(cookie_headers: list[str], name: str) -> str:
+    prefix = f"{name}="
+    kept: list[str] = []
+    for hdr in cookie_headers:
+        for part in hdr.split(";"):
+            item = part.strip()
+            if item and not item.startswith(prefix):
+                kept.append(item)
+    return "; ".join(kept)
+
+
+def _rewrite_referer_header(referer_val: str, lan_ip: str, proxy_port: int, remote_port: int) -> str:
+    try:
+        p = urlparse(referer_val)
+    except ValueError:
+        return referer_val
+    if p.hostname == lan_ip and (p.port == proxy_port or p.port is None):
+        return urlunparse(("http", f"localhost:{remote_port}", p.path, p.params, p.query, p.fragment))
+    return referer_val
+
+
+class _QRProxyEntry:
+    def __init__(
+        self,
+        *,
+        remote_port: int,
+        local_port: int,
+        lan_ip: str,
+        proxy_port: int,
+        token: str,
+        server: asyncio.AbstractServer,
+        idle_sec: float,
+    ) -> None:
+        self.remote_port = remote_port
+        self.local_port = local_port
+        self.lan_ip = lan_ip
+        self.proxy_port = proxy_port
+        self.token = token
+        self.server = server
+        self.idle_sec = idle_sec
+        self.last_activity = [time.monotonic()]
+        self.watchdog_task: asyncio.Task | None = None
+
+
+class _QRProxyManager:
+    """Pure-stdlib asyncio HTTP+WebSocket reverse proxy manager for instant `<20ms` LAN QR previews."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._entries: dict[int, _QRProxyEntry] = {}
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None and self._loop.is_running():
+                return self._loop
+            ready = threading.Event()
+            loop_holder: list[asyncio.AbstractEventLoop] = []
+
+            def _runner() -> None:
+                lp = asyncio.new_event_loop()
+                asyncio.set_event_loop(lp)
+                loop_holder.append(lp)
+                ready.set()
+                lp.run_forever()
+
+            t = threading.Thread(target=_runner, daemon=True)
+            t.start()
+            ready.wait(timeout=2.0)
+            self._thread = t
+            self._loop = loop_holder[0]
+            return self._loop
+
+    async def _close_entry(self, remote_port: int) -> bool:
+        entry = self._entries.pop(remote_port, None)
+        if entry is None:
+            return False
+        if entry.watchdog_task is not None and not entry.watchdog_task.done():
+            entry.watchdog_task.cancel()
+        entry.server.close()
+        try:
+            await asyncio.wait_for(entry.server.wait_closed(), timeout=1.0)
+        except Exception:
+            pass
+        return True
+
+    async def _handle_client(
+        self,
+        entry: _QRProxyEntry,
+        c_reader: asyncio.StreamReader,
+        c_writer: asyncio.StreamWriter,
+    ) -> None:
+        u_writer: asyncio.StreamWriter | None = None
+        try:
+            raw_head = bytearray()
+            while b"\r\n\r\n" not in raw_head:
+                chunk = await asyncio.wait_for(c_reader.read(8192), timeout=15.0)
+                if not chunk:
+                    return
+                raw_head.extend(chunk)
+                if len(raw_head) > 65536:
+                    c_writer.write(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await c_writer.drain()
+                    return
+
+            head_end = raw_head.index(b"\r\n\r\n")
+            head_bytes = bytes(raw_head[:head_end])
+            leftover = bytes(raw_head[head_end + 4:])
+            lines = head_bytes.split(b"\r\n")
+            if not lines:
+                return
+            # Reject bare CR/LF or control chars in request line or headers (blocks header smuggling)
+            bad_ctl = False
+            for idx_l, raw_l in enumerate(lines):
+                if b"\r" in raw_l or b"\n" in raw_l:
+                    bad_ctl = True
+                    break
+                for b_val in raw_l:
+                    if (b_val < 0x20 and (idx_l == 0 or b_val != 0x09)) or b_val == 0x7F:
+                        bad_ctl = True
+                        break
+                if bad_ctl:
+                    break
+            if bad_ctl:
+                c_writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await c_writer.drain()
+                return
+            try:
+                req_line = lines[0].decode("latin-1")
+                method, target, version = req_line.split(" ", 2)
+                if not re.fullmatch(r"[A-Z]{1,16}", method) or not target or " " in target or not version.startswith("HTTP/1."):
+                    raise ValueError("invalid request line")
+            except ValueError:
+                c_writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await c_writer.drain()
+                return
+
+            headers: list[tuple[str, str]] = []
+            cookie_hdrs: list[str] = []
+            is_websocket = False
+            for raw_line in lines[1:]:
+                if b":" not in raw_line:
+                    c_writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await c_writer.drain()
+                    return
+                k_b, v_b = raw_line.split(b":", 1)
+                k = k_b.decode("latin-1").strip()
+                v = v_b.decode("latin-1").strip()
+                if not k or any(ch.isspace() for ch in k):
+                    c_writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await c_writer.drain()
+                    return
+                kl = k.lower()
+                if kl == "cookie":
+                    cookie_hdrs.append(v)
+                elif kl == "upgrade" and v.lower() == "websocket":
+                    is_websocket = True
+                headers.append((k, v))
+
+            split_t = urlsplit(target)
+            path_only = split_t.path or "/"
+            token_prefix = f"/_fqr_{entry.token}"
+
+            # 1. Entry URL `/_fqr_<tok>/...` sets HttpOnly cookie and 302-redirects to `/` (or same-origin remainder)
+            if path_only == token_prefix or path_only.startswith(token_prefix + "/"):
+                rest = path_only[len(token_prefix):]
+                if "\\" in rest:
+                    c_writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await c_writer.drain()
+                    return
+                # Normalize leading slashes strictly to a single `/` to prevent protocol-relative open redirects (`//evil.example`)
+                rest = "/" + rest.lstrip("/")
+                if split_t.query:
+                    rest = f"{rest}?{split_t.query}"
+                entry.last_activity[0] = time.monotonic()
+                resp = (
+                    f"HTTP/1.1 302 Found\r\n"
+                    f"Location: {rest}\r\n"
+                    f"Set-Cookie: _fqr={entry.token}; Path=/; HttpOnly; SameSite=Lax\r\n"
+                    f"Cache-Control: no-store\r\n"
+                    f"Content-Length: 0\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("latin-1")
+                c_writer.write(resp)
+                await c_writer.drain()
+                return
+
+            # 2. Authenticate via `_fqr` cookie (or `_fqr` query param) on BOTH HTTP and WebSocket Upgrade
+            presented = _extract_cookie_value(cookie_hdrs, "_fqr")
+            if not presented and split_t.query:
+                for qk, qv in parse_qsl(split_t.query, keep_blank_values=True):
+                    if qk == "_fqr":
+                        presented = qv
+                        break
+            if not presented or not secrets.compare_digest(presented, entry.token):
+                c_writer.write(
+                    b"HTTP/1.1 403 Forbidden\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Content-Length: 10\r\n"
+                    b"Cache-Control: no-store\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"Forbidden\n"
+                )
+                await c_writer.drain()
+                return
+
+            entry.last_activity[0] = time.monotonic()
+
+            # 3. Rewrite Host, Origin, Referer for Vite 6+ allowedHosts & HMR WebSocket compatibility
+            out_headers: list[tuple[str, str]] = []
+            saw_host = False
+            cleaned_cookie = _strip_cookie_name(cookie_hdrs, "_fqr")
+            emitted_cookie = False
+            for k, v in headers:
+                kl = k.lower()
+                if kl == "host":
+                    if not saw_host:
+                        out_headers.append(("Host", f"localhost:{entry.remote_port}"))
+                        saw_host = True
+                elif kl == "origin":
+                    out_headers.append(("Origin", f"http://localhost:{entry.remote_port}"))
+                elif kl == "referer":
+                    out_headers.append(("Referer", _rewrite_referer_header(v, entry.lan_ip, entry.proxy_port, entry.remote_port)))
+                elif kl == "cookie":
+                    if cleaned_cookie and not emitted_cookie:
+                        out_headers.append(("Cookie", cleaned_cookie))
+                        emitted_cookie = True
+                elif not is_websocket and kl in ("connection", "keep-alive", "proxy-connection"):
+                    continue
+                else:
+                    out_headers.append((k, v))
+            if not saw_host:
+                out_headers.insert(0, ("Host", f"localhost:{entry.remote_port}"))
+            if not is_websocket:
+                out_headers.append(("Connection", "close"))
+
+            try:
+                u_reader, u_writer = await asyncio.wait_for(
+                    asyncio.open_connection("127.0.0.1", entry.local_port),
+                    timeout=5.0,
+                )
+            except (OSError, asyncio.TimeoutError):
+                c_writer.write(
+                    b"HTTP/1.1 502 Bad Gateway\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Content-Length: 12\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"Bad Gateway\n"
+                )
+                await c_writer.drain()
+                return
+
+            req_out = f"{method} {target} {version}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in out_headers) + "\r\n"
+            u_writer.write(req_out.encode("latin-1") + leftover)
+            await u_writer.drain()
+
+            t1 = asyncio.create_task(_pipe_one_way(c_reader, u_writer, entry.last_activity, idle_timeout_s=entry.idle_sec))
+            t2 = asyncio.create_task(_pipe_one_way(u_reader, c_writer, entry.last_activity, idle_timeout_s=entry.idle_sec))
+            await asyncio.gather(t1, t2, return_exceptions=True)
+        except (OSError, asyncio.TimeoutError, asyncio.CancelledError):
+            pass
+        finally:
+            for w in (u_writer, c_writer):
+                if w is not None:
+                    w.close()
+                    try:
+                        await w.wait_closed()
+                    except Exception:
+                        pass
+
+    async def _start_coro(self, remote_port: int, local_port: int, lan_ip: str, idle_sec: float) -> dict:
+        await self._close_entry(remote_port)
+        token = secrets.token_hex(16)
+        entry_box: list[_QRProxyEntry] = []
+
+        async def _cb(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            if entry_box:
+                await self._handle_client(entry_box[0], r, w)
+
+        server = await asyncio.start_server(_cb, host=lan_ip, port=0, reuse_address=True, backlog=64)
+        proxy_port = int(server.sockets[0].getsockname()[1])
+        entry = _QRProxyEntry(
+            remote_port=remote_port,
+            local_port=local_port,
+            lan_ip=lan_ip,
+            proxy_port=proxy_port,
+            token=token,
+            server=server,
+            idle_sec=idle_sec,
+        )
+        entry_box.append(entry)
+
+        async def _idle_watchdog() -> None:
+            step = min(5.0, max(0.05, idle_sec / 4.0))
+            try:
+                while True:
+                    await asyncio.sleep(step)
+                    if (time.monotonic() - entry.last_activity[0]) >= idle_sec:
+                        closed = await self._close_entry(remote_port)
+                        if closed:
+                            try:
+                                send_ui_socket_message({"type": "qr_proxy_stopped", "remote_port": remote_port})
+                            except Exception:
+                                pass
+                        return
+            except asyncio.CancelledError:
+                return
+
+        entry.watchdog_task = asyncio.create_task(_idle_watchdog())
+        self._entries[remote_port] = entry
+        return {
+            "ok": True,
+            "url": f"http://{lan_ip}:{proxy_port}/_fqr_{token}/",
+            "proxy_port": proxy_port,
+            "remote_port": remote_port,
+            "local_port": local_port,
+            "lan_ip": lan_ip,
+        }
+
+    def start_proxy(
+        self,
+        *,
+        remote_port: int,
+        local_port: int,
+        lan_ip: str,
+        idle_sec: float | None = None,
+    ) -> dict:
+        if idle_sec is None:
+            raw_idle = os.environ.get("CC_QR_PROXY_IDLE_SEC") or "1800"
+            try:
+                idle_sec = max(0.2, float(raw_idle))
+            except ValueError:
+                idle_sec = 1800.0
+        else:
+            idle_sec = max(0.2, float(idle_sec))
+        loop = self._ensure_loop()
+        fut = asyncio.run_coroutine_threadsafe(
+            self._start_coro(remote_port, local_port, lan_ip, idle_sec),
+            loop,
+        )
+        return fut.result(timeout=3.0)
+
+    def stop_proxy(self, remote_port: int | None = None) -> list[int]:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return []
+
+        async def _stop_coro() -> list[int]:
+            if remote_port is not None:
+                return [remote_port] if await self._close_entry(remote_port) else []
+            ports = list(self._entries.keys())
+            stopped: list[int] = []
+            for p in ports:
+                if await self._close_entry(p):
+                    stopped.append(p)
+            return stopped
+
+        fut = asyncio.run_coroutine_threadsafe(_stop_coro(), loop)
+        return fut.result(timeout=3.0)
+
+    def list_ports(self) -> list[int]:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return []
+
+        async def _list_coro() -> list[int]:
+            return sorted(self._entries.keys())
+
+        fut = asyncio.run_coroutine_threadsafe(_list_coro(), loop)
+        return fut.result(timeout=2.0)
+
+
+QR_PROXY_MANAGER = _QRProxyManager()
 
 
 def _load_target_env_map() -> dict[str, str]:
@@ -1698,6 +2560,7 @@ def start_socks5_supervisor(
 
 def serve() -> None:
     hydrate_linux_graphical_env()
+    prune_cache()
     enable_socks = os.environ.get("CC_MAC_BRIDGE_DISABLE_SOCKS") != "1" and (
         os.environ.get("CC_MAC_BRIDGE_ENABLE_SOCKS") == "1"
         or (os.environ.get("CC_BRIDGE_DRY_RUN") != "1" and not os.environ.get("CC_MAC_BRIDGE_LOCAL_SOCK"))
@@ -1716,25 +2579,40 @@ def serve() -> None:
         except ValueError:
             pass
 
-    SOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if SOCK_PATH.parent.resolve() == FRONTIER_DIR.resolve():
-        os.chmod(SOCK_PATH.parent, 0o700)
-    if SOCK_PATH.exists() or SOCK_PATH.is_symlink():
-        SOCK_PATH.unlink()
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    old_umask = os.umask(0o177)
-    try:
-        srv.bind(str(SOCK_PATH))
-    finally:
-        os.umask(old_umask)
-    os.chmod(SOCK_PATH, 0o600)
-    srv.listen(16)
+    def _bind_unix_sock(path: Path) -> socket.socket:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.parent.resolve() == FRONTIER_DIR.resolve():
+            os.chmod(path.parent, 0o700)
+        if path.exists() or path.is_symlink():
+            path.unlink()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o177)
+        try:
+            s.bind(str(path))
+        finally:
+            os.umask(old_umask)
+        os.chmod(path, 0o600)
+        s.listen(16)
+        return s
+
+    srv = _bind_unix_sock(SOCK_PATH)
+    ctl_srv: socket.socket | None = None
+    if LOCAL_CTL_SOCK_PATH.resolve() != SOCK_PATH.resolve():
+        ctl_srv = _bind_unix_sock(LOCAL_CTL_SOCK_PATH)
     print(f"cc-mac-bridge listening on {SOCK_PATH}", flush=True)
+
+    sel = selectors.DefaultSelector()
+    sel.register(srv, selectors.EVENT_READ, data=False)
+    if ctl_srv is not None:
+        sel.register(ctl_srv, selectors.EVENT_READ, data=True)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         while True:
-            conn, _ = srv.accept()
-            pool.submit(handle_connection, conn)
+            for key, _ in sel.select():
+                sock_obj = key.fileobj
+                assert isinstance(sock_obj, socket.socket)
+                conn, _ = sock_obj.accept()
+                pool.submit(handle_connection, conn, local_only=bool(key.data))
 
 
 if __name__ == "__main__":

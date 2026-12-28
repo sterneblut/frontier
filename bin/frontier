@@ -456,6 +456,7 @@ case "$cmd" in
     done
     update_target_env "FRONTIER_WRAP_CLAUDE" "0"
     ssh -O exit frontier-vps 2>/dev/null || true
+    ssh -O exit frontier-vps-tty 2>/dev/null || true
     if [[ "$(uname -s)" == "Darwin" ]]; then
       DOMAIN="gui/$(id -u)"
       # Boot out com.frontier.menubar LAST (or keep it alive when toggled from the menu bar switch)
@@ -689,6 +690,21 @@ PY_SLUG
       esac
     done
     (( FILE_COUNT > 0 )) || { echo "Usage: frontier push [--no-paste] [--dest <remote_path>] <file_or_dir...>" >&2; exit 2; }
+    if [[ -n "$DEST_DIR" && "$DEST_DIR" != */ ]]; then
+      if (( FILE_COUNT > 1 )); then
+        DEST_DIR="${DEST_DIR%/}/"
+      else
+        DEST_BASE="$(basename -- "$DEST_DIR")"
+        DEST_IS_REMOTE_DIR=0
+        DEST_DIR_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$DEST_DIR")"
+        if ssh -n -o BatchMode=yes -o ConnectTimeout=4 "${CC_SSH_ALIAS:-frontier-vps}" "test -d ${DEST_DIR_Q}" </dev/null >/dev/null 2>&1; then
+          DEST_IS_REMOTE_DIR=1
+        fi
+        if (( DEST_IS_REMOTE_DIR == 1 )) || [[ "$DEST_BASE" != *.* ]]; then
+          DEST_DIR="${DEST_DIR%/}/"
+        fi
+      fi
+    fi
     OUT_PATHS=()
     PUSH_BIN="$(helper_bin cc-push-drop-file)"
     for f in "${FILES[@]}"; do
@@ -725,6 +741,18 @@ PY_SLUG
     if [[ -z "$PULL_REMOTE" && $# -gt 0 ]]; then PULL_REMOTE="$1"; shift; fi
     if [[ -z "$PULL_DEST" && $# -gt 0 ]]; then PULL_DEST="$1"; shift; fi
     [[ -n "$PULL_REMOTE" ]] || { echo "Usage: frontier pull [-R|--reveal] <remote_path> [local_dest]" >&2; exit 2; }
+    # Translate leading ~/ or local $HOME/ (from client shell tilde expansion) to remote /home/claude/
+    case "$PULL_REMOTE" in
+      '~') PULL_REMOTE="/home/claude" ;;
+      '~'/*) PULL_REMOTE="/home/claude/${PULL_REMOTE#\~/}" ;;
+      *)
+        if [[ "$HOME" != "/home/claude" && "$PULL_REMOTE" == "$HOME" ]]; then
+          PULL_REMOTE="/home/claude"
+        elif [[ "$HOME" != "/home/claude" && "$PULL_REMOTE" == "$HOME/"* ]]; then
+          PULL_REMOTE="/home/claude/${PULL_REMOTE#"$HOME"/}"
+        fi
+        ;;
+    esac
     if [[ -z "$PULL_DEST" ]]; then
       if [[ -d "$HOME/Downloads" ]]; then
         PULL_DEST="$HOME/Downloads"
@@ -921,6 +949,7 @@ REMOTE_CLAUDE_UPGRADE
     ;;
   uninstall)
     ssh -O exit frontier-vps 2>/dev/null || true
+    ssh -O exit frontier-vps-tty 2>/dev/null || true
     if [[ "$(uname -s)" == "Darwin" ]]; then
       DOMAIN="gui/$(id -u)"
       for label in com.frontier.port-watcher com.frontier.vps-link com.frontier.cua-bridge com.frontier.mac-bridge com.frontier.menubar; do
@@ -928,7 +957,7 @@ REMOTE_CLAUDE_UPGRADE
         rm -f "$HOME/Library/LaunchAgents/${label}.plist"
       done
       [[ -w /Applications ]] && rm -rf /Applications/Frontier.app || true
-      rm -rf "$HOME/Applications/Frontier.app" "$HOME/.local/bin/cc-pasteboard"
+      rm -rf "$HOME/Applications/Frontier.app" "$HOME/.local/bin/cc-pasteboard" "$HOME/.local/bin/cc-vps-link"
     else
       if command -v systemctl >/dev/null 2>&1; then
         for unit in frontier-port-watcher.service frontier-vps-link.service frontier-cua-bridge.service frontier-mac-bridge.service; do
@@ -937,8 +966,9 @@ REMOTE_CLAUDE_UPGRADE
         done
         systemctl --user daemon-reload 2>/dev/null || true
       fi
-      rm -f "$HOME/.local/share/applications/frontier.desktop"
+      rm -f "$HOME/.local/share/applications/frontier.desktop" "$HOME/.local/bin/cc-vps-link"
     fi
+    rm -f "$HOME/.config/fish/conf.d/frontier.fish"
     rm -rf "$HOME/.frontier/app" "$HOME/.frontier/bin" "$HOME/.frontier/configs" "$HOME/.frontier/docs" \
       "$HOME/.frontier/completions" "$HOME/.frontier/shell" "$HOME/.frontier/remote-open-cache" \
       "$HOME/.frontier/runtime-status.json" "$HOME/.frontier/cm-"* "$HOME/.frontier/mirrored-ports.json" \
@@ -965,8 +995,10 @@ PY
     for editor_cfg in \
       "$HOME/Library/Application Support/Code/User/settings.json" \
       "$HOME/Library/Application Support/Cursor/User/settings.json" \
+      "$HOME/Library/Application Support/Windsurf/User/settings.json" \
       "$HOME/.config/Code/User/settings.json" \
-      "$HOME/.config/Cursor/User/settings.json"; do
+      "$HOME/.config/Cursor/User/settings.json" \
+      "$HOME/.config/Windsurf/User/settings.json"; do
       if [[ -f "$editor_cfg" ]]; then
         python3 - "$editor_cfg" <<'PY'
 import datetime, json, shutil, sys
@@ -1031,6 +1063,10 @@ if isinstance(d.get("remote.extensionKind"), dict) and "anthropic.claude-code" i
     changed = True
 if isinstance(d.get("remote.SSH.remotePlatform"), dict) and "frontier-vps" in d["remote.SSH.remotePlatform"]:
     del d["remote.SSH.remotePlatform"]["frontier-vps"]
+    changed = True
+wrapper_val = d.get("claudeCode.claudeProcessWrapper")
+if isinstance(wrapper_val, str) and ".frontier/bin/claude" in wrapper_val:
+    del d["claudeCode.claudeProcessWrapper"]
     changed = True
 if changed:
     if used_jsonc:

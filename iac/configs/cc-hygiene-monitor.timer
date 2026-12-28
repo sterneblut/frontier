@@ -1,5 +1,5 @@
 [Unit]
-Description=Run Frontier cc-hygiene verify every 5 minutes
+Description=Frontier periodic server runtime check timer
 
 [Timer]
 OnBootSec=45s

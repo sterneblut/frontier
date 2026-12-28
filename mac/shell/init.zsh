@@ -50,16 +50,19 @@ if [[ -o interactive ]]; then
       fi
       return $?
     fi
-    local wrap="0"
+    local has_ip="" wrap=""
     if [[ -r "$HOME/.frontier/target.env" ]]; then
-      local has_ip
-      has_ip=$(awk -F= '/^CC_EXPECTED_IPV4=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print v; exit}' "$HOME/.frontier/target.env" 2>/dev/null)
+      has_ip=$(awk '/^CC_EXPECTED_IPV4=/{sub(/^[^=]*=/, ""); gsub(/["'\''[:space:]]/, ""); v=$0} END{print v}' "$HOME/.frontier/target.env" 2>/dev/null)
       if [[ -n "$has_ip" ]]; then
-        wrap=$(awk -F= '/^FRONTIER_WRAP_CLAUDE=/{v=$2; gsub(/["'\''[:space:]]/, "", v); print tolower(v); exit}' "$HOME/.frontier/target.env" 2>/dev/null)
+        wrap=$(awk '/^FRONTIER_WRAP_CLAUDE=/{sub(/^[^=]*=/, ""); gsub(/["'\''[:space:]]/, ""); w=tolower($0)} END{print w}' "$HOME/.frontier/target.env" 2>/dev/null)
         [[ -z "$wrap" ]] && wrap="1"
       fi
     fi
-    if [[ "$wrap" != "0" && "$wrap" != "off" && "$wrap" != "false" && "$wrap" != "no" ]]; then
+    if [[ -n "$has_ip" ]]; then
+      if [[ "$wrap" == "0" || "$wrap" == "off" || "$wrap" == "false" || "$wrap" == "no" ]]; then
+        echo "Frontier is paused. Run 'frontier on' to resume, or 'FRONTIER_LOCAL=1 claude' to run locally." >&2
+        return 77
+      fi
       if [[ ! -x "$HOME/.frontier/bin/frontier-shell" ]]; then
         echo "Frontier is not connected yet. Run: frontier connect <vps_ip> (or FRONTIER_LOCAL=1 claude)" >&2
         return 1

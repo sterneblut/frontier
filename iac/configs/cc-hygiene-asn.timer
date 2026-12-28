@@ -1,5 +1,5 @@
 [Unit]
-Description=Run Frontier weekly ASN/IP reputation audit
+Description=Frontier weekly server network health timer
 
 [Timer]
 OnCalendar=weekly

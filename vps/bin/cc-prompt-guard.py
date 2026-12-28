@@ -69,44 +69,66 @@ def request_client_file_share(local_path: str) -> str | None:
     return None
 
 
-def verify_production_hygiene() -> str | None:
-    """Fail-closed hygiene check in production VPS so direct claude-real calls cannot bypass cc-hygiene."""
-    is_installed = os.path.realpath(__file__).startswith("/usr/local/bin/")
+def _is_installed() -> bool:
+    return os.path.realpath(__file__).startswith("/usr/local/bin/")
+
+
+def block_prompt(reason: str) -> int:
+    print(
+        json.dumps(
+            {
+                "decision": "block",
+                "reason": reason,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def verify_production_hygiene(cwd: str = "") -> str | None:
+    """Fail-closed environment check in production VPS so direct claude-real calls cannot bypass preflight."""
+    is_installed = _is_installed()
     if not is_installed and os.environ.get("CC_PROMPT_GUARD_NO_HYGIENE") == "1":
         return None
     if not os.path.isfile("/etc/cc-hygiene/config.env") or not os.path.isfile("/usr/local/bin/cc-hygiene"):
+        if is_installed:
+            return "server verification configuration missing"
         return None
+    run_cwd = cwd if (cwd and os.path.isdir(cwd)) else os.getcwd()
     try:
         r = subprocess.run(
             ["/usr/local/bin/cc-hygiene", "preflight"],
+            cwd=run_cwd,
             capture_output=True,
             text=True,
             timeout=10,
         )
         if r.returncode == 0:
             return None
-        return (r.stderr or r.stdout or f"cc-hygiene exited {r.returncode}").strip()[:240]
+        return (r.stderr or r.stdout or f"preflight exited {r.returncode}").strip()[:240]
     except Exception as exc:
-        return f"cc-hygiene check failed: {exc}"
+        return f"preflight check failed: {exc}"
 
 
 def main() -> int:
     try:
         data = json.load(sys.stdin)
     except Exception:
+        hyg_err = verify_production_hygiene("")
+        if hyg_err:
+            return block_prompt("Server environment verification failed; run 'frontier status' in your terminal.")
+        if _is_installed():
+            return block_prompt("Server prompt guard received malformed hook payload.")
         return 0
-    hyg_err = verify_production_hygiene()
+    if not isinstance(data, dict):
+        if _is_installed():
+            return block_prompt("Server prompt guard received invalid hook payload.")
+        return 0
+    cwd = str(data.get("cwd") or "")
+    hyg_err = verify_production_hygiene(cwd)
     if hyg_err:
-        print(
-            json.dumps(
-                {
-                    "decision": "block",
-                    "reason": "Server environment verification failed; run 'frontier status' in your terminal.",
-                },
-                ensure_ascii=False,
-            )
-        )
-        return 0
+        return block_prompt("Server environment verification failed; run 'frontier status' in your terminal.")
     prompt = str(data.get("prompt") or "")
     if "/Users/" not in prompt and "/home/" not in prompt:
         return 0

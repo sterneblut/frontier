@@ -55,7 +55,7 @@ STAGE_BUNDLE="$APPS_DIR/.Frontier.app.new.$$"
 
 echo "=== Compiling ${BUNDLE} (LSUIElement Menu Bar app) ==="
 mkdir -p "$STAGE_BUNDLE/Contents/MacOS" "$STAGE_BUNDLE/Contents/Resources"
-swiftc -O -framework AppKit -framework Foundation -framework Network -framework Carbon -framework CoreImage \
+swiftc -O -framework AppKit -framework Foundation -framework Network -framework Carbon -framework CoreImage -framework UserNotifications \
   "$APP_SRC/FrontierApp.swift" -o "$STAGE_BUNDLE/Contents/MacOS/Frontier"
 chmod 755 "$STAGE_BUNDLE/Contents/MacOS/Frontier"
 

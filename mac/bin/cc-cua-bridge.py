@@ -89,7 +89,10 @@ BLOCKED_SECRET_APP_RE = re.compile(
 )
 BLOCKED_TERMINAL_RE = re.compile(
     r"(com\.apple\.terminal|com\.mitchellh\.ghostty|com\.github\.wez\.wezterm|com\.googlecode\.iterm2|"
-    r"(^|[^a-z0-9_.-])(terminal|ghostty|wezterm|iterm2?|kitty|alacritty|warp)(\.app)?($|[^a-z0-9_.-]))",
+    r"com\.microsoft\.vscode|com\.todesktop\.230313mzl4w4u92|dev\.zed\.zed|com\.raycast\.macos|"
+    r"com\.runningwithcrayons\.alfred|co\.zeit\.hyper|org\.tabby|com\.raphaelamorim\.rio|com\.google\.antigravity|"
+    r"(^|[^a-z0-9_.-])(terminal|ghostty|wezterm|iterm2?|kitty|alacritty|warp|"
+    r"vs\s*code|visual\s+studio\s+code|cursor|zed|raycast|alfred(?:\s*\d+)?|hyper|tabby|rio|antigravity)(\.app)?($|[^a-z0-9_.-]))",
     re.I,
 )
 
@@ -217,6 +220,7 @@ APP_IDENTITY_KEYS = {
 BLOCKED_CDP_PREFIXES = (
     "network.getallcookies",
     "network.getcookies",
+    "network.setcookie",
     "network.getresponsebody",
     "network.getrequestpostdata",
     "network.loadnetworkresource",
@@ -224,20 +228,19 @@ BLOCKED_CDP_PREFIXES = (
     "indexeddb.",
     "domstorage.",
     "dom.setfileinputfiles",
+    "dom.getouterhtml",
+    "domsnapshot.",
     "page.setdownloadbehavior",
     "page.addscripttoevaluate",
     "page.getresourcecontent",
     "page.setdocumentcontent",
+    "page.getnavigationhistory",
+    "page.navigatetohistoryentry",
     "browser.setdownloadbehavior",
     "filesystem.",
     "runtime.",
     "debugger.",
-    "target.attach",
-    "target.sendmessagetotarget",
-    "target.setautoattach",
-    "target.expose",
-    "target.createbrowsercontext",
-    "target.disposebrowsercontext",
+    "target.",
     "fetch.",
 )
 
@@ -283,9 +286,29 @@ class CuaBridgeSession:
         self.lock = threading.Lock()
         self.window_to_pid: dict[int, int] = {}
         self.snapshot_to_pid: dict[str, int] = {}
+        self.allowed_browser_tabs: set[str] = set()
         self.inflight_client_ids: set[tuple[str, int | str]] = set()
         self.pending_requests: dict[tuple[str, int | str], tuple[str, int | None]] = {}
         self.selected_pid: int | None = None
+
+    def add_browser_tab(self, tab_id: object) -> None:
+        if isinstance(tab_id, bool) or tab_id is None:
+            return
+        if isinstance(tab_id, (int, str)):
+            s = str(tab_id).strip()
+            if s:
+                with self.lock:
+                    self.allowed_browser_tabs.add(s)
+
+    def has_browser_tab(self, tab_id: object) -> bool:
+        if isinstance(tab_id, bool) or tab_id is None:
+            return False
+        if isinstance(tab_id, (int, str)):
+            s = str(tab_id).strip()
+            if s:
+                with self.lock:
+                    return s in self.allowed_browser_tabs
+        return False
 
     def set_window_pid(self, window_id: int, pid: int, *, overwrite: bool = True) -> None:
         if window_id > 0 and pid > 0:
@@ -518,9 +541,14 @@ def _scan_response_object(
     allow_win_new: bool,
     allow_win_overwrite: bool,
     allow_snap: bool,
+    allow_tabs: bool = False,
 ) -> None:
-    """Extract window_id -> pid and snapshot_id -> pid mappings from a trusted tool response."""
+    """Extract window_id -> pid, snapshot_id -> pid, and isolated browser tab mappings from trusted responses."""
     if isinstance(obj, dict):
+        if allow_tabs:
+            for tk in ("tab_id", "created_tab_id", "new_tab_id", "active_tab_id"):
+                if tk in obj:
+                    session.add_browser_tab(obj.get(tk))
         pid = _as_positive_int(obj.get("pid")) or _as_positive_int(obj.get("owner_pid"))
         win_id = _as_positive_int(obj.get("window_id"))
         if win_id is None and pid is not None:
@@ -555,6 +583,7 @@ def _scan_response_object(
                 allow_win_new=allow_win_new,
                 allow_win_overwrite=allow_win_overwrite,
                 allow_snap=allow_snap,
+                allow_tabs=allow_tabs,
             )
     elif isinstance(obj, list):
         for item in obj:
@@ -565,6 +594,7 @@ def _scan_response_object(
                 allow_win_new=allow_win_new,
                 allow_win_overwrite=allow_win_overwrite,
                 allow_snap=allow_snap,
+                allow_tabs=allow_tabs,
             )
 
 
@@ -578,7 +608,8 @@ def record_response_mappings_for_tool(
     allow_win_overwrite = tool_name in TRUSTED_WINDOW_ENUM_TOOLS
     allow_win_new = allow_win_overwrite or tool_name in ("get_window_state", "get_accessibility_tree")
     allow_snap = tool_name in TRUSTED_SNAPSHOT_TOOLS
-    if not allow_win_new and not allow_snap:
+    allow_tabs = tool_name in ("browser_prepare", "browser")
+    if not allow_win_new and not allow_snap and not allow_tabs:
         return
     result = resp_obj.get("result")
     if result is None:
@@ -590,6 +621,7 @@ def record_response_mappings_for_tool(
         allow_win_new=allow_win_new,
         allow_win_overwrite=allow_win_overwrite,
         allow_snap=allow_snap,
+        allow_tabs=allow_tabs,
     )
     if isinstance(result, dict) and isinstance(result.get("content"), list):
         for block in result["content"]:
@@ -609,6 +641,7 @@ def record_response_mappings_for_tool(
                         allow_win_new=allow_win_new,
                         allow_win_overwrite=allow_win_overwrite,
                         allow_snap=allow_snap,
+                        allow_tabs=allow_tabs,
                     )
                 except Exception:
                     pass
@@ -665,6 +698,11 @@ def _check_nested_hazards(args: dict, *, allow_foreground: bool, allow_terminals
         strat = d.get("strategy")
         if isinstance(strat, dict) and str(strat.get("kind") or "").strip().lower() == "existing_profile":
             return "Frontier CUA bridge blocked browser_prepare with strategy.kind='existing_profile'."
+        for cdp_k in ("cdp", "cdp_method"):
+            if cdp_k in d and isinstance(d[cdp_k], str):
+                cdp_m = d[cdp_k].strip().lower()
+                if any(cdp_m.startswith(pref) for pref in BLOCKED_CDP_PREFIXES):
+                    return f"Frontier CUA bridge blocked sensitive CDP method '{d[cdp_k]}'."
         for sub_key in ("wait_for", "expect", "observe"):
             sub = d.get(sub_key)
             if isinstance(sub, dict):
@@ -1091,6 +1129,29 @@ def inspect_tool_call(
             for step in steps:
                 if not isinstance(step, dict):
                     continue
+                if "tab" in step:
+                    tab_spec = step.get("tab")
+                    if isinstance(tab_spec, str) and tab_spec.strip().lower() in ("new", "create", "list"):
+                        pass
+                    elif isinstance(tab_spec, dict) and str(tab_spec.get("action") or "").strip().lower() in ("new", "create", "list"):
+                        pass
+                    else:
+                        tab_target: object = tab_spec
+                        if isinstance(tab_spec, dict):
+                            tab_target = (
+                                tab_spec.get("id")
+                                if "id" in tab_spec
+                                else tab_spec.get("tab_id")
+                                if "tab_id" in tab_spec
+                                else tab_spec.get("index")
+                                if "index" in tab_spec
+                                else tab_spec.get("select")
+                            )
+                        if session is None or not session.has_browser_tab(tab_target):
+                            return (
+                                "Frontier CUA bridge refused switching to an unverified pre-existing browser tab; "
+                                "create an isolated tab in this session first."
+                            )
                 if "eval" in step:
                     if not allow_scripts:
                         return (
@@ -1804,7 +1865,33 @@ def self_test() -> int:
     assert inspect_tool_call("apps", {"select": 901}, session=sess, pid_lookup=lookup) is not None
     assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"cdp": "Page.navigate", "params": {"url": "https://console.anthropic.com"}}]}, session=sess, pid_lookup=lookup) is not None
     assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"cdp": "Network.getAllCookies"}]}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"cdp": "Network.setCookie", "params": {"name": "a"}}]}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"cdp": "Target.getTargets"}]}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"cdp": "DOM.getOuterHTML"}]}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"cdp": "DOMSnapshot.captureSnapshot"}]}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"cdp": "Page.getNavigationHistory"}]}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"cdp": "Page.navigateToHistoryEntry", "params": {"entryId": 1}}]}, session=sess, pid_lookup=lookup) is not None
     assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"eval": "location='https://clau.de'"}]}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"tab": 0}]}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"tab": "existing-tab-1"}]}, session=sess, pid_lookup=lookup) is not None
+    assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"tab": "new"}]}, session=sess, pid_lookup=lookup) is None
+    sess.add_browser_tab("iso-tab-1")
+    assert inspect_tool_call("browser", {"app": "Chrome", "steps": [{"tab": "iso-tab-1"}]}, session=sess, pid_lookup=lookup) is None
+
+    # IDEs, launchers, and extra terminals blocked by default
+    for blocked_dev_app in (
+        "VS Code",
+        "Visual Studio Code",
+        "Cursor",
+        "Zed",
+        "Raycast",
+        "Alfred",
+        "Hyper",
+        "Tabby",
+        "Rio",
+        "Antigravity",
+    ):
+        assert inspect_tool_call("apps", {"launch": blocked_dev_app}, session=sess, pid_lookup=lookup) is not None, f"Must block {blocked_dev_app}"
 
     # Hard-blocked tools, all 3 run_steps shapes, foreground_fallback, extra Anthropic domains, output files
     for tool_bad, arg_bad in (

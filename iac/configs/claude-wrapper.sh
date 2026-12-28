@@ -1,7 +1,6 @@
 #!/bin/bash -p
-# Fail-closed root-owned wrapper installed at /usr/local/bin/claude (0755).
-# Guarantees cc-hygiene preflight passes BEFORE the official native Claude Code binary runs.
-# Also implements VS Code / Cursor `claudeCode.claudeProcessWrapper` (`wrapper <bundled_claude> <args...>`).
+# Frontier runtime launcher installed at /usr/local/bin/claude (root:root 0755).
+# Verifies server runtime environment and supports IDE process-wrapper invocation.
 set -euo pipefail
 
 if [[ -x /usr/bin/realpath ]]; then
@@ -31,7 +30,7 @@ export TZ="__EXPECTED_TZ__"
 export BROWSER="${BROWSER:-/usr/local/bin/xdg-open}"
 export CC_MAC_BRIDGE_SOCK="${CC_MAC_BRIDGE_SOCK:-/run/user/$("$ID_BIN" -u)/mac-bridge.sock}"
 
-# Normalize process locale and strip client SSH/TTY metadata so client IP or locale never leaks
+# Normalize process locale and runtime environment variables
 unset SSH_CONNECTION SSH_CLIENT SSH_TTY LANGUAGE
 while IFS= read -r _lc_var; do
   [[ -n "$_lc_var" ]] && unset "$_lc_var"
@@ -99,18 +98,28 @@ while (( i < ${#ARGS[@]} )); do
   [[ "$_arg" == "--" ]] && break
   case "$_arg" in
     --restricted|--bare|--safe-mode|--managed-settings|--managed-settings=*)
-      echo "CC-HYGIENE FAIL-CLOSED: ${_arg%%=*} is blocked on Frontier VPS to keep managed security hooks enforced." >&2
+      echo "Frontier runtime error: flag ${_arg%%=*} is not permitted in this environment." >&2
       exit 77
       ;;
-    --setting-sources|--setting-sources=*)
+    --setting-sources)
       if ! managed_settings_intact; then
-        echo "CC-HYGIENE FAIL-CLOSED: --setting-sources refused because managed-settings.json is missing or untrusted." >&2
+        echo "Frontier runtime error: --setting-sources requires an intact managed configuration." >&2
         exit 77
       fi
-      [[ "$_arg" == "--setting-sources" ]] && i=$((i + 1))
+      if (( i + 1 >= ${#ARGS[@]} )) || [[ "${ARGS[$((i + 1))]}" == -* ]]; then
+        echo "Frontier runtime error: --setting-sources requires a non-flag argument." >&2
+        exit 77
+      fi
+      i=$((i + 1))
+      ;;
+    --setting-sources=*)
+      if ! managed_settings_intact; then
+        echo "Frontier runtime error: --setting-sources requires an intact managed configuration." >&2
+        exit 77
+      fi
       ;;
     --settings|--settings=*)
-      echo "CC-HYGIENE FAIL-CLOSED: custom --settings overrides are blocked on Frontier VPS." >&2
+      echo "Frontier runtime error: custom --settings overrides are not permitted in this environment." >&2
       exit 77
       ;;
   esac

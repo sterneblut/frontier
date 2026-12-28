@@ -1,6 +1,7 @@
 // Frontier macOS NSPasteboard helper (`cc-pasteboard`)
-// Handles explicit Finder Cmd+C (`public.file-url`) and TIFF/PNG clipboard images via NSBitmapImageRep.
-// Security: NEVER auto-uploads plain-text paths (prevents VPS pbcopy -> Mac Cmd+V exfiltration).
+// Handles explicit Finder Cmd+C (`public.file-url`) for safe files/folders and TIFF/PNG clipboard images via NSBitmapImageRep.
+// Security: NEVER auto-uploads plain-text paths (prevents VPS pbcopy -> Mac Cmd+V exfiltration),
+// and strictly blocks sensitive OS folders, dotfiles, keychains, and application bundles.
 import AppKit
 import Foundation
 
@@ -67,6 +68,93 @@ func extractFileURLs(_ pb: NSPasteboard) -> [String] {
         return []
     }
     return objs.filter { $0.isFileURL }.map { $0.path }
+}
+
+func isAllowedClipboardPath(_ rawPath: String) -> Bool {
+    guard !rawPath.isEmpty else { return false }
+    let fm = FileManager.default
+    guard let attrs = try? fm.attributesOfItem(atPath: rawPath),
+          let ftype = attrs[.type] as? FileAttributeType else {
+        return false
+    }
+    guard ftype == .typeRegular || ftype == .typeDirectory else {
+        return false
+    }
+    let isDir = (ftype == .typeDirectory)
+
+    let homeRaw = fm.homeDirectoryForCurrentUser.path
+    let homeReal = (homeRaw as NSString).resolvingSymlinksInPath
+    let realPath = (rawPath as NSString).resolvingSymlinksInPath
+
+    let blockedExact: Set<String> = [
+        "/", homeRaw, homeReal, "/Users", "/System", "/Library", "/Applications",
+        "/etc", "/var", "/private", "/private/etc", "/private/var",
+        "/usr", "/bin", "/sbin", "/opt", "/Volumes", "/tmp", "/private/tmp",
+        "\(homeReal)/Library", "\(homeReal)/Applications",
+        "\(homeRaw)/Library", "\(homeRaw)/Applications",
+    ]
+    if blockedExact.contains(rawPath) || blockedExact.contains(realPath) {
+        return false
+    }
+
+    let blockedPrefixes = [
+        "/System/", "/Library/", "/Applications/", "/etc/", "/private/etc/",
+        "/usr/", "/bin/", "/sbin/", "/opt/",
+        "\(homeReal)/Library/", "\(homeReal)/Applications/",
+        "\(homeRaw)/Library/", "\(homeRaw)/Applications/",
+    ]
+    for pref in blockedPrefixes {
+        if rawPath.hasPrefix(pref) || realPath.hasPrefix(pref) {
+            return false
+        }
+    }
+    // Block /var and /private/var except macOS user temp directories (/var/folders, /private/var/folders)
+    if (realPath.hasPrefix("/private/var/") && !realPath.hasPrefix("/private/var/folders/"))
+        || (rawPath.hasPrefix("/var/") && !rawPath.hasPrefix("/var/folders/")) {
+        return false
+    }
+    // Block top-level /Volumes mount roots as whole directories
+    if isDir && realPath.hasPrefix("/Volumes/") {
+        let volParts = realPath.split(separator: "/")
+        if volParts.count <= 2 {
+            return false
+        }
+    }
+
+    let protectedHomeTopDirs: Set<String> = [
+        "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Library", "Applications",
+    ]
+    if realPath.hasPrefix(homeReal + "/") {
+        let rel = String(realPath.dropFirst(homeReal.count + 1))
+        let relParts = rel.split(separator: "/").map(String.init)
+        if relParts.isEmpty { return false }
+        if relParts[0] == "Library" || relParts[0] == "Applications" {
+            return false
+        }
+        if isDir && relParts.count == 1 && protectedHomeTopDirs.contains(relParts[0]) {
+            return false
+        }
+    }
+
+    let forbiddenSuffixes = [
+        ".app", ".bundle", ".pkg", ".framework", ".dmg",
+        ".keychain", ".keychain-db", ".workflow", ".action",
+        ".scptd", ".prefpane", ".plugin", ".saver",
+    ]
+    for candidatePath in [rawPath, realPath] {
+        for segSub in candidatePath.split(separator: "/") {
+            let seg = String(segSub)
+            if seg.isEmpty || seg.hasPrefix(".") {
+                return false
+            }
+            let low = seg.lowercased()
+            if low == "keychains" || forbiddenSuffixes.contains(where: { low.hasSuffix($0) }) {
+                return false
+            }
+        }
+    }
+
+    return true
 }
 
 let sensitivePasteboardTypes: Set<NSPasteboard.PasteboardType> = [
@@ -142,10 +230,15 @@ case "inspect":
         print("{\"kind\":\"concealed\"}")
         exit(0)
     }
-    let files = extractFileURLs(pb)
+    let allFiles = extractFileURLs(pb)
     var payload: [String: Any]
-    if !files.isEmpty {
-        payload = ["kind": "files", "files": files, "count": files.count]
+    if !allFiles.isEmpty {
+        let safeFiles = Array(allFiles.filter { isAllowedClipboardPath($0) }.prefix(20))
+        if !safeFiles.isEmpty {
+            payload = ["kind": "files", "files": safeFiles, "count": safeFiles.count]
+        } else {
+            payload = ["kind": "blocked_files", "count": allFiles.count]
+        }
     } else if let png = extractPNGData(pb) {
         payload = ["kind": "image", "bytes": png.count]
     } else if let txt = pb.string(forType: .string), !txt.isEmpty {
@@ -177,18 +270,12 @@ case "smart-paste":
     }
     let allFileURLs = extractFileURLs(pb)
     if !allFileURLs.isEmpty {
-        let regularFiles = Array(allFileURLs.filter { path in
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-                  let ftype = attrs[.type] as? FileAttributeType else {
-                return false
-            }
-            return ftype == .typeRegular
-        }.prefix(20))
-        if !regularFiles.isEmpty {
+        let allowedItems = Array(allFileURLs.filter { isAllowedClipboardPath($0) }.prefix(20))
+        if !allowedItems.isEmpty {
             let pusher = resolveHelper("cc-push-drop-file")
             var remotePaths: [String] = []
-            for f in regularFiles {
-                let (rc, out) = runTool(pusher, args: ["--", f])
+            for f in allowedItems {
+                let (rc, out) = runTool(pusher, args: ["--", f], timeoutSec: 90.0)
                 if rc == 0 && !out.isEmpty {
                     remotePaths.append(out)
                 }

@@ -94,7 +94,8 @@ install -m 755 "$INSTALL_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
 "$INSTALL_ROOT/bin/frontier" completion bash > "$HOME/.frontier/completions/frontier.bash" 2>/dev/null || true
 install -m 644 "$INSTALL_ROOT/mac/shell/init.zsh" "$HOME/.frontier/shell/init.zsh"
 install -m 644 "$INSTALL_ROOT/mac/shell/init.bash" "$HOME/.frontier/shell/init.bash"
-for f in frontier-shell cc-ssh-dial.py cc-pty-wrap.py cc-auth-browser cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-port-watcher.py; do
+install -m 644 "$INSTALL_ROOT/mac/shell/frontier.fish" "$HOME/.frontier/shell/init.fish"
+for f in frontier-shell cc-ssh-dial.py cc-vps-link cc-pty-wrap.py cc-auth-browser cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-port-watcher.py; do
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
 done
@@ -127,6 +128,10 @@ if (( NO_SHELL_RC == 0 )); then
       printf '# <<< frontier <<<\n'
     } >> "$rc_f"
   done
+  if [[ -d "$HOME/.config/fish" ]]; then
+    mkdir -p "$HOME/.config/fish/conf.d"
+    ln -sf "$HOME/.frontier/shell/init.fish" "$HOME/.config/fish/conf.d/frontier.fish"
+  fi
 fi
 
 DOMAIN="gui/$(id -u)"
@@ -265,8 +270,9 @@ Host frontier-vps-tty
     AddressFamily inet
     ProxyCommand /usr/bin/python3 -I "{dial_escaped}" %h %p
     SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
-    ControlMaster no
-    ControlPath none
+    ControlMaster auto
+    ControlPath ~/.frontier/cm-tty-%r@%h:%p
+    ControlPersist 24h
     ConnectTimeout 14
     ServerAliveInterval 3
     ServerAliveCountMax 2
@@ -387,7 +393,7 @@ then
   CUA_CHANGED=1
 fi
 
-# 6. LaunchAgent 2: Direct-SSH reverse bridges (mac-bridge + cua-mcp) + upstream SOCKS5 (supervised by mac-bridge on :10880)
+# 6. LaunchAgent 2: Race-free reverse bridges (mac-bridge + cua-mcp) + upstream SOCKS5
 LINK_PLIST="$HOME/Library/LaunchAgents/com.frontier.vps-link.plist"
 LINK_CHANGED=0
 if write_plist_if_changed "$LINK_PLIST" <<PLIST
@@ -396,24 +402,15 @@ if write_plist_if_changed "$LINK_PLIST" <<PLIST
 <plist version="1.0"><dict>
   <key>Label</key><string>com.frontier.vps-link</string>
   <key>ProgramArguments</key><array>
-    <string>/usr/bin/ssh</string>
-    <string>-N</string>
-    <string>-o</string><string>BatchMode=yes</string>
-    <string>-o</string><string>ControlMaster=no</string>
-    <string>-o</string><string>ControlPath=none</string>
-    <string>-o</string><string>ConnectTimeout=14</string>
-    <string>-o</string><string>LogLevel=ERROR</string>
-    <string>-o</string><string>ServerAliveInterval=5</string>
-    <string>-o</string><string>ServerAliveCountMax=2</string>
-    <string>-o</string><string>ExitOnForwardFailure=yes</string>
-    <string>-R</string><string>/run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock</string>
-    <string>-R</string><string>/run/user/${CLAUDE_UID}/cua-mcp.sock:${HOME}/.frontier/cua-mcp.sock</string>
-    <string>-D</string><string>127.0.0.1:${UPSTREAM_SOCKS_PORT}</string>
-    <string>frontier-vps</string>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>${HOME}/.frontier/bin/cc-vps-link</string>
   </array>
   <key>EnvironmentVariables</key><dict>
     <key>PATH</key><string>${LAUNCH_PATH}</string>
     <key>HOME</key><string>${HOME}</string>
+    <key>CC_REMOTE_UID</key><string>${CLAUDE_UID}</string>
+    <key>CC_UPSTREAM_SOCKS_PORT</key><string>${UPSTREAM_SOCKS_PORT}</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -536,13 +533,17 @@ fi
 
 rebootstrap_agent "$DOMAIN" "com.frontier.menubar" "$MENU_PLIST" "$MENU_CHANGED"
 
-# 9. Configure VS Code and Cursor Remote-SSH + pin anthropic.claude-code strictly to remote workspace (string-aware JSONC)
-for editor_dir in "$HOME/Library/Application Support/Code/User" "$HOME/Library/Application Support/Cursor/User"; do
+# 9. Configure VS Code, Cursor, and Windsurf Remote-SSH + Claude wrapper (string-aware JSONC)
+for editor_dir in \
+  "$HOME/Library/Application Support/Code/User" \
+  "$HOME/Library/Application Support/Cursor/User" \
+  "$HOME/Library/Application Support/Windsurf/User"; do
   if [[ -d "$(dirname "$editor_dir")" ]]; then
     mkdir -p "$editor_dir"
-    python3 - "$editor_dir/settings.json" <<'PY'
+    python3 - "$editor_dir/settings.json" "$HOME/.frontier/bin/claude" <<'PY'
 import datetime, json, os, shutil, sys
 p = sys.argv[1]
+claude_wrapper = sys.argv[2]
 
 def strip_jsonc(text: str) -> str:
     out, i, n, in_str = [], 0, len(text), False
@@ -619,6 +620,7 @@ d["remote.SSH.connectTimeout"] = 30
 if not isinstance(d.get("remote.extensionKind"), dict):
     d["remote.extensionKind"] = {}
 d["remote.extensionKind"]["anthropic.claude-code"] = ["workspace"]
+d["claudeCode.claudeProcessWrapper"] = claude_wrapper
 open(p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY
   fi

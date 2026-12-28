@@ -152,11 +152,12 @@ try:
                 cmdline = ""
             is_int_proc = (
                 comm.lower() in INTERNAL_COMMS
-                or "/.vscode-server/" in exe or "/.cursor-server/" in exe
+                or "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/.windsurf-server/" in exe
                 or "/opt/frontier/" in exe or "/usr/local/lib/frontier/" in exe
-                or "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline
+                or "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "/.windsurf-server/" in cmdline
                 or "/usr/local/lib/frontier/" in cmdline or "frontier-auth-probe" in cmdline
                 or "--remote-debugging-port" in cmdline
+                or "--serve-html" in cmdline or "/usr/local/bin/xdg-open" in cmdline
             )
             fd_dir = f"{pdir}/fd"
             try:
@@ -190,11 +191,11 @@ def is_internal_owner(port, inode):
     cl = comm.lower()
     if cl in INTERNAL_COMMS:
         return True
-    if "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/opt/frontier/" in exe or "/usr/local/lib/frontier/" in exe:
+    if "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/.windsurf-server/" in exe or "/opt/frontier/" in exe or "/usr/local/lib/frontier/" in exe:
         return True
-    if "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "/usr/local/lib/frontier/" in cmdline or "frontier-auth-probe" in cmdline:
+    if "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "/.windsurf-server/" in cmdline or "/usr/local/lib/frontier/" in cmdline or "frontier-auth-probe" in cmdline:
         return True
-    if "--remote-debugging-port" in cmdline:
+    if "--remote-debugging-port" in cmdline or "--serve-html" in cmdline or "/usr/local/bin/xdg-open" in cmdline:
         return True
     return False
 
@@ -389,6 +390,20 @@ if os.path.exists(bsock_path):
     except OSError:
         bridge_sock_present = False
 
+cua_sock_present = False
+csock_path = f"/run/user/{uid}/cua-mcp.sock"
+if os.path.exists(csock_path):
+    try:
+        import socket as _sk2
+        with _sk2.socket(_sk2.AF_UNIX, _sk2.SOCK_STREAM) as _cs:
+            _cs.settimeout(1.5)
+            _cs.connect(csock_path)
+            _cs.sendall(b'{"jsonrpc":"2.0","id":0,"method":"frontier/status"}\n')
+            _cresp = _cs.recv(512)
+            cua_sock_present = bool(_cresp)
+    except OSError:
+        cua_sock_present = False
+
 server_projects = []
 _home_real = os.path.realpath("/home/claude")
 _proj_seen = set()
@@ -442,6 +457,7 @@ print(json.dumps({
     "ports": sorted(port_owners.keys()),
     "portOwners": {str(k): v for k, v in sorted(port_owners.items()) if v},
     "bridgeSockPresent": bridge_sock_present,
+    "cuaSockPresent": cua_sock_present,
     "hygieneOk": hyg_ok,
     "hygieneLine": hyg_line,
     "hygieneAgeSec": hyg_age,
@@ -471,11 +487,11 @@ def filter_proc_ports_with_owners(
     def _entry_is_internal(comm: str, exe: str, cmdline: str) -> bool:
         if comm.lower() in INTERNAL_PORT_COMMS:
             return True
-        if "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/opt/frontier/" in exe or "/usr/local/lib/frontier/" in exe:
+        if "/.vscode-server/" in exe or "/.cursor-server/" in exe or "/.windsurf-server/" in exe or "/opt/frontier/" in exe or "/usr/local/lib/frontier/" in exe:
             return True
-        if "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "/usr/local/lib/frontier/" in cmdline or "frontier-auth-probe" in cmdline:
+        if "/.vscode-server/" in cmdline or "/.cursor-server/" in cmdline or "/.windsurf-server/" in cmdline or "/usr/local/lib/frontier/" in cmdline or "frontier-auth-probe" in cmdline:
             return True
-        if "--remote-debugging-port" in cmdline:
+        if "--remote-debugging-port" in cmdline or "--serve-html" in cmdline or "/usr/local/bin/xdg-open" in cmdline:
             return True
         return False
 
@@ -605,20 +621,94 @@ def is_local_port_bound(port: int) -> bool:
     return False
 
 
-def is_loopback_listening(port: int) -> bool:
-    s = None
+def is_control_master_alive(alias: str | None = None) -> bool:
+    """Verify SSH ControlMaster health via `ssh -n -O check` without touching user dev servers."""
+    target = alias or SSH_ALIAS
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(0.25)
-        return s.connect_ex(("127.0.0.1", port)) == 0
-    except OSError:
+        r = subprocess.run(
+            ["ssh", "-n", "-O", "check", target],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        return r.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
         return False
-    finally:
-        if s is not None:
-            try:
-                s.close()
-            except OSError:
-                pass
+
+
+def pick_local_port_for_remote(
+    remote_port: int,
+    protected: set[int],
+    used_locals: set[int],
+    is_bound_fn=is_local_port_bound,
+) -> int | None:
+    """Choose a local bind port for `remote_port`: prefer identical port, remap to `p + 10000` (or next free) on collision."""
+    if not (1024 <= remote_port <= 65535) or remote_port in protected:
+        return None
+    if remote_port not in used_locals and not is_bound_fn(remote_port):
+        return remote_port
+    candidates: list[int] = []
+    remapped = remote_port + 10000
+    if 1024 <= remapped <= 65535:
+        candidates.append(remapped)
+    for offset in range(1, 64):
+        cand = remapped + offset
+        if 1024 <= cand <= 65535:
+            candidates.append(cand)
+    for cand in candidates:
+        if cand in protected or cand in used_locals:
+            continue
+        if not is_bound_fn(cand):
+            return cand
+    # Last resort: ask OS for a free ephemeral port
+    for _ in range(16):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            ep = int(s.getsockname()[1])
+        except OSError:
+            return None
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        if 1024 <= ep <= 65535 and ep not in protected and ep not in used_locals and not is_bound_fn(ep):
+            return ep
+    return None
+
+
+def cap_frontier_logs(
+    frontier_dir: Path | None = None,
+    *,
+    max_bytes: int = 5 * 1024 * 1024,
+    keep_bytes: int = 1 * 1024 * 1024,
+) -> int:
+    """Safely tail-truncate any `~/.frontier/*.log` exceeding `max_bytes` down to `keep_bytes` in place."""
+    base = frontier_dir or FRONTIER_DIR
+    trimmed = 0
+    if not base.is_dir():
+        return 0
+    for log_path in base.glob("*.log"):
+        try:
+            if log_path.is_symlink() or not log_path.is_file():
+                continue
+            sz = log_path.stat().st_size
+            if sz <= max_bytes:
+                continue
+            with open(log_path, "r+b") as f:
+                f.seek(-min(keep_bytes, sz), os.SEEK_END)
+                tail = f.read()
+                f.seek(0)
+                f.write(tail)
+                f.truncate(len(tail))
+            trimmed += 1
+        except OSError:
+            continue
+    return trimmed
 
 
 def resolve_shell_helper() -> Path | None:
@@ -999,18 +1089,26 @@ def atomic_write_json(path: Path, obj: dict) -> None:
         raise
 
 
-def load_initial_forwarded() -> set[int]:
-    if PORTS_STATE_FILE.is_file():
-        try:
-            d = json.loads(PORTS_STATE_FILE.read_text(encoding="utf-8"))
-            return {
-                int(p)
-                for p in (d.get("ports") or [])
-                if isinstance(p, int) and 1024 <= p <= 65535 and is_loopback_listening(p)
-            }
-        except Exception:
-            pass
-    return set()
+def load_initial_forwarded() -> dict[int, int]:
+    """Load prior remote->local port mappings that are still locally bound under an active ControlMaster."""
+    if not PORTS_STATE_FILE.is_file() or not is_control_master_alive():
+        return {}
+    out: dict[int, int] = {}
+    try:
+        d = json.loads(PORTS_STATE_FILE.read_text(encoding="utf-8"))
+        raw_map = d.get("portMappings")
+        if isinstance(raw_map, dict):
+            for rk, lv in raw_map.items():
+                if str(rk).isdigit() and isinstance(lv, int):
+                    rp, lp = int(rk), int(lv)
+                    if 1024 <= rp <= 65535 and 1024 <= lp <= 65535 and is_local_port_bound(lp):
+                        out[rp] = lp
+        for p in (d.get("ports") or []):
+            if isinstance(p, int) and 1024 <= p <= 65535 and p not in out and is_local_port_bound(p):
+                out[p] = p
+    except Exception:
+        return {}
+    return out
 
 
 def _safe_int_port(raw: str | None, default: int) -> int:
@@ -1049,7 +1147,7 @@ def _restart_service_bg(darwin_label: str, linux_unit: str) -> None:
 
 
 def main() -> None:
-    forwarded: set[int] = load_initial_forwarded()
+    forwarded: dict[int, int] = load_initial_forwarded()
     once = "--once" in sys.argv
     local_tick = 0
     claude_app_running = False
@@ -1078,12 +1176,13 @@ def main() -> None:
         )
 
         online, rtt_ms, data = run_remote_probe()
+        cua_remote_ok = bool(data.get("cuaSockPresent", False)) if online else False
         if online:
             consecutive_failures = 0
             now_mono = time.monotonic()
             bridge_ok = bool(data.get("bridgeSockPresent", True))
-            upstream_ok = is_loopback_listening(upstream_socks_port)
-            if is_loopback_listening(socks_port):
+            upstream_ok = is_local_port_bound(upstream_socks_port)
+            if is_local_port_bound(socks_port):
                 consec_local_socks_failures = 0
             else:
                 consec_local_socks_failures += 1
@@ -1091,7 +1190,9 @@ def main() -> None:
                 consec_local_socks_failures = 0
                 last_mac_bridge_kick_ts = now_mono
                 _restart_service_bg("com.frontier.mac-bridge", "frontier-mac-bridge.service")
-            if bridge_ok and upstream_ok:
+            cua_expected_live = cua_installed and cua_enabled and cua_live
+            cua_healthy = (not cua_expected_live) or cua_remote_ok
+            if bridge_ok and upstream_ok and cua_healthy:
                 consec_bridge_failures = 0
             else:
                 consec_bridge_failures += 1
@@ -1119,40 +1220,56 @@ def main() -> None:
                     except (subprocess.TimeoutExpired, OSError):
                         pass
                 online, rtt_ms, data = run_remote_probe()
+                cua_remote_ok = bool(data.get("cuaSockPresent", False)) if online else False
                 if online:
                     consecutive_failures = 0
         vps_ports = filter_allowed_ports(data.get("ports", []), protected) if online else set()
         raw_owners = data.get("portOwners") if online and isinstance(data.get("portOwners"), dict) else {}
 
-        # Evict phantom forwards (e.g., ControlMaster restarted or Mac rebooted) before diffing
-        for p in list(forwarded):
-            if not is_loopback_listening(p):
-                forwarded.discard(p)
+        # Verify ControlMaster + non-connecting local bind check (zero synthetic TCP connect() probes!)
+        if forwarded and not is_control_master_alive():
+            forwarded.clear()
+        for rp, lp in list(forwarded.items()):
+            if not is_local_port_bound(lp):
+                forwarded.pop(rp, None)
 
-        for p in list(forwarded - vps_ports):
-            try:
-                subprocess.run(
-                    ["ssh", "-O", "cancel", "-L", f"127.0.0.1:{p}:127.0.0.1:{p}", SSH_ALIAS],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=4,
-                )
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-            forwarded.discard(p)
+        for rp in list(set(forwarded.keys()) - vps_ports):
+            lp = forwarded.get(rp, rp)
+            for bind_host in ("127.0.0.1", "[::1]"):
+                try:
+                    subprocess.run(
+                        ["ssh", "-O", "cancel", "-L", f"{bind_host}:{lp}:127.0.0.1:{rp}", SSH_ALIAS],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4,
+                    )
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            forwarded.pop(rp, None)
 
-        for p in sorted(vps_ports - forwarded):
-            if is_local_port_bound(p):
+        for rp in sorted(vps_ports - set(forwarded.keys())):
+            lp = pick_local_port_for_remote(rp, protected, set(forwarded.values()))
+            if lp is None:
                 continue
             try:
                 r = subprocess.run(
-                    ["ssh", "-O", "forward", "-L", f"127.0.0.1:{p}:127.0.0.1:{p}", SSH_ALIAS],
+                    ["ssh", "-O", "forward", "-L", f"127.0.0.1:{lp}:127.0.0.1:{rp}", SSH_ALIAS],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=5,
                 )
                 if r.returncode == 0:
-                    forwarded.add(p)
+                    forwarded[rp] = lp
+                    # Best-effort IPv6 loopback dual-bind so `localhost` resolving to ::1 works seamlessly
+                    try:
+                        subprocess.run(
+                            ["ssh", "-O", "forward", "-L", f"[::1]:{lp}:127.0.0.1:{rp}", SSH_ALIAS],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3,
+                        )
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
             except (subprocess.TimeoutExpired, OSError):
                 pass
 
@@ -1166,17 +1283,7 @@ def main() -> None:
                     net_rtt_ms = ping_ms
             elif not online:
                 net_rtt_ms = None
-            err_log = FRONTIER_DIR / "vps-link.err.log"
-            try:
-                if err_log.is_file() and err_log.stat().st_size > 262_144:
-                    with open(err_log, "r+b") as f:
-                        f.seek(-16_384, os.SEEK_END)
-                        tail = f.read()
-                        f.seek(0)
-                        f.write(tail)
-                        f.truncate(len(tail))
-            except OSError:
-                pass
+            cap_frontier_logs(FRONTIER_DIR)
         local_tick += 1
 
         hyg_ok = bool(data.get("hygieneOk", False)) if online else False
@@ -1205,9 +1312,11 @@ def main() -> None:
                 "command": str(item.get("command") or "")[:64],
                 "hasClaude": bool(item.get("hasClaude", False)),
             })
+        mirrored_remote_ports = sorted(forwarded.keys())
+        port_mappings = {str(rp): lp for rp, lp in sorted(forwarded.items())}
         port_owners = {
             str(p): str(raw_owners.get(str(p), ""))[:32]
-            for p in sorted(forwarded)
+            for p in mirrored_remote_ports
             if raw_owners.get(str(p))
         }
         now_ts = int(time.time())
@@ -1222,7 +1331,10 @@ def main() -> None:
 
         server_projects = sanitize_server_projects(data.get("serverProjects")) if online else []
 
-        atomic_write_json(PORTS_STATE_FILE, {"ports": sorted(forwarded), "ts": now_ts})
+        atomic_write_json(
+            PORTS_STATE_FILE,
+            {"ports": mirrored_remote_ports, "portMappings": port_mappings, "ts": now_ts},
+        )
         atomic_write_json(
             RUNTIME_STATUS_FILE,
             {
@@ -1238,7 +1350,9 @@ def main() -> None:
                 "cuaInstalled": cua_installed,
                 "cuaBridgeEnabled": cua_enabled,
                 "cuaBridgeLive": cua_live,
-                "mirroredPorts": sorted(forwarded),
+                "cuaRemoteSockLive": cua_remote_ok,
+                "mirroredPorts": mirrored_remote_ports,
+                "portMappings": port_mappings,
                 "portOwners": port_owners,
                 "vpsAgentsCount": len(tmux_sessions),
                 "claudeProcesses": data.get("claudeProcesses") if online else 0,

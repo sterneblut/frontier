@@ -1,5 +1,5 @@
 [Unit]
-Description=Frontier Post-Boot IPv6 & ISP-DNS Lock (runs after IPv4 network and systemd-resolved bring-up)
+Description=Frontier network configuration lock
 After=network-online.target systemd-networkd.service systemd-resolved.service
 Wants=network-online.target systemd-resolved.service
 PartOf=systemd-networkd.service systemd-resolved.service

@@ -1,5 +1,5 @@
 [Unit]
-Description=Frontier cc-hygiene periodic perimeter check
+Description=Frontier server runtime check
 After=network-online.target nftables.service chrony.service
 Wants=network-online.target
 

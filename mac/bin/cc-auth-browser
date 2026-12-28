@@ -101,6 +101,14 @@ def patch_prefs(d: dict) -> None:
     content_vals["geolocation"] = 2
     content_vals["media_stream_mic"] = 2
     content_vals["media_stream_camera"] = 2
+    content_vals["local_fonts"] = 2
+    content_vals["sensors"] = 2
+    content_vals["idle_detection"] = 2
+    content_vals["notifications"] = 2
+    content_vals["usb_guard"] = 2
+    content_vals["bluetooth_guard"] = 2
+    content_vals["serial_guard"] = 2
+    content_vals["hid_guard"] = 2
 
 def patch_local_state(d: dict) -> None:
     doh = d.setdefault("dns_over_https", {})
@@ -130,6 +138,12 @@ detect_browser() {
     "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
     "/Applications/Chromium.app/Contents/MacOS/Chromium"
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+    "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"
+    "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    "$HOME/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+    "$HOME/Applications/Chromium.app/Contents/MacOS/Chromium"
+    "$HOME/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+    "$HOME/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"
   )
   local c
   for c in "${candidates[@]}"; do
@@ -138,12 +152,16 @@ detect_browser() {
       return 0
     fi
   done
-  for c in google-chrome google-chrome-stable chromium chromium-browser brave-browser; do
+  for c in google-chrome google-chrome-stable chromium chromium-browser brave-browser microsoft-edge microsoft-edge-stable vivaldi vivaldi-stable; do
     if command -v "$c" >/dev/null 2>&1; then
       command -v "$c"
       return 0
     fi
   done
+  if [[ -x "/snap/bin/chromium" ]]; then
+    printf '%s\n' "/snap/bin/chromium"
+    return 0
+  fi
   return 1
 }
 
@@ -216,6 +234,14 @@ def seed_prefs() -> None:
                 "geolocation": 2,
                 "media_stream_mic": 2,
                 "media_stream_camera": 2,
+                "local_fonts": 2,
+                "sensors": 2,
+                "idle_detection": 2,
+                "notifications": 2,
+                "usb_guard": 2,
+                "bluetooth_guard": 2,
+                "serial_guard": 2,
+                "hid_guard": 2,
             }
         },
     })
@@ -232,25 +258,46 @@ except OSError:
 try:
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-    def find_matching_pids() -> tuple[list[int], list[int]]:
-        ps_out = subprocess.check_output(["ps", "-u", str(os.getuid()), "-o", "pid=,args="], text=True, errors="ignore")
-        needles = {f"--user-data-dir={raw_prof}", f"--user-data-dir={prof}"}
-        mains: list[int] = []
-        all_pids: list[int] = []
-        procs: dict[int, str] = {}
+    def list_user_procs() -> dict[int, list[str]]:
+        out: dict[int, list[str]] = {}
+        uid = os.getuid()
+        if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                p_dir = f"/proc/{entry}"
+                try:
+                    if os.stat(p_dir).st_uid != uid:
+                        continue
+                    raw = open(f"{p_dir}/cmdline", "rb").read()
+                    if not raw:
+                        continue
+                    toks = [t.decode("utf-8", errors="ignore") for t in raw.split(b"\x00") if t]
+                    if toks:
+                        out[int(entry)] = toks
+                except OSError:
+                    continue
+            return out
+        ps_out = subprocess.check_output(["ps", "-ww", "-u", str(uid), "-o", "pid=,args="], text=True, errors="ignore")
         for line in ps_out.splitlines():
             m = re.match(r"\s*(\d+)\s+(.*)", line)
             if not m:
                 continue
             pid = int(m.group(1))
             cmd = m.group(2)
-            procs[pid] = cmd
-            if not any(n in cmd for n in needles):
-                continue
             try:
                 toks = shlex.split(cmd)
             except ValueError:
                 toks = cmd.split()
+            out[pid] = toks
+        return out
+
+    def find_matching_pids() -> tuple[list[int], list[int]]:
+        procs = list_user_procs()
+        needles = {f"--user-data-dir={raw_prof}", f"--user-data-dir={prof}"}
+        mains: list[int] = []
+        all_pids: list[int] = []
+        for pid, toks in procs.items():
             if not any(n in toks for n in needles):
                 continue
             all_pids.append(pid)
@@ -263,15 +310,10 @@ try:
                 m_pid = re.search(r"-(\d+)$", target)
                 if m_pid:
                     lpid = int(m_pid.group(1))
-                    lcmd = procs.get(lpid, "")
-                    if lpid not in all_pids and any(n in lcmd for n in needles):
-                        try:
-                            ltoks = shlex.split(lcmd)
-                        except ValueError:
-                            ltoks = lcmd.split()
-                        if any(n in ltoks for n in needles):
-                            all_pids.append(lpid)
-                            mains.append(lpid)
+                    ltoks = procs.get(lpid, [])
+                    if lpid not in all_pids and any(n in ltoks for n in needles):
+                        all_pids.append(lpid)
+                        mains.append(lpid)
             except OSError:
                 pass
         return mains, all_pids
@@ -359,8 +401,12 @@ if exp_loc and st.get("targetLoc") and st.get("targetLoc") != exp_loc:
     sys.exit(1)
 for p in (sp, up):
     try:
-        with socket.create_connection(("127.0.0.1", p), timeout=0.35):
-            pass
+        with socket.create_connection(("127.0.0.1", p), timeout=0.35) as sock:
+            sock.settimeout(0.35)
+            sock.sendall(b"\x05\x01\x00")
+            reply = sock.recv(2)
+            if reply != b"\x05\x00":
+                sys.exit(1)
     except OSError:
         sys.exit(1)
 PY
@@ -427,6 +473,10 @@ CHROME_FLAGS=(
   --disable-extensions
   --disable-sync
   --disable-background-networking
+  --disable-component-update
+  --disable-domain-reliability
+  --disable-client-side-phishing-detection
+  --disable-breakpad
   --no-pings
   --no-first-run
   --no-default-browser-check
@@ -558,10 +608,17 @@ from pathlib import Path
 
 chrome, prof, tz, port, auth_lang = sys.argv[1:6]
 flags = sys.argv[6:]
+def _posix_locale(tag: str) -> str:
+    if "-" in tag:
+        lp, rp = tag.split("-", 1)
+        return f"{lp.lower()}_{rp.upper()}.UTF-8"
+    return "en_US.UTF-8" if tag.lower() == "en" else f"{tag.lower()}_{tag.upper()}.UTF-8"
+
+posix_loc = _posix_locale(auth_lang)
 env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k != "LANGUAGE"}
 env["TZ"] = tz
-env["LANG"] = "en_US.UTF-8"
-env["LC_ALL"] = "en_US.UTF-8"
+env["LANG"] = posix_loc
+env["LC_ALL"] = posix_loc
 
 cmd = [
     chrome,
@@ -573,7 +630,8 @@ cmd = [
     *flags,
 ]
 if platform.system() == "Darwin":
-    # Pass ONLY -AppleLanguages (1 arg -> accepted by --headless=new) with --no-startup-window (0 bogus URL tabs)
+    # Pass ONLY -AppleLanguages (1 arg -> accepted by --headless=new; adding -AppleLocale causes
+    # chrome_main.cc "Multiple targets are not supported in headless mode" exit 13).
     cmd.extend(["-AppleLanguages", f"({auth_lang})"])
 
 proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -758,6 +816,14 @@ def seed_profile_prefs() -> None:
         content_vals["geolocation"] = 2
         content_vals["media_stream_mic"] = 2
         content_vals["media_stream_camera"] = 2
+        content_vals["local_fonts"] = 2
+        content_vals["sensors"] = 2
+        content_vals["idle_detection"] = 2
+        content_vals["notifications"] = 2
+        content_vals["usb_guard"] = 2
+        content_vals["bluetooth_guard"] = 2
+        content_vals["serial_guard"] = 2
+        content_vals["hid_guard"] = 2
 
     def patch_local_state(d: dict) -> None:
         doh = d.setdefault("dns_over_https", {})
@@ -783,13 +849,71 @@ except OSError:
 try:
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-    ps_out = subprocess.check_output(["ps", "-u", str(os.getuid()), "-o", "pid=,args="], text=True, errors="ignore")
-    procs = {}
-    for line in ps_out.splitlines():
-        m = re.match(r"\s*(\d+)\s+(.*)", line)
-        if m:
-            procs[int(m.group(1))] = m.group(2)
+    def list_user_procs():
+        out = {}
+        uid = os.getuid()
+        if platform.system() == "Linux" and os.path.isdir("/proc"):
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                p_dir = f"/proc/{entry}"
+                try:
+                    if os.stat(p_dir).st_uid != uid:
+                        continue
+                    raw = open(f"{p_dir}/cmdline", "rb").read()
+                    if not raw:
+                        continue
+                    toks = [t.decode("utf-8", errors="ignore") for t in raw.split(b"\x00") if t]
+                    if toks:
+                        out[int(entry)] = (" ".join(toks), toks)
+                except OSError:
+                    continue
+            return out
+        ps_out = subprocess.check_output(["ps", "-ww", "-u", str(uid), "-o", "pid=,args="], text=True, errors="ignore")
+        for line in ps_out.splitlines():
+            m = re.match(r"\s*(\d+)\s+(.*)", line)
+            if m:
+                cmdline = m.group(2)
+                try:
+                    toks = shlex.split(cmdline)
+                except ValueError:
+                    toks = cmdline.split()
+                out[int(m.group(1))] = (cmdline, toks)
+        return out
 
+    def recycle_pids(pids):
+        for mpid in pids:
+            try:
+                os.kill(mpid, signal.SIGTERM)
+            except OSError:
+                pass
+        dl_k = time.monotonic() + 3.0
+        while time.monotonic() < dl_k:
+            alive = []
+            for mpid in pids:
+                try:
+                    os.kill(mpid, 0)
+                    alive.append(mpid)
+                except OSError:
+                    pass
+            if not alive:
+                return True
+            time.sleep(0.1)
+        for mpid in pids:
+            try:
+                os.kill(mpid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.15)
+        for mpid in pids:
+            try:
+                os.kill(mpid, 0)
+                return False
+            except OSError:
+                pass
+        return True
+
+    procs = list_user_procs()
     needle = f"--user-data-dir={prof}"
     needle_raw = f"--user-data-dir={prof_s}"
     matched_cmds = []
@@ -802,12 +926,9 @@ try:
             lpid_verified = False
             if m_pid:
                 pid = int(m_pid.group(1))
-                lcmd = procs.get(pid, "")
-                if lcmd and (needle in lcmd or needle_raw in lcmd):
-                    try:
-                        ltoks = shlex.split(lcmd)
-                    except ValueError:
-                        ltoks = lcmd.split()
+                pinfo = procs.get(pid)
+                if pinfo:
+                    lcmd, ltoks = pinfo
                     if needle in ltoks or needle_raw in ltoks:
                         matched_cmds.append(lcmd)
                         matched_pids.append(pid)
@@ -820,13 +941,7 @@ try:
         except OSError:
             pass
 
-    for pid, cmdline in procs.items():
-        if needle not in cmdline and needle_raw not in cmdline:
-            continue
-        try:
-            toks = shlex.split(cmdline)
-        except ValueError:
-            toks = cmdline.split()
+    for pid, (cmdline, toks) in procs.items():
         if needle in toks or needle_raw in toks:
             if cmdline not in matched_cmds:
                 matched_cmds.append(cmdline)
@@ -845,39 +960,19 @@ try:
         has_safe_flags = any(all(req in c for req in req_substrings) for c in matched_cmds)
         prev_sig = egress_file.read_text(encoding="utf-8", errors="ignore").strip() if egress_file.is_file() else ""
         if not has_safe_flags or prev_sig != expected_sig:
-            sys.stderr.write(
-                "FAIL-CLOSED: isolated auth browser is already running with missing or stale egress/proxy flags "
-                f"(sig={prev_sig or 'UNKNOWN'} != {expected_sig}, proxy_flags_ok={has_safe_flags}). "
-                "Close that browser window first.\n"
-            )
-            sys.exit(77)
-        if os.path.exists(str(prof / "SingletonSocket")):
+            # Auto-recycle ONLY verified Frontier-profile PIDs so target/flag changes never strand a windowless Chrome
+            if not recycle_pids(matched_pids):
+                sys.stderr.write(
+                    "FAIL-CLOSED: could not stop stale isolated auth browser instance "
+                    f"(sig={prev_sig or 'UNKNOWN'} != {expected_sig}, proxy_flags_ok={has_safe_flags}). "
+                    "Close that browser window first.\n"
+                )
+                sys.exit(77)
+        elif os.path.exists(str(prof / "SingletonSocket")):
             already_running = True
         else:
             # Isolated Chrome is wedged with a deleted SingletonSocket target: cleanly restart ONLY those verified PIDs
-            for mpid in matched_pids:
-                try:
-                    os.kill(mpid, signal.SIGTERM)
-                except OSError:
-                    pass
-            dl_k = time.monotonic() + 2.0
-            while time.monotonic() < dl_k:
-                alive = []
-                for mpid in matched_pids:
-                    try:
-                        os.kill(mpid, 0)
-                        alive.append(mpid)
-                    except OSError:
-                        pass
-                if not alive:
-                    break
-                time.sleep(0.1)
-            for mpid in matched_pids:
-                try:
-                    os.kill(mpid, signal.SIGKILL)
-                except OSError:
-                    pass
-            time.sleep(0.1)
+            recycle_pids(matched_pids)
 
     if not already_running:
         seed_profile_prefs()
@@ -898,10 +993,17 @@ try:
             os.unlink(tmp_eg)
             raise
 
+    def _posix_locale(tag: str) -> str:
+        if "-" in tag:
+            lp, rp = tag.split("-", 1)
+            return f"{lp.lower()}_{rp.upper()}.UTF-8"
+        return "en_US.UTF-8" if tag.lower() == "en" else f"{tag.lower()}_{tag.upper()}.UTF-8"
+
+    posix_loc = _posix_locale(auth_lang)
     env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k != "LANGUAGE"}
     env["TZ"] = tz
-    env["LANG"] = "en_US.UTF-8"
-    env["LC_ALL"] = "en_US.UTF-8"
+    env["LANG"] = posix_loc
+    env["LC_ALL"] = posix_loc
 
     if platform.system() == "Darwin" and not already_running:
         apple_locale = auth_lang.replace("-", "_")
@@ -946,6 +1048,17 @@ try:
             p2.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
             pass
+    elif platform.system() != "Darwin":
+        # Hold flock on Linux until Chromium initializes SingletonSocket (up to 15s) so concurrent opens never race
+        sock_file = prof / "SingletonSocket"
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if p2.poll() is not None:
+                break
+            if sock_file.exists():
+                time.sleep(0.15)
+                break
+            time.sleep(0.05)
 
     # On macOS, spawning Chrome from a background LaunchAgent (mac-bridge during `frontier login` / `xdg-open`)
     # can open the isolated window behind Terminal. Bring that exact isolated Chrome PID to front with zero TCC.

@@ -177,12 +177,18 @@ trap cleanup_deploy EXIT
 
 REL_STAMP="$(date -u +%Y%m%d%H%M%S)"
 REL_DIR="/opt/frontier/releases/${SHORT_SHA}-${REL_STAMP}"
-install -d -m 755 /opt/frontier/releases "$REL_DIR"
+install -d -m 755 -o root -g root /opt/frontier
+install -d -m 700 -o root -g root /opt/frontier/releases "$REL_DIR"
+install -d -m 750 -o root -g root /var/log/cc-hygiene
+chmod 700 /opt/frontier/releases
+chown root:root /opt/frontier/releases /var/log/cc-hygiene
+chmod 750 /var/log/cc-hygiene
 tar -xzf "$REMOTE_TAR" -C "$REL_DIR"
 find "/home/${ADMIN_USER}" /root -maxdepth 1 -type f -name '.frontier-rel.*.tar.gz' -mmin +60 -delete 2>/dev/null || true
 
 chmod 755 "$REL_DIR"/vps/bin/* "$REL_DIR"/iac/cc-hygiene.sh
 chown -R root:root "$REL_DIR"
+chmod 700 "$REL_DIR"
 
 python3 - "$REL_DIR/RELEASE.json" "$SHA" "$SHORT_SHA" "$CI_URL" "$TREE_SHA256" <<'PY'
 import datetime, json, sys
@@ -242,7 +248,9 @@ if [[ -f "$REL_DIR/iac/configs/mosh_nodf.c" ]]; then
 fi
 if [[ -f "$REL_DIR/vps/bin/code" ]]; then
   install -m 755 "$REL_DIR/vps/bin/code" /usr/local/bin/code
-  ln -sf /usr/local/bin/code /usr/local/bin/cursor
+  for _ide_link in cursor windsurf agy zed; do
+    ln -sf /usr/local/bin/code "/usr/local/bin/$_ide_link"
+  done
 fi
 install -m 755 "$REL_DIR/vps/bin/pbcopy" /usr/local/bin/pbcopy
 [[ -f "$REL_DIR/vps/bin/pbpaste" ]] && install -m 755 "$REL_DIR/vps/bin/pbpaste" /usr/local/bin/pbpaste
@@ -447,9 +455,63 @@ systemctl restart cc-hygiene-monitor.timer cc-hygiene-asn.timer 2>/dev/null || t
 
 # Migrate user-level tmpfiles rule (remove root /etc/tmpfiles.d rule that tripped unsafe path transition)
 rm -f /etc/tmpfiles.d/frontier-inbox.conf
-if [[ ! -L /home/claude && ! -L /home/claude/.config && -d /home/claude/.config && "$(stat -c %u /home/claude/.config 2>/dev/null || echo 1)" == "0" ]]; then
-  chown -R --no-dereference claude:claude /home/claude/.config
-fi
+python3 -I - <<'FIXCFG_PY'
+import os, pwd, stat
+pw = pwd.getpwnam("claude")
+uid, gid = pw.pw_uid, pw.pw_gid
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+
+def fix_dir(dir_fd: int, depth: int) -> None:
+    if depth > 4:
+        return
+    st = os.fstat(dir_fd)
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    if st.st_uid == 0:
+        os.fchown(dir_fd, uid, gid)
+    for entry in os.scandir(dir_fd):
+        try:
+            est = os.lstat(entry.name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if stat.S_ISLNK(est.st_mode):
+            continue
+        if stat.S_ISDIR(est.st_mode):
+            try:
+                sub_fd = os.open(entry.name, flags, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                fix_dir(sub_fd, depth + 1)
+            finally:
+                os.close(sub_fd)
+        elif stat.S_ISREG(est.st_mode) and est.st_uid == 0:
+            try:
+                f_fd = os.open(entry.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                os.fchown(f_fd, uid, gid)
+            finally:
+                os.close(f_fd)
+
+try:
+    h_fd = os.open("/home/claude", flags)
+except OSError:
+    raise SystemExit(0)
+try:
+    try:
+        c_fd = os.open(".config", flags, dir_fd=h_fd)
+    except OSError:
+        raise SystemExit(0)
+    try:
+        if os.fstat(c_fd).st_uid == 0:
+            fix_dir(c_fd, 0)
+    finally:
+        os.close(c_fd)
+finally:
+    os.close(h_fd)
+FIXCFG_PY
 if [[ -f "$REL_DIR/iac/configs/frontier-tmpfiles.conf" ]]; then
   CLAUDE_UID=$(id -u claude)
   sudo -u claude -H bash -lc '
@@ -460,11 +522,34 @@ chmod 644 "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
 ' < "$REL_DIR/iac/configs/frontier-tmpfiles.conf"
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now systemd-tmpfiles-clean.timer 2>/dev/null || true
 fi
+install -d -m 755 -o root -g root /etc/tmpfiles.d /etc/logrotate.d
+cat > /etc/tmpfiles.d/frontier-vps-tmp.conf <<'TMPEOF'
+# Frontier VPS temporary artifact retention (3d cleanup)
+e /tmp/cc-* - - - 3d
+e /tmp/lo-profile.* - - - 3d
+e /tmp/playwright* - - - 3d
+e /tmp/.org.chromium.* - - - 3d
+TMPEOF
+chmod 644 /etc/tmpfiles.d/frontier-vps-tmp.conf
+cat > /etc/logrotate.d/cc-hygiene <<'LREOF'
+/var/log/cc-hygiene/events.jsonl {
+    weekly
+    size 5M
+    rotate 4
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    create 0640 root root
+}
+LREOF
+chmod 644 /etc/logrotate.d/cc-hygiene
 
 install -d -m 755 -o root -g root /etc/claude-code
 
 if [[ -f "$REL_DIR/iac/configs/nftables.conf" ]] && nft -c -f "$REL_DIR/iac/configs/nftables.conf" >/dev/null 2>&1; then
-  install -m 644 "$REL_DIR/iac/configs/nftables.conf" /etc/nftables.conf
+  install -m 600 -o root -g root "$REL_DIR/iac/configs/nftables.conf" /etc/nftables.conf
   nft -f /etc/nftables.conf
 fi
 
@@ -501,7 +586,7 @@ txt = (
 )
 open(dst, "w", encoding="utf-8").write(txt)
 PY
-  install -m 644 "$STAGE_DIR/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
+  install -m 600 -o root -g root "$STAGE_DIR/00-frontier.conf.new" /etc/ssh/sshd_config.d/00-frontier.conf
   rm -f /etc/ssh/sshd_config.d/99-frontier.conf
   for login_log in /var/log/wtmp /var/log/btmp /var/log/lastlog /run/utmp; do
     if [[ -f "$login_log" ]]; then
@@ -511,7 +596,7 @@ PY
   done
   if ! sshd -t; then
     if [[ -f "$STAGE_DIR/00-frontier.conf.prev" ]]; then
-      install -m 644 "$STAGE_DIR/00-frontier.conf.prev" /etc/ssh/sshd_config.d/00-frontier.conf
+      install -m 600 -o root -g root "$STAGE_DIR/00-frontier.conf.prev" /etc/ssh/sshd_config.d/00-frontier.conf
     fi
     exit 1
   fi
@@ -645,6 +730,8 @@ try:
                 preserved["skipAutoPermissionPrompt"] = old["skipAutoPermissionPrompt"]
             if isinstance(old.get("autoContinueAtUsageLimit"), bool):
                 preserved["autoContinueAtUsageLimit"] = old["autoContinueAtUsageLimit"]
+            if isinstance(old.get("hooks"), dict):
+                preserved["hooks"] = old["hooks"]
 except Exception:
     pass
 
@@ -665,6 +752,28 @@ if "skipAutoPermissionPrompt" in preserved:
     d["skipAutoPermissionPrompt"] = preserved["skipAutoPermissionPrompt"]
 if "autoContinueAtUsageLimit" in preserved:
     d["autoContinueAtUsageLimit"] = preserved["autoContinueAtUsageLimit"]
+if isinstance(d.get("hooks"), dict) and isinstance(preserved.get("hooks"), dict):
+    merged_hooks = dict(preserved["hooks"])
+    for ev, groups in d["hooks"].items():
+        if ev not in merged_hooks or not isinstance(merged_hooks[ev], list):
+            merged_hooks[ev] = groups
+        else:
+            existing_cmds = {
+                str((h or {}).get("command") or "")
+                for grp in merged_hooks[ev]
+                if isinstance(grp, dict)
+                for h in (grp.get("hooks") or [])
+                if isinstance(h, dict)
+            }
+            for grp in groups if isinstance(groups, list) else []:
+                if not isinstance(grp, dict):
+                    continue
+                grp_cmds = [str((h or {}).get("command") or "") for h in (grp.get("hooks") or []) if isinstance(h, dict)]
+                if not all(c in existing_cmds for c in grp_cmds if c):
+                    merged_hooks[ev].append(grp)
+    d["hooks"] = merged_hooks
+elif isinstance(preserved.get("hooks"), dict):
+    d["hooks"] = preserved["hooks"]
 
 open(dst_p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY

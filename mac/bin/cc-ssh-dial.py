@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Minimal IPv4 SSH ProxyCommand dialer with macOS split-VPN utun binding.
+"""Minimal IPv4 SSH ProxyCommand dialer with fast macOS split-VPN utun binding and Linux parity.
 
-When a macOS split-tunnel VPN owns the default `0/1` route on a `utunN` interface
-while a host route forces the VPS IP out the physical interface (`en0`) — e.g. on
-mobile hotspots where carrier DPI/TSPU freezes direct port-22 traffic after KEX —
-binding the TCP socket to `utunN` via Darwin `IP_BOUND_IF` (25) routes SSH cleanly
-through the active VPN tunnel without modifying system routing tables or split-VPN
-rules for local/gov domains.
+When a macOS split-tunnel VPN owns the `0/1` route on a `utunN` interface while a host route
+forces the target IP out the physical interface (`en0`), binding TCP sockets to `utunN` via
+Darwin `IP_BOUND_IF` (25) routes SSH cleanly through the active tunnel without modifying system
+routing tables.
 
-When no `0/1 -> utunN` interface is active, or if the VPN-bound connect fails, the
-dialer falls back immediately to a standard unbound IPv4 TCP connection.
+Uses `/sbin/route -n get -net 0.0.0.0/1` (~6ms) instead of `netstat -rn` (~512ms), skips DNS
+resolution for IPv4 literals, races `[443, 22, 443, 22]` with staggered Happy-Eyeballs delays
+across live `utun` candidates, falls back cleanly via physical interface (`en0`) then unbound,
+and configures OS-native TCP keepalives on the winning socket.
 
 Warm multiplexed SSH commands (`ControlMaster auto`) never invoke `ProxyCommand`.
 """
@@ -33,6 +33,10 @@ DARWIN_IP_BOUND_IF = 25
 CHUNK_SIZE = 65536
 HIGH_WATER = 262144
 UTUN_RE = re.compile(r"^utun\d+$")
+ROUTE_IF_RE = re.compile(r"^\s*interface:\s*(\S+)")
+IFCONFIG_HDR_RE = re.compile(r"^([a-zA-Z0-9._-]+):\s+flags=.*<([^>]*)>")
+IFCONFIG_INET_RE = re.compile(r"^\s+inet\s+(\d+\.\d+\.\d+\.\d+)\b")
+IGNORED_PHYS_PREFIXES = ("utun", "lo", "awdl", "llw", "bridge", "ap", "anpi", "gif", "stf", "ipsec")
 
 
 def parse_darwin_vpn_utun(netstat_output: str) -> str | None:
@@ -48,20 +52,207 @@ def parse_darwin_vpn_utun(netstat_output: str) -> str | None:
     return None
 
 
+def parse_darwin_route_get_interface(route_output: str) -> str | None:
+    """Parse `interface: <ifname>` from macOS `/sbin/route -n get ...` output."""
+    for line in route_output.splitlines():
+        m = ROUTE_IF_RE.match(line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def parse_darwin_ifconfig_utuns(ifconfig_output: str) -> list[str]:
+    """Return active `utun*` interfaces that are UP and have a non-loopback/non-link-local IPv4 address."""
+    out: list[str] = []
+    cur_if = ""
+    cur_up = False
+    for line in ifconfig_output.splitlines():
+        hm = IFCONFIG_HDR_RE.match(line)
+        if hm:
+            cur_if = hm.group(1)
+            flags = set(hm.group(2).split(","))
+            cur_up = "UP" in flags
+            continue
+        if cur_up and UTUN_RE.match(cur_if):
+            im = IFCONFIG_INET_RE.match(line)
+            if im:
+                ip = im.group(1)
+                if not ip.startswith(("127.", "169.254.")) and cur_if not in out:
+                    out.append(cur_if)
+    return out
+
+
+def parse_darwin_physical_if(route_output: str, ifconfig_output: str) -> str | None:
+    """Resolve active UP physical IPv4 interface from `/sbin/route -n get default` and `/sbin/ifconfig`."""
+    up_ipv4: dict[str, str] = {}
+    cur_if = ""
+    cur_up = False
+    for line in ifconfig_output.splitlines():
+        hm = IFCONFIG_HDR_RE.match(line)
+        if hm:
+            cur_if = hm.group(1)
+            flags = set(hm.group(2).split(","))
+            cur_up = "UP" in flags and "LOOPBACK" not in flags
+            continue
+        if cur_up and cur_if and not cur_if.startswith(IGNORED_PHYS_PREFIXES):
+            im = IFCONFIG_INET_RE.match(line)
+            if im:
+                ip = im.group(1)
+                if not ip.startswith(("127.", "169.254.")) and cur_if not in up_ipv4:
+                    up_ipv4[cur_if] = ip
+
+    default_if = parse_darwin_route_get_interface(route_output)
+    if default_if and not default_if.startswith(("utun", "lo")) and default_if in up_ipv4:
+        return default_if
+    if "en0" in up_ipv4:
+        return "en0"
+    for cand in sorted(up_ipv4.keys()):
+        if cand.startswith("en"):
+            return cand
+    for cand in up_ipv4:
+        return cand
+    return None
+
+
+def _run_ifconfig() -> str:
+    try:
+        return subprocess.check_output(
+            ["/sbin/ifconfig"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.4,
+        )
+    except Exception:
+        return ""
+
+
 def detect_darwin_vpn_utun() -> str | None:
-    """Return active `utunN` owning IPv4 `0/1` route on macOS, or None."""
+    """Return active `utunN` owning IPv4 `0/1` route on macOS via fast `/sbin/route` (~6ms), or None."""
     if sys.platform != "darwin":
         return None
     try:
         out = subprocess.check_output(
-            ["/usr/sbin/netstat", "-rn", "-f", "inet"],
+            ["/sbin/route", "-n", "get", "-net", "0.0.0.0/1"],
             text=True,
             stderr=subprocess.DEVNULL,
-            timeout=0.8,
+            timeout=0.4,
         )
     except Exception:
         return None
-    return parse_darwin_vpn_utun(out)
+    iface = parse_darwin_route_get_interface(out)
+    if iface and UTUN_RE.match(iface):
+        return iface
+    return None
+
+
+def detect_darwin_active_utuns() -> list[str]:
+    """Return deduplicated active `utun*` interfaces (primary `0/1` route first, then other UP+IPv4 utuns)."""
+    if sys.platform != "darwin":
+        return []
+    res: list[str] = []
+    primary = detect_darwin_vpn_utun()
+    if primary:
+        res.append(primary)
+    ifc = _run_ifconfig()
+    if ifc:
+        for u in parse_darwin_ifconfig_utuns(ifc):
+            if u not in res:
+                res.append(u)
+    return res
+
+
+def detect_darwin_physical_if() -> str | None:
+    """Return active UP physical IPv4 interface on macOS (ignoring `utun*` and `lo0`), or None."""
+    if sys.platform != "darwin":
+        return None
+    route_out = ""
+    try:
+        route_out = subprocess.check_output(
+            ["/sbin/route", "-n", "get", "default"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.4,
+        )
+    except Exception:
+        route_out = ""
+    ifc_out = _run_ifconfig()
+    return parse_darwin_physical_if(route_out, ifc_out)
+
+
+def _is_ipv4_literal(host: str) -> bool:
+    parts = host.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        socket.inet_aton(host)
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_ipv4(host: str, port: int) -> list[tuple[int, int, int, tuple[str, int]]]:
+    """Fast-path IPv4 literals via `socket.inet_aton` without invoking `getaddrinfo`."""
+    if _is_ipv4_literal(host):
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, (host, port))]
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    return [(fam, stype, proto, sa) for fam, stype, proto, _, sa in infos]
+
+
+def _configure_keepalive(sock: socket.socket) -> None:
+    """Configure low-latency TCP_NODELAY and fast dead-peer keepalive timers on the winning socket."""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        pass
+    if sys.platform == "darwin":
+        tcp_keepalive = getattr(socket, "TCP_KEEPALIVE", 0x10)
+        tcp_keepintvl = getattr(socket, "TCP_KEEPINTVL", 0x101)
+        tcp_keepcnt = getattr(socket, "TCP_KEEPCNT", 0x102)
+        for opt, val in ((tcp_keepalive, 10), (tcp_keepintvl, 3), (tcp_keepcnt, 3)):
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+            except OSError:
+                pass
+    elif sys.platform.startswith("linux"):
+        tcp_keepidle = getattr(socket, "TCP_KEEPIDLE", 4)
+        tcp_keepintvl = getattr(socket, "TCP_KEEPINTVL", 5)
+        tcp_keepcnt = getattr(socket, "TCP_KEEPCNT", 6)
+        tcp_user_timeout = getattr(socket, "TCP_USER_TIMEOUT", 18)
+        for opt, val in (
+            (tcp_keepidle, 10),
+            (tcp_keepintvl, 3),
+            (tcp_keepcnt, 3),
+            (tcp_user_timeout, 8000),
+        ):
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+            except OSError:
+                pass
+
+
+def build_utun_race_plan(
+    port: int,
+    utuns: list[str],
+) -> tuple[list[tuple[int, str | None]], tuple[float, ...]]:
+    """Build staggered `[443, 22, 443, 22]` Happy-Eyeballs `(port, iface)` plan across live utuns."""
+    if not utuns:
+        if port == 22:
+            return [(443, None), (22, None)], (0.0, 0.08)
+        return [(port, None)], (0.0,)
+    if port == 22:
+        ports = [443, 22, 443, 22]
+        delays = (0.0, 0.08, 0.50, 0.60)
+        if len(utuns) == 1:
+            ifaces: list[str | None] = [utuns[0], utuns[0], utuns[0], utuns[0]]
+        else:
+            ifaces = [utuns[0], utuns[0], utuns[1], utuns[1]]
+        return list(zip(ports, ifaces)), delays
+    second = utuns[1] if len(utuns) >= 2 else utuns[0]
+    return [(port, utuns[0]), (port, second)], (0.0, 0.35)
 
 
 def _verify_ssh_banner(sock: socket.socket, timeout: float = 2.5) -> bool:
@@ -99,9 +290,9 @@ def _connect_ipv4(
     deadline: float | None = None,
     verify_banner: bool = True,
 ) -> socket.socket:
-    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    infos = _resolve_ipv4(host, port)
     last_err: OSError | None = None
-    for family, socktype, proto, _, sockaddr in infos:
+    for family, socktype, proto, sockaddr in infos:
         rem = timeout
         if deadline is not None:
             rem = min(rem, deadline - time.monotonic())
@@ -127,6 +318,7 @@ def _connect_ipv4(
                         raise OSError("deadline exhausted before SSH banner")
                 if not _verify_ssh_banner(s, timeout=banner_rem):
                     raise OSError(f"Peer on {host}:{port} did not emit SSH-2.0 banner")
+            _configure_keepalive(s)
             return s
         except OSError as exc:
             last_err = exc
@@ -144,31 +336,43 @@ def _race_connect_ipv4(
     ports: list[int],
     *,
     utun: str | None = None,
+    candidates: list[tuple[int, str | None]] | None = None,
     delays: tuple[float, ...] | None = None,
     total_timeout: float = 4.8,
     verify_banner: bool = True,
 ) -> socket.socket:
     """RFC 8305 Happy-Eyeballs staggered non-blocking IPv4 TCP connect + MSG_PEEK SSH-2.0 banner race."""
-    if not ports:
+    plan: list[tuple[int, str | None]] = (
+        list(candidates) if candidates is not None else [(p, utun) for p in ports]
+    )
+    if not plan:
         raise OSError(f"No candidate ports for {host}")
-    ifindex = socket.if_nametoindex(utun) if (utun and sys.platform == "darwin") else None
-    resolved_cache: dict[int, tuple[int, int, int, tuple]] = {}
-    for p in set(ports):
+
+    ifindex_cache: dict[str, int | None] = {}
+    if sys.platform == "darwin":
+        for _, iface in plan:
+            if iface and iface not in ifindex_cache:
+                try:
+                    ifindex_cache[iface] = socket.if_nametoindex(iface)
+                except OSError:
+                    ifindex_cache[iface] = None
+
+    resolved_cache: dict[int, tuple[int, int, int, tuple[str, int]]] = {}
+    for p in {cand_p for cand_p, _ in plan}:
         try:
-            infos = socket.getaddrinfo(host, p, socket.AF_INET, socket.SOCK_STREAM)
+            infos = _resolve_ipv4(host, p)
             if infos:
-                fam, stype, proto, _, sa = infos[0]
-                resolved_cache[p] = (fam, stype, proto, sa)
+                resolved_cache[p] = infos[0]
         except OSError:
             continue
     if not resolved_cache:
         raise OSError(f"Could not resolve IPv4 address for {host}")
 
-    sched_delays = delays if delays is not None else tuple(0.35 * i for i in range(len(ports)))
+    sched_delays = delays if delays is not None else tuple(0.35 * i for i in range(len(plan)))
     t0 = time.monotonic()
     deadline = t0 + max(0.3, total_timeout)
     sel = selectors.DefaultSelector()
-    # Map socket -> (state: "connecting" | "banner", port)
+    # Map socket -> (state: "connecting" | "banner" | "ready", port)
     active: dict[socket.socket, tuple[str, int]] = {}
     next_idx = 0
     last_err: OSError | None = None
@@ -184,11 +388,17 @@ def _race_connect_ipv4(
         except OSError:
             pass
 
-    def start_one(cand_port: int) -> None:
+    def start_one(cand_port: int, cand_iface: str | None) -> None:
         nonlocal last_err
         info = resolved_cache.get(cand_port)
         if info is None:
             return
+        if cand_iface and sys.platform == "darwin":
+            ifindex = ifindex_cache.get(cand_iface)
+            if ifindex is None:
+                return
+        else:
+            ifindex = None
         fam, stype, proto, sa = info
         s = socket.socket(fam, stype, proto)
         try:
@@ -224,13 +434,13 @@ def _race_connect_ipv4(
     try:
         while time.monotonic() < deadline:
             now = time.monotonic()
-            while next_idx < len(ports):
+            while next_idx < len(plan):
                 launch_at = t0 + (sched_delays[next_idx] if next_idx < len(sched_delays) else sched_delays[-1])
                 if now < launch_at:
                     break
-                start_one(ports[next_idx])
+                c_port, c_iface = plan[next_idx]
+                start_one(c_port, c_iface)
                 next_idx += 1
-                # Immediate non-banner loopback completion
                 for s, (st, _) in list(active.items()):
                     if st == "ready":
                         winner = s
@@ -239,10 +449,10 @@ def _race_connect_ipv4(
                     break
             if winner is not None:
                 break
-            if not active and next_idx >= len(ports):
+            if not active and next_idx >= len(plan):
                 break
             wait_s = max(0.02, deadline - time.monotonic())
-            if next_idx < len(ports):
+            if next_idx < len(plan):
                 next_at = t0 + (sched_delays[next_idx] if next_idx < len(sched_delays) else sched_delays[-1])
                 wait_s = min(wait_s, max(0.01, next_at - time.monotonic()))
             if not sel.get_map():
@@ -312,35 +522,51 @@ def _race_connect_ipv4(
         sel.close()
 
     if winner is not None:
+        _configure_keepalive(winner)
         return winner
     if last_err is not None:
         raise last_err
-    raise OSError(f"Timed out connecting to SSH on {host}:{ports[0]}")
+    raise OSError(f"Timed out connecting to SSH on {host}:{plan[0][0]}")
 
 
 def dial(host: str, port: int) -> socket.socket:
     total_deadline = time.monotonic() + 10.0
-    utun = detect_darwin_vpn_utun()
-    utun_ports = [22, 443, 22, 443] if port == 22 else [port, port]
-    utun_delays = (0.0, 0.35, 1.25, 1.65) if port == 22 else (0.0, 0.85)
+    is_loopback = host == "localhost" or host.startswith("127.")
     fallback_ports = [443, 22] if port == 22 else [port]
-    fallback_delays = (0.0, 0.30) if port == 22 else (0.0,)
+    fallback_delays = (0.0, 0.08) if port == 22 else (0.0,)
 
-    if utun:
-        # Staggered Happy-Eyeballs race across [:22, :443] on active VPN utun cuts P99 connect from ~9s to <0.8s
-        # under burst packet loss without touching a TSPU-throttled physical interface.
+    utuns = detect_darwin_active_utuns() if (sys.platform == "darwin" and not is_loopback) else []
+    if utuns:
+        plan, utun_delays = build_utun_race_plan(port, utuns)
         try:
             rem_utun = max(1.0, total_deadline - time.monotonic() - 3.5)
             return _race_connect_ipv4(
                 host,
-                utun_ports,
-                utun=utun,
+                [p for p, _ in plan],
+                candidates=plan,
                 delays=utun_delays,
-                total_timeout=min(5.2, rem_utun),
+                total_timeout=min(4.8, rem_utun),
                 verify_banner=True,
             )
         except OSError:
             pass
+
+        # Escape dead utun routes by trying physical default interface (`en0` / detected physical) first;
+        # under PF Kill Switch this fails fast (<1ms), then falls through to unbound.
+        phys_if = detect_darwin_physical_if()
+        if phys_if:
+            try:
+                rem_phys = max(0.8, total_deadline - time.monotonic() - 1.5)
+                return _race_connect_ipv4(
+                    host,
+                    fallback_ports,
+                    utun=phys_if,
+                    delays=fallback_delays,
+                    total_timeout=min(2.5, rem_phys),
+                    verify_banner=True,
+                )
+            except OSError:
+                pass
 
     rem_fb = max(0.8, total_deadline - time.monotonic())
     return _race_connect_ipv4(
@@ -370,6 +596,7 @@ def pump(sock: socket.socket) -> int:
     sock_eof = False
     sock_shut_wr = False
     half_closed_since: float | None = None
+    cur_events: dict[object, int] = {}
     out_poll = None
     if hasattr(select, "poll"):
         try:
@@ -385,23 +612,34 @@ def pump(sock: socket.socket) -> int:
         except OSError:
             out_poll = None
 
-    def sync_reg() -> None:
-        for obj in (in_fd, out_fd, sock):
+    def set_reg(obj: object, want_mask: int, tag: str) -> None:
+        prev = cur_events.get(obj, 0)
+        if want_mask == prev:
+            return
+        if want_mask == 0:
             try:
                 sel.unregister(obj)
             except (KeyError, ValueError):
                 pass
-        if not in_eof and len(to_sock) < HIGH_WATER:
-            sel.register(in_fd, selectors.EVENT_READ, "in")
-        if to_out:
-            sel.register(out_fd, selectors.EVENT_WRITE, "out")
-        sock_events = 0
+            cur_events.pop(obj, None)
+        elif prev == 0:
+            sel.register(obj, want_mask, tag)
+            cur_events[obj] = want_mask
+        else:
+            sel.modify(obj, want_mask, tag)
+            cur_events[obj] = want_mask
+
+    def sync_reg() -> None:
+        in_mask = selectors.EVENT_READ if (not in_eof and len(to_sock) < HIGH_WATER) else 0
+        out_mask = selectors.EVENT_WRITE if to_out else 0
+        sock_mask = 0
         if not sock_eof and len(to_out) < HIGH_WATER:
-            sock_events |= selectors.EVENT_READ
+            sock_mask |= selectors.EVENT_READ
         if to_sock:
-            sock_events |= selectors.EVENT_WRITE
-        if sock_events:
-            sel.register(sock, sock_events, "sock")
+            sock_mask |= selectors.EVENT_WRITE
+        set_reg(in_fd, in_mask, "in")
+        set_reg(out_fd, out_mask, "out")
+        set_reg(sock, sock_mask, "sock")
 
     try:
         while True:
@@ -498,6 +736,58 @@ def pump(sock: socket.socket) -> int:
 
 
 def self_test() -> int:
+    # 1. Fast Darwin route parsing, multi-utun ifconfig parsing, and physical interface fallback parsing
+    route_sample = (
+        "   route to: 0.0.0.0\n"
+        "destination: 0.0.0.0\n"
+        "       mask: 0x80000000\n"
+        "  interface: utun6\n"
+        "      flags: <UP,DONE,CLONING,STATIC>\n"
+    )
+    assert parse_darwin_route_get_interface(route_sample) == "utun6"
+    assert parse_darwin_route_get_interface("   route to: default\n  interface: en0\n") == "en0"
+
+    ifconfig_sample = (
+        "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n"
+        "\tinet 127.0.0.1 netmask 0xff000000\n"
+        "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+        "\tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255\n"
+        "utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380\n"
+        "\tinet6 fe80::1%utun3 prefixlen 64 scopeid 0x10\n"
+        "utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420\n"
+        "\tinet 10.64.0.2 --> 10.64.0.1 netmask 0xffffffff\n"
+        "utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420\n"
+        "\tinet 10.65.0.2 --> 10.65.0.1 netmask 0xffffffff\n"
+    )
+    assert parse_darwin_ifconfig_utuns(ifconfig_sample) == ["utun6", "utun7"]
+    assert parse_darwin_physical_if("  interface: en0\n", ifconfig_sample) == "en0"
+    assert parse_darwin_physical_if("  interface: utun6\n", ifconfig_sample) == "en0"
+
+    # 2. Verify `[443, 22, 443, 22]` candidate ordering & staggered delays `(0.0, 0.08, 0.50, 0.60)`
+    plan1, delays1 = build_utun_race_plan(22, ["utun6"])
+    assert plan1 == [(443, "utun6"), (22, "utun6"), (443, "utun6"), (22, "utun6")], plan1
+    assert delays1 == (0.0, 0.08, 0.50, 0.60), delays1
+    plan2, delays2 = build_utun_race_plan(22, ["utun6", "utun7"])
+    assert plan2 == [(443, "utun6"), (22, "utun6"), (443, "utun7"), (22, "utun7")], plan2
+    assert delays2 == (0.0, 0.08, 0.50, 0.60), delays2
+
+    # 3. IPv4 literal fast path must skip `socket.getaddrinfo` completely
+    assert _is_ipv4_literal("203.0.113.10")
+    assert not _is_ipv4_literal("example.com")
+    assert not _is_ipv4_literal("127.1")
+    orig_gai = socket.getaddrinfo
+
+    def _boom_gai(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("getaddrinfo must not be called for IPv4 literal")
+
+    socket.getaddrinfo = _boom_gai  # type: ignore[assignment]
+    try:
+        res_lit = _resolve_ipv4("203.0.113.10", 443)
+        assert res_lit == [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, ("203.0.113.10", 443))]
+    finally:
+        socket.getaddrinfo = orig_gai  # type: ignore[assignment]
+
+    # 4. Full echo pump test via subprocess
     banner = b"SSH-2.0-FrontierSelfTest\r\n"
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -517,7 +807,7 @@ def self_test() -> int:
 
     t = threading.Thread(target=echo_worker, daemon=True)
     t.start()
-    payload = (b"Frontier-SSH-Dial-0123456789abcdef\n" * 4096)
+    payload = b"Frontier-SSH-Dial-0123456789abcdef\n" * 4096
     try:
         proc = subprocess.run(
             [sys.executable, "-I", __file__, "127.0.0.1", str(port)],
@@ -532,7 +822,7 @@ def self_test() -> int:
         srv.close()
         t.join(timeout=3)
 
-    # Non-SSH peer (e.g. HTTP server on :443) must be rejected cleanly by MSG_PEEK banner check
+    # 5. Non-SSH peer (e.g. HTTP server on :443) must be rejected cleanly by MSG_PEEK banner check
     bad_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     bad_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     bad_srv.bind(("127.0.0.1", 0))
@@ -557,7 +847,7 @@ def self_test() -> int:
         bad_srv.close()
         t2.join(timeout=3)
 
-    # Verify Happy-Eyeballs race skips a stalled port (2.5s delay) and picks the healthy SSH port in < 0.9s
+    # 6. Verify Happy-Eyeballs race skips a stalled port (2.5s delay) and picks healthy SSH port in < 0.9s
     stall_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     stall_srv.bind(("127.0.0.1", 0))
@@ -616,10 +906,11 @@ def self_test() -> int:
         t_stall.join(timeout=2)
         t_fast.join(timeout=2)
 
-    # Verify transient EINTR/EAGAIN handling is wired across all non-blocking I/O paths in pump()
+    # 7. Verify selector mask caching (`cur_events` + `sel.modify`) and EINTR/EAGAIN handling in pump()
     import inspect
     pump_src = inspect.getsource(pump)
     assert pump_src.count("(errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK)") >= 4, "pump() must retry EINTR/EAGAIN on all 4 I/O paths"
+    assert "cur_events" in pump_src and "sel.modify(" in pump_src, "pump() must cache selector masks and use sel.modify()"
 
     print("CC_SSH_DIAL_SELF_TEST_OK")
     return 0

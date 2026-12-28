@@ -85,7 +85,8 @@ install -m 755 "$INSTALL_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
 "$INSTALL_ROOT/bin/frontier" completion bash > "$HOME/.frontier/completions/frontier.bash" 2>/dev/null || true
 install -m 644 "$INSTALL_ROOT/mac/shell/init.zsh" "$HOME/.frontier/shell/init.zsh"
 install -m 644 "$INSTALL_ROOT/mac/shell/init.bash" "$HOME/.frontier/shell/init.bash"
-for f in frontier-shell cc-pty-wrap.py cc-auth-browser cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-port-watcher.py; do
+install -m 644 "$INSTALL_ROOT/mac/shell/frontier.fish" "$HOME/.frontier/shell/init.fish"
+for f in frontier-shell cc-ssh-dial.py cc-vps-link cc-pty-wrap.py cc-auth-browser cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-port-watcher.py; do
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
 done
@@ -117,6 +118,10 @@ if (( NO_SHELL_RC == 0 )); then
       printf '# <<< frontier <<<\n'
     } >> "$rc_f"
   done
+  if [[ -d "$HOME/.config/fish" ]]; then
+    mkdir -p "$HOME/.config/fish/conf.d"
+    ln -sf "$HOME/.frontier/shell/init.fish" "$HOME/.config/fish/conf.d/frontier.fish"
+  fi
 fi
 
 # 2. Merge target parameters safely into ~/.frontier/target.env (atomic 0600, shlex-quoted)
@@ -179,10 +184,12 @@ if (( DRY_RUN == 0 )) && ([[ "${FRONTIER_REFRESH_HOST_KEY:-0}" == "1" ]] || ! ss
 fi
 
 SSH_CFG="$HOME/.ssh/config"
+DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
 touch "$SSH_CFG" && chmod 600 "$SSH_CFG"
-python3 - "$SSH_CFG" "$VPS_IP" "$SSH_KEY" "$KNOWN_HOSTS" "$ADMIN_USER" <<'PY'
+python3 - "$SSH_CFG" "$VPS_IP" "$SSH_KEY" "$KNOWN_HOSTS" "$ADMIN_USER" "$DIAL_PY" <<'PY'
 import re, sys
-cfg_path, ip, key, kh, admin = sys.argv[1:6]
+cfg_path, ip, key, kh, admin, dial_py = sys.argv[1:7]
+dial_escaped = dial_py.replace("%", "%%")
 text = open(cfg_path, encoding="utf-8").read()
 # OpenSSH ssh_config(5) is first-match-wins: prepend BEFORE any user `Host *` block
 block = f"""# >>> FRONTIER VPS START >>>
@@ -195,6 +202,7 @@ Host frontier-vps
     StrictHostKeyChecking yes
     ForwardAgent no
     AddressFamily inet
+    ProxyCommand /usr/bin/python3 -I "{dial_escaped}" %h %p
     SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
     ControlMaster auto
     ControlPath ~/.frontier/cm-%r@%h:%p
@@ -214,9 +222,11 @@ Host frontier-vps-tty
     StrictHostKeyChecking yes
     ForwardAgent no
     AddressFamily inet
+    ProxyCommand /usr/bin/python3 -I "{dial_escaped}" %h %p
     SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
-    ControlMaster no
-    ControlPath none
+    ControlMaster auto
+    ControlPath ~/.frontier/cm-tty-%r@%h:%p
+    ControlPersist 24h
     ConnectTimeout 14
     ServerAliveInterval 3
     ServerAliveCountMax 2
@@ -232,6 +242,7 @@ Host frontier-vps-sync
     StrictHostKeyChecking yes
     ForwardAgent no
     AddressFamily inet
+    ProxyCommand /usr/bin/python3 -I "{dial_escaped}" %h %p
     SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
     ControlMaster no
     ControlPath none
@@ -251,6 +262,7 @@ Host frontier-vps-admin
     StrictHostKeyChecking yes
     ForwardAgent no
     AddressFamily inet
+    ProxyCommand /usr/bin/python3 -I "{dial_escaped}" %h %p
     SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
     ConnectTimeout 14
     ServerAliveInterval 15
@@ -271,7 +283,7 @@ fi
 SOCKS_PORT="${CC_AUTH_SOCKS_PORT:-10880}"
 UPSTREAM_SOCKS_PORT="${CC_UPSTREAM_SOCKS_PORT:-$((SOCKS_PORT + 1))}"
 UNIT_DIR="$HOME/.config/systemd/user"
-LAUNCH_PATH="${HOME}/.frontier/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+LAUNCH_PATH="${HOME}/.frontier/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin:/var/lib/flatpak/exports/bin"
 
 # 5. systemd --user units: bridge (after graphical-session.target for DISPLAY/WAYLAND_DISPLAY), reverse SSH + SOCKS5, port watcher
 cat > "$UNIT_DIR/frontier-mac-bridge.service" <<UNIT
@@ -317,7 +329,9 @@ Wants=frontier-mac-bridge.service frontier-cua-bridge.service
 [Service]
 Type=simple
 Environment=PATH=${LAUNCH_PATH}
-ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=14 -o LogLevel=ERROR -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ExitOnForwardFailure=yes -R /run/user/${CLAUDE_UID}/mac-bridge.sock:${HOME}/.frontier/mac-bridge.sock -R /run/user/${CLAUDE_UID}/cua-mcp.sock:${HOME}/.frontier/cua-mcp.sock -D 127.0.0.1:${UPSTREAM_SOCKS_PORT} frontier-vps
+Environment=CC_REMOTE_UID=${CLAUDE_UID}
+Environment=CC_UPSTREAM_SOCKS_PORT=${UPSTREAM_SOCKS_PORT}
+ExecStart=/usr/bin/python3 -I ${HOME}/.frontier/bin/cc-vps-link
 Restart=always
 RestartSec=1
 
@@ -355,13 +369,14 @@ if (( DRY_RUN == 0 )) && command -v systemctl >/dev/null 2>&1 && systemctl --use
   fi
 fi
 
-# 6. Pin VS Code & Cursor anthropic.claude-code strictly to remote workspace (string-aware JSONC)
-for editor_dir in "$HOME/.config/Code/User" "$HOME/.config/Cursor/User"; do
+# 6. Configure VS Code, Cursor, and Windsurf Remote-SSH + Claude wrapper (string-aware JSONC)
+for editor_dir in "$HOME/.config/Code/User" "$HOME/.config/Cursor/User" "$HOME/.config/Windsurf/User"; do
   if [[ -d "$(dirname "$editor_dir")" ]]; then
     mkdir -p "$editor_dir"
-    python3 - "$editor_dir/settings.json" <<'PY'
+    python3 - "$editor_dir/settings.json" "$HOME/.frontier/bin/claude" <<'PY'
 import datetime, json, os, shutil, sys
 p = sys.argv[1]
+claude_wrapper = sys.argv[2]
 
 def strip_jsonc(text: str) -> str:
     out, i, n, in_str = [], 0, len(text), False
@@ -438,6 +453,7 @@ d["remote.SSH.connectTimeout"] = 30
 if not isinstance(d.get("remote.extensionKind"), dict):
     d["remote.extensionKind"] = {}
 d["remote.extensionKind"]["anthropic.claude-code"] = ["workspace"]
+d["claudeCode.claudeProcessWrapper"] = claude_wrapper
 open(p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY
   fi

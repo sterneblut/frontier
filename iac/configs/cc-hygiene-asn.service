@@ -1,5 +1,5 @@
 [Unit]
-Description=Frontier weekly IP/ASN reputation watch
+Description=Frontier server network health check
 After=network-online.target
 
 [Service]

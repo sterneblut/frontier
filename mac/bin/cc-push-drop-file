@@ -81,6 +81,10 @@ else
   SAFE_BASE=$(python3 -c 'import pathlib,re,sys,unicodedata; p=pathlib.Path(unicodedata.normalize("NFC", sys.argv[1])); ext=re.sub(r"[^A-Za-z0-9.]+","",p.suffix)[:10]; stem=re.sub(r"[^A-Za-z0-9._\-\u0400-\u04FF]+","_",p.stem)[:110].strip("._") or "item"; print(f"{stem}{ext}" if ext else stem)' "$RAW_BASE")
   STAMP=$(python3 -c 'import secrets,time; print(time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3))')
   if [[ -n "$REMOTE_DEST" ]]; then
+    case "$REMOTE_DEST" in
+      '~') REMOTE_DEST="/home/claude/" ;;
+      '~'/*) REMOTE_DEST="/home/claude/${REMOTE_DEST#\~/}" ;;
+    esac
     if [[ "$REMOTE_DEST" == */ ]]; then
       REMOTE_RAW="${REMOTE_DEST%/}/${SAFE_BASE}"
     else

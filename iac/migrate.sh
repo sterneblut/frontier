@@ -99,15 +99,32 @@ else
     echo "ERROR: could not stop services on ${OLD_ADMIN}; aborting to avoid dual-IP overlap (or use --offline-old if old server is dead)." >&2
     exit 1
   }
-  ssh -o BatchMode=yes "$OLD_HOST" "tmux kill-server 2>/dev/null || true; /usr/local/bin/cc-hygiene decommission" || {
+  ssh -o BatchMode=yes "$OLD_HOST" '
+    set -u
+    tmux kill-server 2>/dev/null || true
+    /usr/local/bin/cc-hygiene decommission
+    rc=$?
+    if (( rc != 0 )); then
+      if [[ ! -e /home/claude/.claude/.credentials.json ]]; then
+        echo "Credentials already removed on old host; continuing cleanly."
+        exit 0
+      fi
+      exit "$rc"
+    fi
+    if [[ -e /home/claude/.claude/.credentials.json ]]; then
+      echo "ERROR: /home/claude/.claude/.credentials.json still exists on old host." >&2
+      exit 1
+    fi
+  ' || {
     echo "ERROR: clean Claude logout (decommission) failed on ${OLD_HOST}; aborting to prevent dual-IP overlap." >&2
     exit 1
   }
-  ssh -o BatchMode=yes "$OLD_ADMIN" 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO="sudo"; $SUDO loginctl terminate-user claude 2>/dev/null || true' || true
+  ssh -o BatchMode=yes "$OLD_ADMIN" 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO="sudo"; $SUDO loginctl disable-linger claude 2>/dev/null || true; $SUDO loginctl terminate-user claude 2>/dev/null || true' || true
 fi
 
 echo "=== Step 3/5: Provision new VPS ${NEW_IP} ==="
-FRONTIER_CF_LOC="$NEW_LOC" FRONTIER_TZ="$NEW_TZ" "$SCRIPT_DIR/bootstrap-vps.sh" "$NEW_IP" "$NEW_LOC" "$NEW_TZ"
+FRONTIER_ADMIN_USER="$ADMIN_USER" FRONTIER_SSH_KEY="$SSH_KEY" FRONTIER_CF_LOC="$NEW_LOC" FRONTIER_TZ="$NEW_TZ" \
+  "$SCRIPT_DIR/bootstrap-vps.sh" "$NEW_IP" "$NEW_LOC" "$NEW_TZ"
 
 # Pin the newly provisioned server's Ed25519 host key read over the authenticated SSH session
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
@@ -131,21 +148,32 @@ if [[ -z "$NEW_LOC" || -z "$NEW_TZ" ]]; then
   done <<< "$RESOLVED"
 fi
 
-echo "=== Step 4/5: Restore encrypted transcripts (excluding .claude.json & credentials) ==="
+echo "=== Step 4/5: Restore encrypted transcripts (excluding .claude.json, credentials & managed files) ==="
 LATEST_BACKUP="$(find_latest_backup)"
 if [[ -n "$LATEST_BACKUP" && -f "$LATEST_BACKUP" && -f "$KEY_FILE" ]]; then
   age -d -i "$KEY_FILE" "$LATEST_BACKUP" | \
     ssh "${NEW_SSH_OPTS[@]}" -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -- "claude@${NEW_IP}" \
-      'tar -xzf - -C /home/claude --exclude=.claude.json --exclude=.claude/.credentials.json'
+      'tar -xzf - -C /home/claude --exclude=.claude.json --exclude=.claude/.credentials.json --exclude=.claude/settings.json --exclude=.claude/CLAUDE.md'
 fi
 
-echo "=== Step 5/5: Purge stale Frontier ControlMaster sockets and switch client ==="
+echo "=== Step 5/5: Reset auth browser session, purge stale ControlMaster sockets & switch client ==="
+AUTH_BROWSER_BIN=""
+if [[ -x "$HOME/.frontier/bin/cc-auth-browser" ]]; then
+  AUTH_BROWSER_BIN="$HOME/.frontier/bin/cc-auth-browser"
+elif [[ -x "$REPO_ROOT/mac/bin/cc-auth-browser" ]]; then
+  AUTH_BROWSER_BIN="$REPO_ROOT/mac/bin/cc-auth-browser"
+elif command -v cc-auth-browser >/dev/null 2>&1; then
+  AUTH_BROWSER_BIN="$(command -v cc-auth-browser)"
+fi
+if [[ -n "$AUTH_BROWSER_BIN" ]]; then
+  "$AUTH_BROWSER_BIN" --reset-session >/dev/null 2>&1 || true
+fi
 ssh -O exit "$OLD_HOST" 2>/dev/null || true
 rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" 2>/dev/null || true
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  "$REPO_ROOT/mac/setup-mac.sh" "$NEW_IP" "$NEW_LOC" "$NEW_TZ"
+  FRONTIER_ADMIN_USER="$ADMIN_USER" FRONTIER_SSH_KEY="$SSH_KEY" "$REPO_ROOT/mac/setup-mac.sh" "$NEW_IP" "$NEW_LOC" "$NEW_TZ"
 else
-  "$REPO_ROOT/linux/setup-linux-client.sh" "$NEW_IP" "$NEW_LOC" "$NEW_TZ"
+  FRONTIER_ADMIN_USER="$ADMIN_USER" FRONTIER_SSH_KEY="$SSH_KEY" "$REPO_ROOT/linux/setup-linux-client.sh" "$NEW_IP" "$NEW_LOC" "$NEW_TZ"
 fi
 
 echo "MIGRATION_DONE. Wait 15 minutes before signing in so the old and new IPs do not overlap, then run: frontier login"

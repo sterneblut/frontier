@@ -107,6 +107,11 @@ main() {
   if [ "$NO_SHELL_RC" -eq 0 ]; then
     wire_shell_rc "$HOME/.zshrc" "$DIR/shell/init.zsh"
     wire_shell_rc "$HOME/.bashrc" "$DIR/shell/init.bash"
+    case "${SHELL:-}" in
+      */fish)
+        printf 'Note (fish shell): run `fish_add_path %s` to put `frontier` on your PATH.\n' "$HOME/.local/bin"
+        ;;
+    esac
   fi
 
   # Remove any legacy Frontier ~/.local/bin/cc symlink so /usr/bin/cc stays the C compiler

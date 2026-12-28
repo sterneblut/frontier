@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Race-free reverse-socket and upstream tunnel supervisor for Frontier.
+
+Binds unique per-connection remote Unix sockets (`.mac-bridge.<sid>.sock`,
+`.cua-mcp.<sid>.sock`) and atomically flips the stable symlinks
+`mac-bridge.sock` and `cua-mcp.sock` via rename(2). When an older `sshd`
+reaps or exits later, it only unlinks its own `.<sid>.sock` path and never
+disturbs the active symlink or newer connection.
+"""
+from __future__ import annotations
+
+import errno
+import os
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+FRONTIER_DIR = Path.home() / ".frontier"
+TARGET_ENV = FRONTIER_DIR / "target.env"
+
+
+def read_target_env(path: Path | None = None) -> dict[str, str]:
+    """Parse ~/.frontier/target.env keeping the last value for each key."""
+    env_path = path or TARGET_ENV
+    vals: dict[str, str] = {}
+    if not env_path.is_file():
+        return vals
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            key = k.strip()
+            val = v.strip().strip("\"'")
+            if key:
+                vals[key] = val
+    except OSError:
+        pass
+    return vals
+
+
+def resolve_config(
+    env: dict[str, str] | None = None,
+    target_env_path: Path | None = None,
+) -> tuple[str, int, int]:
+    """Return (ssh_alias, remote_uid, upstream_socks_port)."""
+    src_env = os.environ if env is None else env
+    tenv = read_target_env(target_env_path)
+
+    alias = (src_env.get("CC_SSH_ALIAS") or tenv.get("CC_SSH_ALIAS") or "frontier-vps").strip()
+    if not alias:
+        alias = "frontier-vps"
+
+    raw_uid = (src_env.get("CC_REMOTE_UID") or tenv.get("CC_REMOTE_UID") or "1001").strip()
+    remote_uid = int(raw_uid) if raw_uid.isdigit() and int(raw_uid) > 0 else 1001
+
+    raw_up = (src_env.get("CC_UPSTREAM_SOCKS_PORT") or tenv.get("CC_UPSTREAM_SOCKS_PORT") or "").strip()
+    if raw_up.isdigit() and 1024 <= int(raw_up) <= 65535:
+        up_port = int(raw_up)
+    else:
+        raw_auth = (src_env.get("CC_AUTH_SOCKS_PORT") or tenv.get("CC_AUTH_SOCKS_PORT") or "").strip()
+        if raw_auth.isdigit() and 1024 <= int(raw_auth) < 65535:
+            up_port = int(raw_auth) + 1
+        else:
+            up_port = 10881
+
+    return alias, remote_uid, up_port
+
+
+def build_remote_cmd(remote_uid: int, sid: str) -> str:
+    """Build POSIX shell script that flips symlinks atomically and cleans up only its own sid sockets."""
+    if not (sid and all(c in "0123456789abcdef" for c in sid)):
+        raise ValueError(f"Invalid sid: {sid!r}")
+    rdir = f"/run/user/{remote_uid}"
+    mb_sock = f".mac-bridge.{sid}.sock"
+    cua_sock = f".cua-mcp.{sid}.sock"
+    mb_tmp = f".mac-bridge.{sid}.lnk"
+    cua_tmp = f".cua-mcp.{sid}.lnk"
+    return (
+        f"R={shlex.quote(rdir)}; "
+        f"MB={shlex.quote(mb_sock)}; "
+        f"CUA={shlex.quote(cua_sock)}; "
+        f"MB_TMP={shlex.quote(mb_tmp)}; "
+        f"CUA_TMP={shlex.quote(cua_tmp)}; "
+        'trap \'rm -f -- "$R/$MB" "$R/$CUA" "$R/$MB_TMP" "$R/$CUA_TMP"\' EXIT INT TERM HUP; '
+        'rm -f -- "$R/$MB_TMP" "$R/$CUA_TMP"; '
+        '(ln -s -- "$MB" "$R/$MB_TMP" && mv -Tf -- "$R/$MB_TMP" "$R/mac-bridge.sock") 2>/dev/null || ln -sfn -- "$MB" "$R/mac-bridge.sock"; '
+        '(ln -s -- "$CUA" "$R/$CUA_TMP" && mv -Tf -- "$R/$CUA_TMP" "$R/cua-mcp.sock") 2>/dev/null || ln -sfn -- "$CUA" "$R/cua-mcp.sock"; '
+        'CUR_MB="$(readlink "$R/mac-bridge.sock" 2>/dev/null || true)"; '
+        'CUR_CUA="$(readlink "$R/cua-mcp.sock" 2>/dev/null || true)"; '
+        'for _p in "$R"/.mac-bridge.*.sock "$R"/.cua-mcp.*.sock; do '
+        '[ -e "$_p" ] || [ -L "$_p" ] || continue; '
+        '_b="${_p##*/}"; '
+        '[ "$_b" = "$MB" ] && continue; '
+        '[ "$_b" = "$CUA" ] && continue; '
+        '[ "$_b" = "$CUR_MB" ] && continue; '
+        '[ "$_b" = "$CUR_CUA" ] && continue; '
+        'if [ -n "$(find "$R" -maxdepth 1 -name "$_b" -mmin +2 2>/dev/null)" ]; then '
+        'rm -f -- "$_p" 2>/dev/null || true; '
+        "fi; "
+        "done; "
+        "cat >/dev/null"
+    )
+
+
+def build_ssh_cmd(
+    ssh_alias: str,
+    remote_uid: int,
+    upstream_socks_port: int,
+    sid: str,
+    home_dir: Path | None = None,
+) -> list[str]:
+    """Build the supervised OpenSSH command with unique per-connection reverse sockets."""
+    ssh_bin = shutil.which("ssh") or "/usr/bin/ssh"
+    home = home_dir or Path.home()
+    local_mb = str(home / ".frontier" / "mac-bridge.sock")
+    local_cua = str(home / ".frontier" / "cua-mcp.sock")
+    remote_mb = f"/run/user/{remote_uid}/.mac-bridge.{sid}.sock"
+    remote_cua = f"/run/user/{remote_uid}/.cua-mcp.{sid}.sock"
+    remote_cmd = build_remote_cmd(remote_uid, sid)
+    return [
+        ssh_bin,
+        "-T",
+        "-o", "BatchMode=yes",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "ConnectTimeout=14",
+        "-o", "LogLevel=ERROR",
+        "-o", "ServerAliveInterval=5",
+        "-o", "ServerAliveCountMax=2",
+        "-o", "ExitOnForwardFailure=yes",
+        "-R", f"{remote_mb}:{local_mb}",
+        "-R", f"{remote_cua}:{local_cua}",
+        "-D", f"127.0.0.1:{upstream_socks_port}",
+        ssh_alias,
+        remote_cmd,
+    ]
+
+
+def atomic_symlink(target: str, link_path: Path, sid: str) -> None:
+    """Atomically replace link_path with a symlink pointing to target via rename(2)."""
+    tmp_link = link_path.parent / f".{link_path.name}.{sid}.lnk"
+    try:
+        tmp_link.unlink()
+    except OSError:
+        pass
+    os.symlink(target, tmp_link)
+    try:
+        os.replace(tmp_link, link_path)
+    except Exception:
+        try:
+            tmp_link.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def run_supervisor() -> int:
+    alias, remote_uid, up_port = resolve_config()
+    sid = secrets.token_hex(6)
+    cmd = build_ssh_cmd(alias, remote_uid, up_port, sid)
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    stop_signal: list[int] = []
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        stop_signal.append(signum)
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGTERM)
+            except OSError:
+                pass
+
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
+    prev_int = signal.signal(signal.SIGINT, _on_signal)
+    try:
+        while True:
+            try:
+                rc = proc.wait(timeout=0.5)
+                return rc
+            except subprocess.TimeoutExpired:
+                if stop_signal:
+                    try:
+                        return proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        return proc.wait(timeout=2.0)
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+
+def self_test() -> int:
+    # 1. Verify remote shell command syntax with /bin/sh -n and /bin/bash -n
+    sid_old = secrets.token_hex(6)
+    sid_new = secrets.token_hex(6)
+    rcmd = build_remote_cmd(1001, sid_new)
+    for sh_bin in ("/bin/sh", "/bin/bash"):
+        if os.path.exists(sh_bin):
+            r = subprocess.run([sh_bin, "-n"], input=rcmd, text=True, capture_output=True, timeout=5)
+            assert r.returncode == 0, f"{sh_bin} -n failed: {r.stderr}"
+
+    # 2. Verify SSH CLI shape
+    ssh_cmd = build_ssh_cmd("frontier-vps", 1001, 10881, sid_new, home_dir=Path("/tmp/example-home"))
+    assert "-T" in ssh_cmd
+    assert "ControlMaster=no" in ssh_cmd
+    assert "ControlPath=none" in ssh_cmd
+    assert "ExitOnForwardFailure=yes" in ssh_cmd
+    assert f"/run/user/1001/.mac-bridge.{sid_new}.sock:/tmp/example-home/.frontier/mac-bridge.sock" in ssh_cmd
+    assert f"/run/user/1001/.cua-mcp.{sid_new}.sock:/tmp/example-home/.frontier/cua-mcp.sock" in ssh_cmd
+    assert "127.0.0.1:10881" in ssh_cmd
+
+    # 3. Simulate atomic symlink flip + zombie sshd #1 unlinking old .mac-bridge.<old_sid>.sock
+    with tempfile.TemporaryDirectory() as td:
+        rdir = Path(td)
+        old_name = f".mac-bridge.{sid_old}.sock"
+        new_name = f".mac-bridge.{sid_new}.sock"
+        old_sock_path = rdir / old_name
+        new_sock_path = rdir / new_name
+        link_path = rdir / "mac-bridge.sock"
+
+        s_old = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s_old.bind(str(old_sock_path))
+        s_old.listen(2)
+        atomic_symlink(old_name, link_path, sid_old)
+        assert os.readlink(link_path) == old_name
+
+        s_new = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s_new.bind(str(new_sock_path))
+        s_new.listen(2)
+
+        def accept_one(srv: socket.socket) -> None:
+            conn, _ = srv.accept()
+            with conn:
+                data = conn.recv(64)
+                conn.sendall(b"NEW_TUNNEL:" + data)
+
+        t = threading.Thread(target=accept_one, args=(s_new,), daemon=True)
+        t.start()
+        try:
+            # Flip symlink atomically to new socket
+            atomic_symlink(new_name, link_path, sid_new)
+            # Zombie sshd #1 dies later and unlinks ONLY its own old socket
+            s_old.close()
+            old_sock_path.unlink()
+
+            # Live symlink MUST still resolve to new socket and accept connections cleanly
+            assert link_path.is_symlink(), "mac-bridge.sock symlink disappeared"
+            assert os.readlink(link_path) == new_name
+            assert link_path.resolve() == new_sock_path.resolve()
+
+            cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                cli.settimeout(2.0)
+                cli.connect(str(link_path))
+                cli.sendall(b"PING")
+                reply = cli.recv(64)
+                assert reply == b"NEW_TUNNEL:PING", f"Unexpected reply: {reply!r}"
+            finally:
+                cli.close()
+        finally:
+            s_new.close()
+            t.join(timeout=2.0)
+
+        # 4. Verify config resolution from target.env (last line wins) + env override
+        tenv_p = rdir / "target.env"
+        tenv_p.write_text(
+            "CC_REMOTE_UID='1001'\nCC_REMOTE_UID='1002'\nCC_UPSTREAM_SOCKS_PORT='10885'\n",
+            encoding="utf-8",
+        )
+        assert resolve_config(env={}, target_env_path=tenv_p) == ("frontier-vps", 1002, 10885)
+        assert resolve_config(
+            env={"CC_REMOTE_UID": "1003", "CC_UPSTREAM_SOCKS_PORT": "10889"},
+            target_env_path=tenv_p,
+        ) == ("frontier-vps", 1003, 10889)
+
+    print("CC_VPS_LINK_SELF_TEST_OK")
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        return self_test()
+    if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
+        print("Usage: cc-vps-link [--self-test]")
+        return 0
+    return run_supervisor()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

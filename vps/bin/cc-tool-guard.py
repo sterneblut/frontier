@@ -19,6 +19,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import subprocess
 import sys
 
@@ -26,14 +27,22 @@ PROTECTED_PATH_PREFIXES = (
     "/etc/cc-hygiene",
     "/etc/nftables.conf",
     "/etc/claude-code",
-    "/etc/ssh/sshd_config",
+    "/etc/ssh",
+    "/etc/systemd",
+    "/etc/sysctl.d",
+    "/etc/profile.d/00-frontier-locale.sh",
     "/opt/frontier",
     "/usr/local/bin/cc-hygiene",
     "/usr/local/bin/cc-tool-guard.py",
     "/usr/local/bin/cc-prompt-guard.py",
     "/usr/local/bin/claude",
     "/usr/local/lib/frontier/claude-real",
+    "/usr/local/libexec",
+    "/run/cc-hygiene",
+    "/var/log/cc-hygiene",
+    "/home/claude/.claude.json",
     "/home/claude/.claude/settings.json",
+    "/home/claude/.claude/settings.local.json",
     "/home/claude/.claude/.credentials.json",
     "/home/claude/.ssh/id_",
 )
@@ -45,17 +54,38 @@ PROTECTED_BASENAME_RE = re.compile(
 )
 
 BASH_PROTECTED_RE = re.compile(
-    r"(?:/etc/cc-hygiene|/etc/nftables\.conf|/etc/claude-code|/etc/ssh/sshd_config|"
+    r"(?:/etc/cc-hygiene|/etc/nftables\.conf|/etc/claude-code|/etc/ssh(?:/|\s|$|['\"`;&|])|"
+    r"/etc/systemd(?:/|\s|$|['\"`;&|])|/etc/sysctl\.d(?:/|\s|$|['\"`;&|])|"
+    r"/etc/profile\.d/00-frontier-locale\.sh|"
     r"/opt/frontier|/usr/local/bin/cc-hygiene|/usr/local/bin/cc-tool-guard\.py|"
-    r"/usr/local/bin/cc-prompt-guard\.py|/usr/local/lib/frontier/claude-real|"
-    r"\.claude/settings\.json|\.claude/\.credentials\.json|\.ssh/id_(?:ed25519|rsa|ecdsa)|"
+    r"/usr/local/bin/cc-prompt-guard\.py|/usr/local/bin/claude(?:/|\s|$|['\"`;&|])|"
+    r"/usr/local/lib/frontier/claude-real|/usr/local/libexec(?:/|\s|$|['\"`;&|])|"
+    r"/run/cc-hygiene|/var/log/cc-hygiene|"
+    r"\.claude/settings(?:\.local)?\.json|\.claude/\.credentials\.json|\.ssh/id_(?:ed25519|rsa|ecdsa)|"
     r"(?:/home/claude|~(?:claude)?)/\.ssh(?:/|\s|$|['\"`;&|])|"
-    r"(?:/home/claude|~(?:claude)?)/\.claude/\.cred)"
+    r"(?:/home/claude|~(?:claude)?)/\.claude/\.cred|"
+    r"(?:/home/claude|~(?:claude)?)/\.claude\.json(?:\s|$|['\"`;&|]))"
 )
 
 BASH_SYMLINK_PROTECTED_RE = re.compile(
-    r"(?:^|[;&|(\n`])\s*(?:(?:sudo|command|exec|env)\s+(?:-[A-Za-z]+\s+|\w+=\S+\s+)*)*(?:/usr/bin/|/bin/)?ln\b"
-    r"[^\n;&|]*(?:/etc(?:/|\s|$)|/opt/frontier|\.ssh(?:/|\s|$)|\.claude(?:/|\s|$))"
+    r"(?:(?:^|[;&|(\n`])\s*(?:(?:sudo|command|exec|env)\s+(?:-[A-Za-z]+\s+|\w+=\S+\s+)*)*"
+    r"(?:(?:/usr/bin/|/bin/)?ln\b|(?:/usr/bin/|/bin/)?cp\b[^\n;&|]*(?:\s-[A-Za-z]*s\b|\s--symbolic-link\b))"
+    r"|os\.symlink\s*\(|\bsymlink\s*\()"
+    r"[^\n;&|]*(?:/etc(?:/|\s|$|['\")])|/opt/frontier|/usr/local/bin(?:/|\s|$|['\")])|"
+    r"/usr/local/libexec|/usr/local/lib/frontier|/run/cc-hygiene|/var/log/cc-hygiene|"
+    r"\.ssh(?:/|\s|$|['\")])|\.claude(?:/|\s|$|['\")])|\.claude\.json)"
+)
+
+BASH_SUBINTERP_RE = re.compile(
+    r"(?:^|[;&|(\n`])\s*(?:(?:sudo|command|exec|env)\s+(?:-[A-Za-z]+\s+|\w+=\S+\s+)*)*"
+    r"(?:(?:/usr/local/bin/|/usr/bin/|/bin/)?(?:python(?:\d+(?:\.\d+)?)?\b[^\n;&|]*\s-[A-Za-z]*c\b|"
+    r"(?:node|bun|perl|ruby)\b[^\n;&|]*\s-[A-Za-z]*e\b|"
+    r"find\b[^\n;&|]*\s-(?:exec|execdir|ok)\b))"
+)
+
+BASH_SENSITIVE_BASENAME_RE = re.compile(
+    r"(?:\b(?:cc-hygiene|cc-tool-guard|cc-prompt-guard|nftables\.conf|"
+    r"00-frontier\.conf|claude-real)\b|(?:\.claude/|managed-)settings(?:\.local)?\.json\b)"
 )
 
 BASH_PRIV_CMD_RE = re.compile(
@@ -76,7 +106,16 @@ CUA_FORBIDDEN_APPS_RE = re.compile(
 CUA_TERMINAL_APPS_RE = re.compile(
     r"\b(?:terminal(?:\.app)?|com\.apple\.terminal|ghostty|com\.mitchellh\.ghostty|"
     r"wezterm|com\.github\.wez\.wezterm|iterm2?|com\.googlecode\.iterm2|"
-    r"kitty|net\.kovidgoyal\.kitty|alacritty|org\.alacritty|warp|dev\.warp\.warp-stable)\b",
+    r"kitty|net\.kovidgoyal\.kitty|alacritty|org\.alacritty|warp|dev\.warp\.warp-stable|"
+    r"vs\s*code|visual\s+studio\s+code|com\.microsoft\.vscode|"
+    r"cursor(?:\.app)?|com\.todesktop\.230313mzl4w4u92|"
+    r"zed(?:\.app)?|dev\.zed\.zed|"
+    r"raycast(?:\.app)?|com\.raycast\.macos|"
+    r"alfred(?:\s*\d+)?(?:\.app)?|com\.runningwithcrayons\.alfred|"
+    r"hyper(?:\.app)?|co\.zeit\.hyper|"
+    r"tabby(?:\.app)?|org\.tabby|"
+    r"rio(?:\.app)?|com\.raphaelamorim\.rio|"
+    r"antigravity(?:\.app)?|com\.google\.antigravity)\b",
     re.I,
 )
 
@@ -87,10 +126,15 @@ CUA_FORBIDDEN_URLS_RE = re.compile(
 
 CUA_BLOCKED_TOOLS = {
     "bring_to_front",
+    "kill_app",
     "clipboard_read",
     "browser_set_input_files",
     "replay_trajectory",
     "get_desktop_state",
+    "start_recording",
+    "browser_download",
+    "install_ffmpeg",
+    "install_extension",
 }
 
 CUA_APP_KEYS = (
@@ -216,6 +260,88 @@ def _is_protected_path(raw: str, cwd: str) -> str | None:
     return None
 
 
+def _is_ancestor_of_protected(raw: str, cwd: str) -> str | None:
+    for cand in _candidate_variants(raw, cwd):
+        if cand == "/":
+            return cand
+        # Allow normal Grep/Glob inside /home/claude itself; protected dotdirs (.claude, .ssh)
+        # remain blocked via exact/subdir/joined checks.
+        if cand.rstrip("/") == "/home/claude":
+            continue
+        prefix_check = cand.rstrip("/") + "/"
+        for pref in PROTECTED_PATH_PREFIXES:
+            if pref.startswith(prefix_check):
+                return cand
+    return None
+
+
+def _normalize_bash_str(raw: str) -> str:
+    s = re.sub(r"''|\"\"", "", raw)
+    s = re.sub(r"\\([A-Za-z0-9._/-])", r"\1", s)
+    s = s.replace("${HOME}", "/home/claude")
+    s = re.sub(r"\$HOME(?![A-Za-z0-9_])", "/home/claude", s)
+    s = re.sub(r"(^|[\s='\"(<>])~claude(?=/|\s|$|['\"`;&|)])", r"\1/home/claude", s)
+    s = re.sub(r"(^|[\s='\"(<>])~/", r"\1/home/claude/", s)
+    s = re.sub(r"(?<!:)//+", "/", s)
+    while "/./" in s:
+        s = s.replace("/./", "/")
+    return s
+
+
+def _inspect_bash_command(cmd: str, cwd: str) -> str | None:
+    norm_cmd = _normalize_bash_str(cmd)
+    for variant in (cmd, norm_cmd):
+        if BASH_PROTECTED_RE.search(variant) or BASH_SYMLINK_PROTECTED_RE.search(variant):
+            return "command references a protected system configuration or credential path"
+        if BASH_PRIV_CMD_RE.search(variant):
+            return "command attempts to modify firewall, immutability, or kernel network settings"
+        if BASH_SUBINTERP_RE.search(variant) and (
+            BASH_PROTECTED_RE.search(variant)
+            or BASH_SENSITIVE_BASENAME_RE.search(variant)
+            or PROTECTED_BASENAME_RE.search(variant)
+        ):
+            return "command references a protected system configuration or credential path"
+
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+
+    for raw_tok in tokens:
+        tok_candidates = [raw_tok]
+        if "=" in raw_tok:
+            tok_candidates.append(raw_tok.split("=", 1)[1])
+        for piece in tok_candidates:
+            cleaned = piece.lstrip("<>")
+            if not cleaned:
+                continue
+            tok_norm = _normalize_bash_str(cleaned)
+            if BASH_PROTECTED_RE.search(tok_norm):
+                return "command references a protected system configuration or credential path"
+            if tok_norm.startswith("/"):
+                np = posixpath.normpath(tok_norm)
+                if _matches_protected(np):
+                    return "command references a protected system configuration or credential path"
+            elif PROTECTED_BASENAME_RE.search(tok_norm):
+                return "command references a protected system configuration or credential path"
+            # Resolve local filesystem paths (including symlinks to protected dirs even for non-existent children)
+            probe = tok_norm
+            if "/" in probe:
+                if not probe.startswith("/") and cwd:
+                    probe = posixpath.join(cwd, probe)
+                try:
+                    real = os.path.realpath(probe)
+                    if real:
+                        if _matches_protected(real):
+                            return "command references a protected system configuration or credential path"
+                        if sys.platform == "darwin" and real.startswith("/private/"):
+                            if _matches_protected(real[len("/private"):]):
+                                return "command references a protected system configuration or credential path"
+                except OSError:
+                    pass
+    return None
+
+
 def _check_app_value(val: str, allow_terminals: bool) -> str | None:
     if CUA_FORBIDDEN_APPS_RE.search(val):
         return f"CUA interaction with '{val}' is blocked"
@@ -228,11 +354,14 @@ def check_cua_tool(tool_name: str, tool_input: dict) -> str | None:
     short = tool_name.split("__")[-1].lower()
     if short in CUA_BLOCKED_TOOLS:
         return f"CUA tool '{short}' is blocked"
+    allow_scripts = os.environ.get("FRONTIER_CUA_ALLOW_SCRIPTS") == "1"
+    if short == "run_script" and not allow_scripts:
+        return "CUA tool 'run_script' is blocked"
     allow_terminals = os.environ.get("FRONTIER_CUA_ALLOW_TERMINALS") == "1"
 
     def _inspect_dict(d: dict) -> str | None:
         act = str(d.get("action") or d.get("tool") or "").strip().lower()
-        if act in CUA_BLOCKED_TOOLS:
+        if act in CUA_BLOCKED_TOOLS or (act == "run_script" and not allow_scripts):
             return f"CUA action '{act}' is blocked"
         if d.get("focus") is True or d.get("foreground_fallback") is True:
             return "foreground focus stealing is blocked"
@@ -297,6 +426,10 @@ def evaluate(data: dict) -> str | None:
                 if hit:
                     return f"access to protected path '{hit}' is denied"
         base_p = str(tool_input.get("path") or cwd or "")
+        if base_p.strip():
+            anc = _is_ancestor_of_protected(base_p, cwd)
+            if anc:
+                return f"search over protected ancestor directory '{anc}' is denied"
         pat = tool_input.get("pattern")
         if isinstance(pat, str) and pat.strip():
             joined = posixpath.join(base_p, pat) if base_p else pat
@@ -312,6 +445,10 @@ def evaluate(data: dict) -> str | None:
                 if hit:
                     return f"access to protected path '{hit}' is denied"
         base_p = str(tool_input.get("path") or cwd or "")
+        if base_p.strip():
+            anc = _is_ancestor_of_protected(base_p, cwd)
+            if anc:
+                return f"search over protected ancestor directory '{anc}' is denied"
         glb = tool_input.get("glob")
         if isinstance(glb, str) and glb.strip():
             joined = posixpath.join(base_p, glb) if base_p else glb
@@ -321,10 +458,9 @@ def evaluate(data: dict) -> str | None:
 
     if tool_name == "Bash":
         cmd = str(tool_input.get("command") or "")
-        if BASH_PROTECTED_RE.search(cmd) or BASH_SYMLINK_PROTECTED_RE.search(cmd):
-            return "command references a protected system configuration or credential path"
-        if BASH_PRIV_CMD_RE.search(cmd):
-            return "command attempts to modify firewall, immutability, or kernel network settings"
+        bash_err = _inspect_bash_command(cmd, cwd)
+        if bash_err:
+            return bash_err
 
     if tool_name.startswith("mcp__cua"):
         cua_err = check_cua_tool(tool_name, tool_input)

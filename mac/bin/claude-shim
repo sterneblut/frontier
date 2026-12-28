@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Frontier transparent `claude` executable shim (installed at ~/.frontier/bin/claude).
-# Ensures non-interactive shells, scripts, Makefiles, IDE tasks, and fish obey Frontier's
-# single-IP routing without replacing ~/.local/bin/claude.
-# Bypass anytime with FRONTIER_LOCAL=1 or `frontier off` / `frontier wrap off`.
+# Ensures non-interactive shells, scripts, Makefiles, IDE tasks, and fish obey Frontier
+# remote routing without replacing ~/.local/bin/claude.
+# Bypass anytime with FRONTIER_LOCAL=1.
 set -euo pipefail
 
 SELF="${BASH_SOURCE[0]}"
@@ -43,33 +43,32 @@ if [[ "${FRONTIER_LOCAL:-0}" == "1" ]]; then
 fi
 
 TARGET_ENV="$HOME/.frontier/target.env"
-WRAP="0"
+HAS_IP=""
+RAW_WRAP=""
 if [[ -r "$TARGET_ENV" ]]; then
-  HAS_IP=""
-  RAW_WRAP=""
   while IFS= read -r _line || [[ -n "$_line" ]]; do
     case "$_line" in
       CC_EXPECTED_IPV4=*)
         _v="${_line#CC_EXPECTED_IPV4=}"
         _v="${_v//\"/}"; _v="${_v//\'/}"; _v="${_v//[[:space:]]/}"
-        [[ -z "$HAS_IP" ]] && HAS_IP="$_v"
+        HAS_IP="$_v"
         ;;
       FRONTIER_WRAP_CLAUDE=*)
         _v="${_line#FRONTIER_WRAP_CLAUDE=}"
         _v="${_v//\"/}"; _v="${_v//\'/}"; _v="${_v//[[:space:]]/}"
-        [[ -z "$RAW_WRAP" ]] && RAW_WRAP="$_v"
+        RAW_WRAP="$_v"
         ;;
     esac
   done < "$TARGET_ENV"
-  if [[ -n "$HAS_IP" ]]; then
-    case "$RAW_WRAP" in
-      0|off|OFF|Off|false|FALSE|False|no|NO|No) WRAP="0" ;;
-      *) WRAP="1" ;;
-    esac
-  fi
 fi
 
-if [[ "$WRAP" != "0" && "$WRAP" != "off" && "$WRAP" != "false" && "$WRAP" != "no" ]]; then
+if [[ -n "$HAS_IP" ]]; then
+  case "$RAW_WRAP" in
+    0|off|OFF|Off|false|FALSE|False|no|NO|No)
+      echo "Frontier is paused. Run 'frontier on' to resume, or 'FRONTIER_LOCAL=1 claude' to run locally." >&2
+      exit 77
+      ;;
+  esac
   SHELL_HELPER="$SELF_DIR/frontier-shell"
   [[ -x "$SHELL_HELPER" ]] || SHELL_HELPER="$HOME/.frontier/bin/frontier-shell"
   if [[ ! -x "$SHELL_HELPER" ]]; then
