@@ -3901,6 +3901,15 @@ elif args and args[0] == "kill-session":
         # 4. cc-mac-bridge checks daemon.sock before invoking mutagen sync flush
         self.assertIn("mut_sock.is_socket()", bridge_src)
 
+        # 5. Wave-9.4: cc-port-watcher 2.5s reverse-socket probe + 2-strike guard, cc-ssh-dial EINTR safety, scoped umask 077
+        dial_src = (REPO / "mac" / "bin" / "cc-ssh-dial.py").read_text(encoding="utf-8")
+        self.assertIn("_s.settimeout(2.5)", pw_src)
+        self.assertIn("consec_bridge_failures >= 2", pw_src)
+        self.assertIn("consec_local_socks_failures >= 2", pw_src)
+        self.assertIn("(errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK)", dial_src)
+        self.assertIn('_ORIG_UMASK="$(umask)"\numask 077', fs_src)
+        self.assertIn('( umask "${{_ORIG_UMASK:-022}}"; tmux new-session', fs_src)
+
 
 if __name__ == "__main__":
     unittest.main()

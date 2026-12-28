@@ -735,14 +735,16 @@ if [ ! -d "$RDIR" ] || [ ! -O "$RDIR" ] || [ -L "$RDIR" ]; then
 fi
 mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
 ENTRY="$RDIR/frontier-entry-${TOK}.sh"
-umask 077
-{
-  printf "#!/usr/bin/env bash\n"
-  printf "unset LD_PRELOAD\n"
-  printf "rm -f -- \"\$0\" 2>/dev/null || true\n"
-  cat
-} > "$ENTRY"
-chmod 700 "$ENTRY"
+(
+  umask 077
+  {
+    printf "#!/usr/bin/env bash\n"
+    printf "unset LD_PRELOAD\n"
+    printf "rm -f -- \"\$0\" 2>/dev/null || true\n"
+    cat
+  } > "$ENTRY"
+  chmod 700 "$ENTRY"
+)
 PRELOAD_ARGS=()
 [ -r /usr/local/lib/frontier/libmosh_nodf.so ] && PRELOAD_ARGS=(LD_PRELOAD=/usr/local/lib/frontier/libmosh_nodf.so)
 env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOSH_SERVER_SIGNAL_TMOUT=60 LC_ALL=en_US.UTF-8 mosh-server new -s -c 256 -i 0.0.0.0 -p 60000:60050 -l LANG=en_US.UTF-8 -l LC_ALL=en_US.UTF-8 -- /usr/bin/env -u LD_PRELOAD /bin/bash "$ENTRY" 2>&1
@@ -1777,6 +1779,8 @@ print(base)
 '''.strip()
 
 script = f"""export COLORTERM=truecolor
+_ORIG_UMASK="$(umask)"
+umask 077
 RDIR="/run/user/$(id -u)"
 [ -d "$RDIR" ] || RDIR="/tmp/frontier-u$(id -u)"
 mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
@@ -1833,7 +1837,7 @@ TGT="$(
   if ! tmux has-session -t "=$PICKED" 2>/dev/null; then
     rm -f "$RDIR/frontier-rc-$PICKED" 2>/dev/null || true
     {cd_cmd} >/dev/null
-    tmux new-session -d -s "$PICKED"{tmux_inner} >/dev/null 9>&-
+    ( umask "${{_ORIG_UMASK:-022}}"; tmux new-session -d -s "$PICKED"{tmux_inner} ) >/dev/null 9>&-
     tmux set-option -t "$PICKED" -q @frontier_mode {shlex.quote(want_mode)} 2>/dev/null || true
   fi
   printf '%s' "$PICKED"
@@ -1897,23 +1901,24 @@ RDIR="/run/user/$(id -u)"
 mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
 find "$RDIR" -maxdepth 1 -name "frontier-mosh-*.cid" -mtime +2 -delete 2>/dev/null || true
 ENTRY="$RDIR/frontier-entry-${TOK}.sh"
-umask 077
-{
-  printf "#!/usr/bin/env bash\n"
-  printf "unset LD_PRELOAD\n"
-  [ "$HYG_DONE" = "1" ] && printf "export FRONTIER_BOOT_HYGIENE_OK=1\n"
-  printf "rm -f -- \"\$0\" 2>/dev/null || true\n"
-  cat
-} > "$ENTRY"
-chmod 700 "$ENTRY"
+(
+  umask 077
+  {
+    printf "#!/usr/bin/env bash\n"
+    printf "unset LD_PRELOAD\n"
+    [ "$HYG_DONE" = "1" ] && printf "export FRONTIER_BOOT_HYGIENE_OK=1\n"
+    printf "rm -f -- \"\$0\" 2>/dev/null || true\n"
+    cat
+  } > "$ENTRY"
+  chmod 700 "$ENTRY"
+)
 PRELOAD_ARGS=()
 [ -r /usr/local/lib/frontier/libmosh_nodf.so ] && PRELOAD_ARGS=(LD_PRELOAD=/usr/local/lib/frontier/libmosh_nodf.so)
 OUT="$(env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOSH_SERVER_SIGNAL_TMOUT=60 LC_ALL=en_US.UTF-8 mosh-server new -s -c 256 -i 0.0.0.0 -p 60000:60050 -l LANG=en_US.UTF-8 -l LC_ALL=en_US.UTF-8 -- /usr/bin/env -u LD_PRELOAD /bin/bash "$ENTRY" 2>&1)"
 if [ -n "$CID" ]; then
   SPID="$(printf "%s\n" "$OUT" | awk "/\[mosh-server detached, pid = [0-9]+\]/{sub(/.*pid = /, \"\"); sub(/\].*/, \"\"); print; exit}")"
   if [[ "$SPID" =~ ^[0-9]+$ ]]; then
-    printf "%s\n" "$CID" > "$RDIR/frontier-mosh-${SPID}.cid" 2>/dev/null || true
-    chmod 600 "$RDIR/frontier-mosh-${SPID}.cid" 2>/dev/null || true
+    ( umask 077; printf "%s\n" "$CID" > "$RDIR/frontier-mosh-${SPID}.cid" && chmod 600 "$RDIR/frontier-mosh-${SPID}.cid" ) 2>/dev/null || true
   fi
 fi
 printf "%s\n" "$OUT"

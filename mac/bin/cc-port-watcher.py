@@ -380,7 +380,7 @@ if os.path.exists(bsock_path):
     try:
         import socket as _sk
         with _sk.socket(_sk.AF_UNIX, _sk.SOCK_STREAM) as _s:
-            _s.settimeout(0.8)
+            _s.settimeout(2.5)
             _s.connect(bsock_path)
             _s.sendall(b'{"action":"ping"}\n')
             _s.shutdown(_sk.SHUT_WR)
@@ -1081,6 +1081,8 @@ def main() -> None:
     cua_enabled = True
     cua_live = False
     consecutive_failures = 0
+    consec_bridge_failures = 0
+    consec_local_socks_failures = 0
     last_heal_ts = -1e9
     last_vps_link_kick_ts = -1e9
     last_mac_bridge_kick_ts = -1e9
@@ -1102,14 +1104,26 @@ def main() -> None:
             now_mono = time.monotonic()
             bridge_ok = bool(data.get("bridgeSockPresent", True))
             upstream_ok = is_loopback_listening(upstream_socks_port)
-            if not once and not is_loopback_listening(socks_port) and (now_mono - last_mac_bridge_kick_ts) >= 12.0:
+            if is_loopback_listening(socks_port):
+                consec_local_socks_failures = 0
+            else:
+                consec_local_socks_failures += 1
+            if not once and consec_local_socks_failures >= 2 and (now_mono - last_mac_bridge_kick_ts) >= 25.0:
+                consec_local_socks_failures = 0
                 last_mac_bridge_kick_ts = now_mono
                 _restart_service_bg("com.frontier.mac-bridge", "frontier-mac-bridge.service")
-            if not once and (not bridge_ok or not upstream_ok) and (now_mono - last_vps_link_kick_ts) >= 12.0:
+            if bridge_ok and upstream_ok:
+                consec_bridge_failures = 0
+            else:
+                consec_bridge_failures += 1
+            if not once and consec_bridge_failures >= 2 and (now_mono - last_vps_link_kick_ts) >= 25.0:
+                consec_bridge_failures = 0
                 last_vps_link_kick_ts = now_mono
                 _restart_service_bg("com.frontier.vps-link", "frontier-vps-link.service")
         else:
             consecutive_failures += 1
+            consec_bridge_failures = 0
+            consec_local_socks_failures = 0
             now_mono = time.monotonic()
             # Serialized, non-forced heal (never spams raw TCP [preauth] probes to sshd or kills healthy vps-link)
             if not once and consecutive_failures >= 2 and target_ip and (now_mono - last_heal_ts) >= 20.0:

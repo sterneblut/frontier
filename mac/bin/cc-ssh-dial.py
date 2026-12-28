@@ -267,7 +267,9 @@ def pump(sock: socket.socket) -> int:
                         data = os.read(in_fd, CHUNK_SIZE)
                     except BlockingIOError:
                         continue
-                    except OSError:
+                    except OSError as exc:
+                        if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                            continue
                         in_eof = True
                         continue
                     if not data:
@@ -280,9 +282,12 @@ def pump(sock: socket.socket) -> int:
                             data = sock.recv(CHUNK_SIZE)
                         except BlockingIOError:
                             data = None
-                        except OSError:
-                            sock_eof = True
-                            data = None
+                        except OSError as exc:
+                            if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                                data = None
+                            else:
+                                sock_eof = True
+                                data = None
                         if data == b"":
                             sock_eof = True
                         elif data:
@@ -295,9 +300,12 @@ def pump(sock: socket.socket) -> int:
                         except BlockingIOError:
                             n = 0
                         except OSError as exc:
-                            if exc.errno in (errno.EPIPE, errno.ECONNRESET):
+                            if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                                n = 0
+                            elif exc.errno in (errno.EPIPE, errno.ECONNRESET):
                                 return 0
-                            return 1
+                            else:
+                                return 1
                         if n > 0:
                             del to_sock[:n]
                 elif tag == "out" and (mask & selectors.EVENT_WRITE) and to_out:
@@ -305,8 +313,11 @@ def pump(sock: socket.socket) -> int:
                         n = os.write(out_fd, to_out)
                     except BlockingIOError:
                         n = 0
-                    except OSError:
-                        return 0
+                    except OSError as exc:
+                        if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                            n = 0
+                        else:
+                            return 0
                     if n > 0:
                         del to_out[:n]
     finally:
@@ -379,6 +390,11 @@ def self_test() -> int:
     finally:
         bad_srv.close()
         t2.join(timeout=3)
+
+    # Verify transient EINTR/EAGAIN handling is wired across all non-blocking I/O paths in pump()
+    import inspect
+    pump_src = inspect.getsource(pump)
+    assert pump_src.count("(errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK)") >= 4, "pump() must retry EINTR/EAGAIN on all 4 I/O paths"
 
     print("CC_SSH_DIAL_SELF_TEST_OK")
     return 0
