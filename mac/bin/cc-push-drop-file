@@ -13,20 +13,25 @@ TARGET_ENV="$HOME/.frontier/target.env"
 
 SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
 PASTE_TMUX=0
+REMOTE_DEST=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --paste) PASTE_TMUX=1; shift ;;
+    --dest) REMOTE_DEST="${2:?Missing --dest}"; shift 2 ;;
     --) shift; break ;;
     -*) echo "Unknown option: $1" >&2; exit 2 ;;
     *) break ;;
   esac
 done
 
-SRC="${1:?Usage: cc-push-drop-file [--paste] [--] <local_file_path>}"
-[[ -f "$SRC" ]] || { echo "File not found: $SRC" >&2; exit 2; }
+SRC="${1:?Usage: cc-push-drop-file [--paste] [--dest <remote_dir>] [--] <local_file_or_dir>}"
+[[ ! -L "$SRC" ]] || { echo "Symlinks are refused: $SRC" >&2; exit 2; }
+[[ -f "$SRC" || -d "$SRC" ]] || { echo "Path not found: $SRC" >&2; exit 2; }
 
-MAPPED=$(python3 - "$HOME/.frontier/projects.json" "$SRC" "${FRONTIER_SYNC_IGNORES:-}" <<'PY'
+MAPPED=""
+if [[ -z "$REMOTE_DEST" && -f "$SRC" ]]; then
+  MAPPED=$(python3 - "$HOME/.frontier/projects.json" "$SRC" "${FRONTIER_SYNC_IGNORES:-}" <<'PY'
 import fnmatch, json, os, sys
 pf, src, extra_raw = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
 BUILTIN_IGNORE_SEGS = {
@@ -67,17 +72,70 @@ if os.path.isfile(pf):
         pass
 PY
 )
+fi
 
 if [[ -n "$MAPPED" ]]; then
   REMOTE_RAW="$MAPPED"
 else
-  RAW_BASE="$(basename -- "$SRC")"
-  SAFE_BASE=$(python3 -c 'import pathlib,re,sys,unicodedata; p=pathlib.Path(unicodedata.normalize("NFC", sys.argv[1])); ext=re.sub(r"[^A-Za-z0-9.]+","",p.suffix)[:10]; stem=re.sub(r"[^A-Za-z0-9._\-\u0400-\u04FF]+","_",p.stem)[:110].strip("._") or "file"; print(f"{stem}{ext}" if ext else stem)' "$RAW_BASE")
+  RAW_BASE="$(basename -- "${SRC%/}")"
+  SAFE_BASE=$(python3 -c 'import pathlib,re,sys,unicodedata; p=pathlib.Path(unicodedata.normalize("NFC", sys.argv[1])); ext=re.sub(r"[^A-Za-z0-9.]+","",p.suffix)[:10]; stem=re.sub(r"[^A-Za-z0-9._\-\u0400-\u04FF]+","_",p.stem)[:110].strip("._") or "item"; print(f"{stem}{ext}" if ext else stem)' "$RAW_BASE")
   STAMP=$(python3 -c 'import secrets,time; print(time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3))')
-  REMOTE_NAME="${STAMP}-${SAFE_BASE}"
-  REMOTE_RAW="/home/claude/.frontier/inbox/${REMOTE_NAME}"
-  ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" \
-    "umask 077 && mkdir -p /home/claude/.frontier/inbox && cat > '${REMOTE_RAW}'" < "$SRC"
+  if [[ -n "$REMOTE_DEST" ]]; then
+    if [[ "$REMOTE_DEST" == */ ]]; then
+      REMOTE_RAW="${REMOTE_DEST%/}/${SAFE_BASE}"
+    else
+      REMOTE_RAW="$REMOTE_DEST"
+    fi
+  else
+    REMOTE_RAW="/home/claude/.frontier/inbox/${STAMP}-${SAFE_BASE}"
+  fi
+
+  SYNC_HOST="$SSH_ALIAS"
+  if [[ "$SSH_ALIAS" == "frontier-vps" ]]; then
+    SYNC_RES="$(ssh -G frontier-vps-sync </dev/null 2>/dev/null | awk '$1=="hostname"{print $2; exit}' || true)"
+    if [[ -n "$SYNC_RES" && "$SYNC_RES" != "frontier-vps-sync" ]]; then
+      SYNC_HOST="frontier-vps-sync"
+    fi
+  fi
+
+  FILE_SIZE=0
+  if [[ -f "$SRC" ]]; then
+    FILE_SIZE="$(stat -f %z "$SRC" 2>/dev/null || stat -c %s "$SRC" 2>/dev/null || echo 0)"
+  fi
+
+  if [[ -d "$SRC" ]] || { command -v rsync >/dev/null 2>&1 && (( FILE_SIZE > 10485760 )); }; then
+    command -v rsync >/dev/null 2>&1 || { echo "rsync is required to upload directories" >&2; exit 2; }
+    REMOTE_RAW_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$REMOTE_RAW")"
+    REMOTE_PARENT_Q="$(python3 -c 'import os,shlex,sys; print(shlex.quote(os.path.dirname(sys.argv[1].rstrip("/")) or "/home/claude/.frontier/inbox"))' "$REMOTE_RAW")"
+    if [[ -d "$SRC" ]]; then
+      ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" "umask 077 && mkdir -p ${REMOTE_RAW_Q}" </dev/null
+      RS_SRC="${SRC%/}/"
+      RS_DST_RAW="${REMOTE_RAW%/}/"
+    else
+      ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" "umask 077 && mkdir -p ${REMOTE_PARENT_Q}" </dev/null
+      RS_SRC="$SRC"
+      RS_DST_RAW="$REMOTE_RAW"
+    fi
+    if [[ "$RS_SRC" == *:* && "$RS_SRC" != /* && "$RS_SRC" != ./* ]]; then
+      RS_SRC="./${RS_SRC}"
+    fi
+    RS_EXCLUDES=(
+      --exclude=node_modules --exclude=__pycache__ --exclude=.venv --exclude=venv
+      --exclude=.DS_Store --exclude=.git/index.lock --exclude=.git/HEAD.lock
+      --exclude=.git/fsmonitor--daemon*
+    )
+    if rsync --version 2>&1 | grep -qi "openrsync"; then
+      RS_DST_ARG="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$RS_DST_RAW")"
+      rsync -az --safe-links --no-devices --no-specials "${RS_EXCLUDES[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "$RS_SRC" "${SYNC_HOST}:${RS_DST_ARG}"
+    else
+      rsync -azs --safe-links --no-devices --no-specials "${RS_EXCLUDES[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "$RS_SRC" "${SYNC_HOST}:${RS_DST_RAW}"
+    fi
+  else
+    REMOTE_RAW_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$REMOTE_RAW")"
+    REMOTE_PARENT_Q="$(python3 -c 'import os,shlex,sys; print(shlex.quote(os.path.dirname(sys.argv[1]) or "/home/claude/.frontier/inbox"))' "$REMOTE_RAW")"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" \
+      "umask 077 && mkdir -p ${REMOTE_PARENT_Q} && cat > ${REMOTE_RAW_Q}" < "$SRC"
+  fi
 fi
 
 # Quote via Python shlex.quote (preserves UTF-8/Cyrillic cleanly on stock macOS /bin/bash 3.2)

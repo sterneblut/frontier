@@ -384,6 +384,48 @@ def quarantine_and_strip_exec(path: Path) -> None:
         )
 
 
+def sanitize_pulled_directory(dest: Path, bundle_exts: tuple[str, ...]) -> None:
+    """Strip unsafe executable/bundle payloads and exec bits inside a pulled Downloads directory."""
+    for dp, dns, fns in os.walk(str(dest), topdown=True, followlinks=False):
+        dp_p = Path(dp)
+        kept_dirs: list[str] = []
+        for d in dns:
+            d_p = dp_p / d
+            clean_d = d.rstrip(". ").lower()
+            if d_p.is_symlink() or any(clean_d.endswith(be) for be in bundle_exts):
+                try:
+                    if d_p.is_symlink():
+                        d_p.unlink()
+                    else:
+                        shutil.rmtree(d_p, ignore_errors=True)
+                except OSError:
+                    pass
+                continue
+            kept_dirs.append(d)
+        dns[:] = kept_dirs
+        for fn in fns:
+            fp = dp_p / fn
+            if fp.is_symlink():
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+                continue
+            clean_f = fn.rstrip(". ")
+            all_exts = {s.lower() for s in Path(clean_f).suffixes} | {fp.suffix.lower()}
+            if (all_exts & UNSAFE_DOWNLOAD_EXTS) or any(clean_f.lower().endswith(be) for be in bundle_exts):
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+                continue
+            try:
+                st_mode = fp.stat().st_mode
+                os.chmod(fp, (st_mode & 0o666) & ~0o111)
+            except OSError:
+                pass
+
+
 def prune_cache() -> None:
     if not CACHE_DIR.exists():
         return
@@ -759,6 +801,111 @@ def handle_payload(req: dict) -> dict:
         else:
             spawn_detached([open_cmd(), str(dl_dir)])
         return {"ok": True, "route": "mac-downloads", "path": str(dest), "bytes": len(data)}
+
+    if action == "pull_to_downloads":
+        remote_path = str(req.get("remote_path") or "").strip()
+        is_dir = bool(req.get("is_dir"))
+        if not remote_path or not remote_path.startswith("/") or any(c in remote_path for c in ("\x00", "\r", "\n")):
+            return {"ok": False, "error": "invalid remote path"}
+        norm_rem = remote_path.rstrip("/")
+        if not norm_rem or ".." in Path(norm_rem).parts:
+            return {"ok": False, "error": "invalid remote path"}
+        raw_name = unicodedata.normalize("NFC", Path(norm_rem).name).rstrip(". ")
+        if not raw_name or raw_name.startswith("."):
+            return {"ok": False, "error": "invalid filename"}
+        raw_obj = Path(raw_name)
+        raw_ext = "" if is_dir else re.sub(r"[^A-Za-z0-9.]+", "", raw_obj.suffix.lower())[:12]
+        raw_stem = re.sub(r"[^A-Za-z0-9._\-\u0400-\u04FF ()]+", "_", raw_obj.name if is_dir else raw_obj.stem)[:110].strip("._ ") or "item"
+        bundle_exts = (".app", ".pkg", ".bundle", ".framework", ".workflow", ".action", ".scptd", ".prefpane", ".plugin", ".saver")
+        if any(raw_name.lower().endswith(be) for be in bundle_exts):
+            return {"ok": False, "error": "application bundles are refused"}
+        assembled_p = Path(f"{raw_stem}{raw_ext}")
+        all_dl_exts = {s.lower() for s in assembled_p.suffixes} | ({raw_ext} if raw_ext else set())
+        if not is_dir and (raw_ext in UNSAFE_DOWNLOAD_EXTS or (all_dl_exts & UNSAFE_DOWNLOAD_EXTS)):
+            return {"ok": False, "error": f"extension '{assembled_p.suffix.lower() or raw_ext}' is refused for safety"}
+        dl_dir = Path(os.environ.get("CC_BRIDGE_DOWNLOADS_DIR") or str(DOWNLOADS_DIR))
+        if dl_dir.is_symlink():
+            return {"ok": False, "error": "downloads directory is a symlink"}
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        dest = None
+        for idx in range(1, 200):
+            cand_name = f"{raw_stem}{raw_ext}" if idx == 1 else f"{raw_stem} ({idx}){raw_ext}"
+            cand = dl_dir / cand_name
+            try:
+                if is_dir:
+                    os.mkdir(str(cand), 0o700)
+                else:
+                    fd = os.open(str(cand), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    os.close(fd)
+                dest = cand
+                break
+            except FileExistsError:
+                continue
+        if dest is None:
+            return {"ok": False, "error": "could not allocate unique destination in Downloads"}
+        if dry_run:
+            try:
+                if is_dir:
+                    dest.rmdir()
+                else:
+                    dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {"ok": True, "route": "pull-downloads", "path": str(dest), "remote_path": norm_rem, "is_dir": is_dir}
+        if not shutil.which("rsync"):
+            try:
+                dest.rmdir() if is_dir else dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {"ok": False, "error": "rsync is not installed on client"}
+        sync_host = SSH_ALIAS
+        try:
+            g_out = subprocess.check_output(["ssh", "-G", "frontier-vps-sync"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, timeout=3)
+            for ln in g_out.splitlines():
+                ps = ln.split(None, 1)
+                if len(ps) == 2 and ps[0].lower() == "hostname" and ps[1].strip() and ps[1].strip() != "frontier-vps-sync":
+                    sync_host = "frontier-vps-sync"
+                    break
+        except Exception:
+            pass
+        is_openrsync = False
+        try:
+            v_out = subprocess.check_output(["rsync", "--version"], stderr=subprocess.STDOUT, text=True, timeout=3)
+            is_openrsync = "openrsync" in v_out.lower()
+        except Exception:
+            pass
+        rem_src_raw = f"{norm_rem}/" if is_dir else norm_rem
+        rem_spec = f"{sync_host}:{shlex.quote(rem_src_raw)}" if is_openrsync else f"{sync_host}:{rem_src_raw}"
+        prot = [] if is_openrsync else ["-s"]
+        dst_arg = f"{str(dest)}/" if is_dir else str(dest)
+        cmd = [
+            "rsync", "-rltz", "--no-perms", *prot, "--safe-links", "--no-devices", "--no-specials",
+            "-e", "ssh -o BatchMode=yes -o ConnectTimeout=14",
+            "--", rem_spec, dst_arg,
+        ]
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=280)
+        except subprocess.TimeoutExpired:
+            shutil.rmtree(dest, ignore_errors=True) if is_dir else dest.unlink(missing_ok=True)
+            return {"ok": False, "error": "download timed out — run 'frontier pull' directly for multi-GB transfers"}
+        if r.returncode not in (0, 23, 24):
+            shutil.rmtree(dest, ignore_errors=True) if is_dir else dest.unlink(missing_ok=True)
+            err_s = (r.stderr or r.stdout or f"rsync exited {r.returncode}").strip().splitlines()[-1][:200]
+            return {"ok": False, "error": err_s}
+        if is_dir:
+            sanitize_pulled_directory(dest, bundle_exts)
+            if os.path.exists("/usr/bin/xattr"):
+                subprocess.run(
+                    ["/usr/bin/xattr", "-r", "-w", "com.apple.quarantine", "0081;00000000;FrontierBridge;", str(dest)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                )
+        else:
+            quarantine_and_strip_exec(dest)
+        if sys.platform == "darwin":
+            spawn_detached(["/usr/bin/open", "-R", str(dest)])
+        else:
+            spawn_detached([open_cmd(), str(dl_dir)])
+        return {"ok": True, "route": "pull-downloads", "path": str(dest), "is_dir": is_dir}
 
     if action == "open_push_file":
         norm_filename = unicodedata.normalize("NFC", str(req.get("filename") or "file.bin"))

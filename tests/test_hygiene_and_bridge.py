@@ -3757,6 +3757,111 @@ elif args and args[0] == "kill-session":
         self.assertLess(fs_src.index("CLIENT_MOSH_TOMBSTONE="), fs_src.index("run_resilient_login() {"))
         self.assertLess(fs_src.index("ACTIVE_MOSH_SPID="), fs_src.index("run_resilient_login() {"))
 
+        # Wave-9.1 zero-duplicate session lifecycle, clean native Frontier.app menu & silent launchd reload:
+        # 1) atomic client.id + client_start_ts synchronous orphan mosh-server reaper inside flock before tmux list-sessions
+        # 2) tmux attach-session -d -t "=$TGT" (always detach stale client so mismatched geometry never garbles TUI)
+        # 3) FrontierApp.swift keeps State 4 clean (NO inline Folders clutter, NO "  VS Code" fake indent, NO duplicate "Добавить папку…"),
+        #    uses native per-folder submenus strictly under Option-diagnostics, and fixes multi-tab focus (`t is selected tab of w`)
+        # 4) mac/setup-mac.sh uses write_plist_if_changed + `launchctl kickstart -k` (no duplicate macOS Background Items banners)
+        # 5) bin/frontier Phase 2 worker runs live concurrent VPS->Mac reverse watcher thread (`reverse_watch_loop`)
+        self.assertIn("ensure_client_id", fs_src)
+        self.assertIn("O_EXCL", fs_src)
+        self.assertIn("collect_client_mosh_state", fs_src)
+        self.assertIn("client_start_ts", fs_src)
+        self.assertIn("frontier-mosh-${SPID}.cid", fs_src)
+        self.assertIn('tmux attach-session -d -t "=$TGT"', fs_src)
+        self.assertNotIn('tmux attach-session -t "=$TGT"', fs_src)
+        self.assertIn("func focusExistingSessionTerminal(", app_src)
+        self.assertIn("func openProjectInClaude(", app_src)
+        self.assertIn("if t is selected tab of w then", app_src)
+        self.assertNotIn("showFoldersInline", app_src)
+        self.assertNotIn('"  VS Code"', app_src)
+        self.assertNotIn("Добавить папку…", app_src)
+        self.assertIn("write_plist_if_changed", mac_setup_src)
+        self.assertIn("launchctl kickstart -k", mac_setup_src)
+        self.assertIn("reverse_watch_loop", cli_src)
+
+        # Wave-9.2 sync-free native architecture & unlimited one-way file/folder bridge invariants:
+        # 1) frontier-shell gates background auto-sync strictly behind FRONTIER_AUTO_SYNC=1 (default OFF)
+        # 2) FrontierApp.swift removes `Открыть папку…` sync launcher from State 4 and never calls `frontier sync add` on dropped folders
+        # 3) cc-mac-bridge.py `pull_to_downloads` handles files & dirs collision-free and refuses bundles/unsafe exts/traversal
+        self.assertIn('FRONTIER_AUTO_SYNC:-0', fs_src)
+        self.assertNotIn('args: ["sync", "add", folder.path]', app_src)
+        self.assertNotIn('action: #selector(openFolderInClaude)', app_src)
+        with tempfile.TemporaryDirectory() as td_ptd:
+            td_pp = Path(td_ptd).resolve()
+            dl_dir2 = td_pp / "Downloads"
+            dl_dir2.mkdir()
+            old_env2 = {k: os.environ.get(k) for k in ("CC_BRIDGE_DOWNLOADS_DIR", "CC_BRIDGE_DRY_RUN")}
+            try:
+                os.environ["CC_BRIDGE_DOWNLOADS_DIR"] = str(dl_dir2)
+                os.environ["CC_BRIDGE_DRY_RUN"] = "1"
+                spec2 = importlib.util.spec_from_file_location("cc_mac_bridge_w92", str(REPO / "mac" / "bin" / "cc-mac-bridge.py"))
+                assert spec2 and spec2.loader
+                mod2 = importlib.util.module_from_spec(spec2)
+                spec2.loader.exec_module(mod2)
+
+                r_f = mod2.handle_payload({"action": "pull_to_downloads", "remote_path": "/home/claude/out/Отчёт_2026.mp4", "is_dir": False})
+                self.assertTrue(r_f.get("ok"), r_f)
+                self.assertEqual(r_f.get("route"), "pull-downloads")
+
+                r_d = mod2.handle_payload({"action": "pull_to_downloads", "remote_path": "/home/claude/projects/dashbord", "is_dir": True})
+                self.assertTrue(r_d.get("ok"), r_d)
+                self.assertTrue(r_d.get("is_dir"))
+
+                for bad_p, bad_d in (
+                    ("relative/path.txt", False),
+                    ("/home/claude/../etc/passwd", False),
+                    ("/home/claude/evil.command.", False),
+                    ("/home/claude/Evil.app", True),
+                    ("/home/claude/.secret", False),
+                ):
+                    rb = mod2.handle_payload({"action": "pull_to_downloads", "remote_path": bad_p, "is_dir": bad_d})
+                    self.assertFalse(rb.get("ok"), f"pull_to_downloads must reject {bad_p!r}")
+
+                # sanitize_pulled_directory strips nested bundles, unsafe scripts, and +x exec bits
+                pulled = dl_dir2 / "reports"
+                (pulled / "Evil.app" / "Contents" / "MacOS").mkdir(parents=True)
+                (pulled / "Evil.app" / "Contents" / "MacOS" / "pwn").write_bytes(b"#!/bin/sh\n")
+                (pulled / "Invoice.command").write_bytes(b"#!/bin/sh\n")
+                (pulled / "Invoice.command").chmod(0o755)
+                (pulled / "Launch.webloc").write_bytes(b"xml")
+                (pulled / "report.pdf").write_bytes(b"%PDF-1.4\n")
+                (pulled / "report.pdf").chmod(0o755)
+                mod2.sanitize_pulled_directory(
+                    pulled,
+                    (".app", ".pkg", ".bundle", ".framework", ".workflow", ".action", ".scptd", ".prefpane", ".plugin", ".saver"),
+                )
+                self.assertFalse((pulled / "Evil.app").exists())
+                self.assertFalse((pulled / "Invoice.command").exists())
+                self.assertFalse((pulled / "Launch.webloc").exists())
+                self.assertTrue((pulled / "report.pdf").is_file())
+                self.assertEqual((pulled / "report.pdf").stat().st_mode & 0o111, 0)
+            finally:
+                for k, v in old_env2.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        # Functional test: BOTH ensure_client_id and collect_client_mosh_state parse and execute cleanly in bash
+        fn_block = fs_src[fs_src.index("CLIENT_LEASE_DIR="):fs_src.index("# Early local-shell fallback")]
+        with tempfile.TemporaryDirectory() as td_cid:
+            td_cp = Path(td_cid)
+            (td_cp / ".frontier" / "clients").mkdir(parents=True)
+            (td_cp / ".frontier" / "clients" / f"{os.getpid()}.mosh").write_text("55501\n", encoding="utf-8")
+            (td_cp / ".frontier" / "clients" / "99999999.mosh").write_text("55502\n", encoding="utf-8")
+            r_fn = subprocess.run(
+                ["bash", "-c", fn_block + "\nCID=$(ensure_client_id)\necho CID=$CID\ncollect_client_mosh_state\n"],
+                env={**os.environ, "HOME": str(td_cp)},
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(r_fn.returncode, 0, f"ensure_client_id/collect_client_mosh_state failed: {r_fn.stderr}")
+            self.assertRegex(r_fn.stdout, r"CID=[0-9a-f]{16}")
+            self.assertIn("LIVE=55501", r_fn.stdout)
+            self.assertIn("DEAD=55502", r_fn.stdout)
+            self.assertRegex(r_fn.stdout, r"TS=[0-9]+")
+
         self.assertIn("--safe-links", cli_src)
         self.assertIn("--no-devices", cli_src)
         self.assertIn("openrsync", cli_src)

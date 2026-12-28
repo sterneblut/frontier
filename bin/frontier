@@ -554,7 +554,7 @@ PY
 import json, os, subprocess, sys
 pid_f, log_f, local_d, remote_d, sync_host, mut_name, mut_args_j, rs_ex_j, is_open = sys.argv[1:10]
 worker = r'''
-import json, os, shlex, subprocess, sys, time
+import json, os, shlex, subprocess, sys, threading, time
 pid_f, local_d, remote_d, sync_host, mut_name, mut_args_j, rs_ex_j, is_open = sys.argv[1:9]
 mut_args = json.loads(mut_args_j)
 rs_ex = json.loads(rs_ex_j)
@@ -563,17 +563,71 @@ is_open_b = (is_open == "1")
 rem_spec = f"{sync_host}:{shlex.quote(remote_d.rstrip('/') + '/')}" if is_open_b else f"{sync_host}:{remote_d.rstrip('/')}/"
 prot = [] if is_open_b else ["-s"]
 safe_pull = ["--safe-links", "--no-devices", "--no-specials"]
+stop_rev = threading.Event()
+remote_d_q = shlex.quote(remote_d)
+rev_proc_lock = threading.Lock()
+rev_proc_ref = [None]
+
+def reverse_watch_loop():
+    last_ts = int(time.time()) - 10
+    while not stop_rev.wait(4.0):
+        try:
+            chk = subprocess.run(
+                [
+                    "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "frontier-vps",
+                    f"find {remote_d_q} -maxdepth 6 -type f -newermt @{last_ts} -not -path '*/.git/*' -print -quit 2>/dev/null",
+                ],
+                capture_output=True, text=True, timeout=10,
+            )
+            if chk.returncode == 0 and chk.stdout.strip() and not stop_rev.is_set():
+                next_ts = int(time.time()) - 2
+                rp = subprocess.Popen(
+                    ["rsync", "-azu", *prot, *safe_pull, "--max-size=100m", "-e", ssh_e, *rs_ex, rem_spec, f"{local_d}/"],
+                    stdin=subprocess.DEVNULL,
+                )
+                with rev_proc_lock:
+                    rev_proc_ref[0] = rp
+                try:
+                    rp.wait(timeout=90)
+                except subprocess.TimeoutExpired:
+                    rp.terminate()
+                    try:
+                        rp.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        rp.kill()
+                finally:
+                    with rev_proc_lock:
+                        if rev_proc_ref[0] is rp:
+                            rev_proc_ref[0] = None
+                if rp.returncode == 0:
+                    last_ts = next_ts
+        except Exception:
+            pass
+
 try:
     with open(pid_f, "w", encoding="utf-8") as f:
         f.write(f"{os.getpid()}\n")
     # Pull any server-created files first safely (no symlink escape, never clobbering newer Mac edits)
     subprocess.run(["rsync", "-azu", *prot, *safe_pull, "--max-size=100m", "-e", ssh_e, *rs_ex, rem_spec, f"{local_d}/"], check=False)
-    # Phase 2: progressive file-by-file transfer directly into remote_dir over isolated bulk alias
-    for attempt, delay in enumerate((3, 6, 12, 24, 30)):
-        r = subprocess.run(["rsync", "-azu", *prot, "-e", ssh_e, *rs_ex, f"{local_d}/", rem_spec], check=False)
-        if r.returncode in (0, 23, 24):
-            break
-        time.sleep(delay)
+    rev_t = threading.Thread(target=reverse_watch_loop, daemon=True)
+    rev_t.start()
+    try:
+        # Phase 2: progressive file-by-file transfer directly into remote_dir over isolated bulk alias
+        for attempt, delay in enumerate((3, 6, 12, 24, 30)):
+            r = subprocess.run(["rsync", "-azu", *prot, "-e", ssh_e, *rs_ex, f"{local_d}/", rem_spec], check=False)
+            if r.returncode in (0, 23, 24):
+                break
+            time.sleep(delay)
+    finally:
+        stop_rev.set()
+        with rev_proc_lock:
+            rp_act = rev_proc_ref[0]
+        if rp_act is not None:
+            try:
+                rp_act.terminate()
+            except OSError:
+                pass
+        rev_t.join(timeout=8.0)
     # Pull back any files Claude Code created/edited during Phase 2 safely
     subprocess.run(["rsync", "-azu", *prot, *safe_pull, "--max-size=100m", "-e", ssh_e, *rs_ex, rem_spec, f"{local_d}/"], check=False)
     # Phase 3: hand off to real-time Mutagen two-way-safe on isolated bulk alias (with retries)
@@ -589,6 +643,7 @@ try:
             break
         time.sleep(delay)
 finally:
+    stop_rev.set()
     try:
         if os.path.isfile(pid_f) and open(pid_f, encoding="utf-8").read().strip() == str(os.getpid()):
             os.unlink(pid_f)
@@ -1167,7 +1222,8 @@ case "$cmd" in
     elif command -v systemctl >/dev/null 2>&1; then
       systemctl --user start frontier-mac-bridge.service frontier-cua-bridge.service frontier-vps-link.service frontier-port-watcher.service 2>/dev/null || true
     fi
-    if command -v mutagen >/dev/null 2>&1; then
+    if command -v mutagen >/dev/null 2>&1 && [[ -r "$HOME/.frontier/projects.json" ]] && \
+       python3 -c 'import json,sys; sys.exit(0 if (json.load(open(sys.argv[1])).get("projects") or []) else 1)' "$HOME/.frontier/projects.json" 2>/dev/null; then
       mutagen daemon start >/dev/null 2>&1 || true
       for s in $(mutagen sync list 2>/dev/null | awk '/^Name: frontier-/{print $2}'); do
         mutagen sync resume "$s" >/dev/null 2>&1 || true
@@ -1233,25 +1289,30 @@ case "$cmd" in
     ;;
   push)
     PASTE_FLAG="--paste"
+    DEST_DIR=""
     FILES=()
     FILE_COUNT=0
     while (( $# > 0 )); do
       case "$1" in
         --no-paste) PASTE_FLAG=""; shift ;;
+        --dest) DEST_DIR="${2:?Missing --dest}"; shift 2 ;;
+        -h|--help)
+          echo "Usage: frontier push [--no-paste] [--dest <remote_path>] <file_or_dir...>"
+          exit 0
+          ;;
         --) shift; while (( $# > 0 )); do FILES+=("$1"); FILE_COUNT=$((FILE_COUNT + 1)); shift; done; break ;;
         -*) echo "Unknown option: $1" >&2; exit 2 ;;
         *) FILES+=("$1"); FILE_COUNT=$((FILE_COUNT + 1)); shift ;;
       esac
     done
-    (( FILE_COUNT > 0 )) || { echo "Usage: frontier push [--no-paste] <file...>" >&2; exit 2; }
+    (( FILE_COUNT > 0 )) || { echo "Usage: frontier push [--no-paste] [--dest <remote_path>] <file_or_dir...>" >&2; exit 2; }
     OUT_PATHS=()
     PUSH_BIN="$(helper_bin cc-push-drop-file)"
     for f in "${FILES[@]}"; do
-      if [[ -n "$PASTE_FLAG" ]]; then
-        p=$("$PUSH_BIN" "$PASTE_FLAG" -- "$f")
-      else
-        p=$("$PUSH_BIN" -- "$f")
-      fi
+      PUSH_ARGS=()
+      [[ -n "$PASTE_FLAG" ]] && PUSH_ARGS+=("$PASTE_FLAG")
+      [[ -n "$DEST_DIR" ]] && PUSH_ARGS+=(--dest "$DEST_DIR")
+      p=$("$PUSH_BIN" "${PUSH_ARGS[@]+"${PUSH_ARGS[@]}"}" -- "$f")
       OUT_PATHS+=("$p")
     done
     JOINED="${OUT_PATHS[*]}"

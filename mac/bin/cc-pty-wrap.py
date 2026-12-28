@@ -142,7 +142,7 @@ def classify_dropped_files(
     home_dir: Path | None = None,
     synced_roots: list[Path] | None = None,
 ) -> list[Path] | None:
-    """Return list of valid dropped local regular files if and only if inner_text is purely local file paths."""
+    """Return list of valid dropped local files/folders if and only if inner_text is purely local paths."""
     stripped = inner_text.strip()
     if not stripped or "\n" in stripped or "\r" in stripped:
         return None
@@ -153,7 +153,7 @@ def classify_dropped_files(
     if not stripped.startswith("-") and (stripped.startswith("/") or stripped.startswith("~/")):
         direct_cand = Path(os.path.expanduser(stripped))
         try:
-            if not direct_cand.is_symlink() and direct_cand.is_file():
+            if not direct_cand.is_symlink() and (direct_cand.is_file() or direct_cand.is_dir()):
                 tokens = [stripped]
         except OSError:
             pass
@@ -168,6 +168,9 @@ def classify_dropped_files(
     real_home = Path(os.path.realpath(str(home_dir or Path.home())))
     roots = synced_roots if synced_roots is not None else load_synced_local_roots()
     out: list[Path] = []
+    protected_top_dirs = {
+        "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Library", "Applications",
+    }
     for raw_tok in tokens:
         if not raw_tok or raw_tok.startswith("-"):
             return None
@@ -176,7 +179,9 @@ def classify_dropped_files(
             return None
         cand_path = Path(cand_str)
         try:
-            if cand_path.is_symlink() or not cand_path.is_file():
+            is_f = cand_path.is_file()
+            is_d = cand_path.is_dir()
+            if cand_path.is_symlink() or not (is_f or is_d):
                 return None
             real_p = Path(os.path.realpath(str(cand_path)))
             rel = real_p.relative_to(real_home)
@@ -186,11 +191,14 @@ def classify_dropped_files(
         parts = rel.parts
         if not parts:
             return None
+        # Refuse dropping entire top-level user roots (~/Desktop, ~/Documents, ~/Library, etc.)
+        if is_d and len(parts) == 1 and parts[0] in protected_top_dirs:
+            return None
 
         # Always allow already-synced project files (mapped to remote path without upload);
-        # for unsynced local files, strictly block secrets, dotfiles, and macOS Library.
-        if not is_inside_any_root(real_p, roots):
-            if parts[0] == "Library":
+        # for unsynced local paths, strictly block secrets, dotfiles, bundles, and macOS Library.
+        if not (is_f and is_inside_any_root(real_p, roots)):
+            if parts[0] in ("Library", "Applications"):
                 return None
             if any(seg in FORBIDDEN_DIR_SEGMENTS for seg in parts):
                 return None
@@ -200,7 +208,7 @@ def classify_dropped_files(
                 return None
             if real_p.name in FORBIDDEN_BASENAMES:
                 return None
-            if any(seg.lower().endswith((".app", ".keychain", ".keychain-db")) for seg in parts):
+            if any(seg.lower().endswith((".app", ".pkg", ".bundle", ".keychain", ".keychain-db")) for seg in parts):
                 return None
 
         out.append(real_p)
@@ -524,7 +532,8 @@ def push_dropped_files(
         return None
     remote_paths: list[str] = []
     for f in files:
-        rc, out = run_helper_draining_pty([helper, "--", str(f)], timeout_s=25.0, master_fd=master_fd, udp_relay=udp_relay)
+        to_s = 120.0 if (f.is_dir() or (f.is_file() and f.stat().st_size > 10 * 1024 * 1024)) else 25.0
+        rc, out = run_helper_draining_pty([helper, "--", str(f)], timeout_s=to_s, master_fd=master_fd, udp_relay=udp_relay)
         if rc != 0 or not out.strip():
             return None
         remote_paths.append(out.strip())
@@ -1061,6 +1070,15 @@ def self_test() -> int:
         # 2. Synced project file allowed
         synced = classify_dropped_files(shlex.quote(str(f_synced)), home_dir=home, synced_roots=[proj])
         assert synced == [f_synced], f"Expected synced file, got {synced}"
+
+        # 2b. Safe subfolder drag-and-drop allowed; top-level roots & .app bundles refused
+        safe_sub = home / "Desktop" / "Отчёты 2026"
+        safe_sub.mkdir()
+        evil_app = home / "Desktop" / "Evil.app"
+        evil_app.mkdir()
+        assert classify_dropped_files(shlex.quote(str(safe_sub)), home_dir=home, synced_roots=[proj]) == [safe_sub]
+        for bad_dir in (home, home / "Desktop", home / ".ssh", evil_app):
+            assert classify_dropped_files(shlex.quote(str(bad_dir)), home_dir=home, synced_roots=[proj]) is None
 
         # 3. Secret files, symlinks, dotfiles, and plain prose -> MUST return None
         for bad in (

@@ -14,6 +14,78 @@ CLIENT_LEASE_DIR="$HOME/.frontier/clients"
 CLIENT_MOSH_TOMBSTONE="$CLIENT_LEASE_DIR/$$.mosh"
 ACTIVE_MOSH_SPID=""
 
+ensure_client_id() {
+  local py_bin="python3"
+  [[ -x /usr/bin/python3 ]] && py_bin="/usr/bin/python3"
+  "$py_bin" -I - "$HOME/.frontier/client.id" <<'PY'
+import os, re, secrets, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+if p.is_file():
+    cur = re.sub(r"[^0-9a-f]", "", p.read_text(encoding="utf-8", errors="ignore"))[:16]
+    if len(cur) == 16:
+        sys.stdout.write(cur)
+        sys.exit(0)
+cid = secrets.token_hex(8)
+try:
+    fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(cid + "\n")
+    sys.stdout.write(cid)
+except FileExistsError:
+    cur = re.sub(r"[^0-9a-f]", "", p.read_text(encoding="utf-8", errors="ignore"))[:16]
+    sys.stdout.write(cur if len(cur) == 16 else cid)
+PY
+}
+
+collect_client_mosh_state() {
+  /usr/bin/python3 -I - "$CLIENT_LEASE_DIR" <<'PY' 2>/dev/null || printf 'LIVE=\nDEAD=\nFILES=\nTS=0\n'
+import os, sys, time
+from pathlib import Path
+
+cdir = Path(sys.argv[1])
+ts = int(time.time())
+live_spids = []
+dead_spids = []
+dead_files = []
+if cdir.is_dir():
+    for p in sorted(cdir.glob("*.mosh")):
+        stem = p.stem
+        if not stem.isdigit():
+            continue
+        cpid = int(stem)
+        try:
+            spid = p.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if not (spid.isdigit() and int(spid) > 1):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+            continue
+        alive = False
+        try:
+            os.kill(cpid, 0)
+            alive = True
+        except ProcessLookupError:
+            alive = False
+        except PermissionError:
+            alive = True
+        if alive:
+            live_spids.append(spid)
+        else:
+            dead_spids.append(spid)
+            dead_files.append(str(p))
+print("LIVE=" + ",".join(sorted(set(live_spids))))
+print("DEAD=" + ",".join(sorted(set(dead_spids))[:32]))
+print("FILES=" + "\t".join(dead_files[:32]))
+print(f"TS={ts}")
+PY
+}
+
 # Early local-shell fallback for Ghostty (`FRONTIER_AUTO_SHELL=1`) and WezTerm (`--auto-shell`)
 # BEFORE scrubbing LC_*/LANG, and unsetting FRONTIER_AUTO_SHELL so explicit `cc` inside that shell still connects.
 if [[ "${1:-}" == "--auto-shell" ]] || [[ $# -eq 0 && "${FRONTIER_AUTO_SHELL:-0}" == "1" ]]; then
@@ -1243,9 +1315,10 @@ MATCHED="$(printf '%s\n' "$CTX" | sed -n '3p')"
 MUT_NAME="$(printf '%s\n' "$CTX" | sed -n '4p')"
 MIRROR_DIR_Q="$(printf '%s\n' "$CTX" | sed -n '5p')"
 
-# Silent auto-sync for directories with real project markers (skipped for meta commands like --version / auth or explicit --project)
+# Background two-way folder sync is strictly opt-in (`FRONTIER_AUTO_SYNC=1`) so remote work
+# never races with local Mac sessions or mutates local directories behind the user's back.
 JUST_SYNCED_NEW=0
-if [[ "$MATCHED" == "0" && -z "$EXPLICIT_SESSION" && -z "$EXPLICIT_PROJECT" && "$SKIP_AUTOSYNC_FOR_META" == "0" ]]; then
+if [[ "${FRONTIER_AUTO_SYNC:-0}" == "1" && "$MATCHED" == "0" && -z "$EXPLICIT_SESSION" && -z "$EXPLICIT_PROJECT" && "$SKIP_AUTOSYNC_FOR_META" == "0" ]]; then
   INTERACTIVE_OK=1
   if (( CLAUDE_PASSTHROUGH == 1 )) && [[ ! -t 0 || ! -t 1 ]]; then
     INTERACTIVE_OK=0
@@ -1261,9 +1334,12 @@ if [[ "$MATCHED" == "0" && -z "$EXPLICIT_SESSION" && -z "$EXPLICIT_PROJECT" && "
   fi
 fi
 
-# Prefer mirrored client path (/Users/<you>/... or /home/<you>/...) so $PWD and clickable terminal links match 1:1
+# Prefer mirrored client path for explicitly synced projects; otherwise match an existing
+# independent server workspace (`/home/claude/projects/<slug>` or `/home/claude/<slug>`).
 if [[ -n "$MIRROR_DIR_Q" ]]; then
   CD_CMD="{ cd -L ${MIRROR_DIR_Q} 2>/dev/null || cd ${REMOTE_DIR_Q} 2>/dev/null || cd /home/claude; }"
+elif [[ "$MATCHED" == "0" && -n "$AUTO_SESSION" && "$AUTO_SESSION" != "main" && "$AUTO_SESSION" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  CD_CMD="{ cd /home/claude/projects/${AUTO_SESSION} 2>/dev/null || cd /home/claude/${AUTO_SESSION} 2>/dev/null || cd /home/claude; }"
 else
   CD_CMD="{ cd ${REMOTE_DIR_Q} 2>/dev/null || cd /home/claude; }"
 fi
@@ -1450,10 +1526,100 @@ fi
 EXPLICIT_FLAG=0
 [[ -n "$EXPLICIT_SESSION" ]] && EXPLICIT_FLAG=1
 
-REMOTE_SESSION_CMD="$(python3 - "$CD_CMD" "$SESSION" "$EXPLICIT_FLAG" "$FORCE_FRESH_SLOT" "$CLIENT_TAB_TOKEN" "$SAFE_CF_LOC" "$TMUX_INNER" "$WANT_MODE" "$REAP_WIZARD_SESSIONS_SH" <<'PY'
+FRONTIER_CLIENT_ID="$(ensure_client_id)"
+_mosh_state_out="$(collect_client_mosh_state)"
+LIVE_CLIENT_MOSH_SPIDS="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="LIVE"{print $2; exit}')"
+DEAD_CLIENT_MOSH_SPIDS="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="DEAD"{print $2; exit}')"
+DEAD_CLIENT_MOSH_FILES="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="FILES"{sub(/^FILES=/,""); print; exit}')"
+CLIENT_STATE_TS="$(printf '%s\n' "$_mosh_state_out" | awk -F= '$1=="TS"{print $2; exit}')"
+[[ "$CLIENT_STATE_TS" =~ ^[0-9]+$ ]] || CLIENT_STATE_TS="0"
+
+REMOTE_SESSION_CMD="$(python3 - "$CD_CMD" "$SESSION" "$EXPLICIT_FLAG" "$FORCE_FRESH_SLOT" "$CLIENT_TAB_TOKEN" "$SAFE_CF_LOC" "$TMUX_INNER" "$WANT_MODE" "$REAP_WIZARD_SESSIONS_SH" "$FRONTIER_CLIENT_ID" "$LIVE_CLIENT_MOSH_SPIDS" "$DEAD_CLIENT_MOSH_SPIDS" "$CLIENT_STATE_TS" <<'PY'
 import shlex, sys
 
-cd_cmd, base_sess, explicit_flag, fresh_flag, tab_token, cf_loc, tmux_inner, want_mode, reap_sh = sys.argv[1:10]
+cd_cmd, base_sess, explicit_flag, fresh_flag, tab_token, cf_loc, tmux_inner, want_mode, reap_sh, client_id, live_spids_csv, dead_spids_csv, client_start_ts = sys.argv[1:14]
+reap_mosh_py = r'''
+import glob, os, sys, time
+
+rdir, cid, live_csv, dead_csv, client_ts_s = sys.argv[1:6]
+uid = os.getuid()
+live = {int(x) for x in live_csv.split(",") if x.isdigit()}
+dead = {int(x) for x in dead_csv.split(",") if x.isdigit()}
+client_start_ts = int(client_ts_s) if client_ts_s.isdigit() else 0
+# Never kill any process in our own ancestor chain (including our newly spawned mosh-server)
+ancestors = set()
+cur = os.getpid()
+for _ in range(32):
+    if cur <= 1 or cur in ancestors:
+        break
+    ancestors.add(cur)
+    try:
+        st = open(f"/proc/{cur}/stat", encoding="utf-8", errors="ignore").read()
+        rp = st.rfind(")")
+        if rp == -1:
+            break
+        parts = st[rp + 2:].split()
+        cur = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    except OSError:
+        break
+
+to_kill = set()
+cid_files_to_unlink = []
+now = time.time()
+cutoff = min(now, float(client_start_ts)) - 2.5 if client_start_ts > 0 else (now - 2.5)
+for spid in dead:
+    if spid > 1 and spid not in ancestors:
+        to_kill.add(spid)
+
+if cid:
+    for cf in glob.glob(os.path.join(rdir, "frontier-mosh-*.cid")):
+        base = os.path.basename(cf)
+        sp_s = base[len("frontier-mosh-"):-len(".cid")]
+        if not sp_s.isdigit():
+            continue
+        spid = int(sp_s)
+        try:
+            st_c = os.stat(cf)
+            file_cid = open(cf, encoding="utf-8", errors="ignore").read().strip()
+        except OSError:
+            continue
+        if file_cid != cid:
+            continue
+        if spid in ancestors or spid in live:
+            continue
+        # Protect parallel tabs launched around or after our client state snapshot
+        if st_c.st_mtime >= cutoff:
+            continue
+        to_kill.add(spid)
+        cid_files_to_unlink.append(cf)
+
+killed = []
+for spid in sorted(to_kill):
+    pdir = f"/proc/{spid}"
+    try:
+        if os.stat(pdir).st_uid != uid:
+            continue
+        comm = open(f"{pdir}/comm", encoding="utf-8", errors="ignore").read().strip()
+        if comm == "mosh-server":
+            os.kill(spid, 15)
+            killed.append(spid)
+    except OSError:
+        pass
+
+for cf in cid_files_to_unlink:
+    try:
+        os.unlink(cf)
+    except OSError:
+        pass
+
+if killed:
+    deadline = time.monotonic() + 0.35
+    while time.monotonic() < deadline:
+        if not any(os.path.exists(f"/proc/{p}") for p in killed):
+            break
+        time.sleep(0.02)
+    time.sleep(0.05)
+'''.strip()
 picker_py = r'''
 import os, re, sys, time
 base, explicit_s, fresh_s, rdir, target_dir, want_mode = sys.argv[1:7]
@@ -1551,6 +1717,7 @@ TARGET_DIR="$( {{ {cd_cmd} && pwd -P; }} 2>/dev/null || echo /home/claude )"
 TGT="$(
   exec 9>"$LOCK_FILE"
   flock -w 5 9 || true
+  /usr/bin/python3 -I -c {shlex.quote(reap_mosh_py)} "$RDIR" {shlex.quote(client_id)} {shlex.quote(live_spids_csv)} {shlex.quote(dead_spids_csv)} {shlex.quote(client_start_ts)} 2>/dev/null || true
   if [ "{want_mode}" = "claude" ]; then
 {reap_sh}
   fi
@@ -1571,7 +1738,7 @@ TGT="$(
 [ -n "$TGT" ] || TGT={shlex.quote(base_sess)}
 RC_FILE="$RDIR/frontier-rc-$TGT"
 printf '\\033]0;[VPS · {cf_loc}] %s\\007' "$TGT"
-tmux attach-session -t "=$TGT" || true
+tmux attach-session -d -t "=$TGT" || true
 if ! tmux has-session -t "=$TGT" 2>/dev/null; then
   _erc=0
   if [ -f "$RC_FILE" ]; then
@@ -1615,6 +1782,7 @@ if { [[ "$MODE" == "mosh" ]] || [[ "$MODE" == "auto" && "$MOSH_AUTO_ALLOWED" == 
 set -euo pipefail
 TOK="$1"
 DO_HYG="$2"
+CID="${3:-}"
 if [ "$DO_HYG" = "1" ] && [ -x /usr/local/bin/cc-hygiene ]; then
   /usr/local/bin/cc-hygiene preflight
 fi
@@ -1622,6 +1790,7 @@ command -v mosh-server >/dev/null 2>&1 || exit 127
 RDIR="/run/user/$(id -u)"
 [ -d "$RDIR" ] || RDIR="/tmp/frontier-u$(id -u)"
 mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
+find "$RDIR" -maxdepth 1 -name "frontier-mosh-*.cid" -mtime +2 -delete 2>/dev/null || true
 ENTRY="$RDIR/frontier-entry-${TOK}.sh"
 umask 077
 {
@@ -1633,20 +1802,33 @@ umask 077
 chmod 700 "$ENTRY"
 PRELOAD_ARGS=()
 [ -r /usr/local/lib/frontier/libmosh_nodf.so ] && PRELOAD_ARGS=(LD_PRELOAD=/usr/local/lib/frontier/libmosh_nodf.so)
-env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOSH_SERVER_SIGNAL_TMOUT=60 LC_ALL=en_US.UTF-8 mosh-server new -s -c 256 -i 0.0.0.0 -p 60000:60050 -l LANG=en_US.UTF-8 -l LC_ALL=en_US.UTF-8 -- /usr/bin/env -u LD_PRELOAD /bin/bash "$ENTRY" 2>&1
+OUT="$(env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOSH_SERVER_SIGNAL_TMOUT=60 LC_ALL=en_US.UTF-8 mosh-server new -s -c 256 -i 0.0.0.0 -p 60000:60050 -l LANG=en_US.UTF-8 -l LC_ALL=en_US.UTF-8 -- /usr/bin/env -u LD_PRELOAD /bin/bash "$ENTRY" 2>&1)"
+if [ -n "$CID" ]; then
+  SPID="$(printf "%s\n" "$OUT" | awk "/\[mosh-server detached, pid = [0-9]+\]/{sub(/.*pid = /, \"\"); sub(/\].*/, \"\"); print; exit}")"
+  if [[ "$SPID" =~ ^[0-9]+$ ]]; then
+    printf "%s\n" "$CID" > "$RDIR/frontier-mosh-${SPID}.cid" 2>/dev/null || true
+    chmod 600 "$RDIR/frontier-mosh-${SPID}.cid" 2>/dev/null || true
+  fi
+fi
+printf "%s\n" "$OUT"
 '
     MOSH_BOOT_Q=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$MOSH_BOOT_SCRIPT")
     set +e
     MOSH_BOOT_OUT=$(printf '%s\n' "$REMOTE_SESSION_CMD" | ssh -o BatchMode=yes -o ConnectTimeout=14 "$SSH_ALIAS" \
-      "bash -c ${MOSH_BOOT_Q} _ '${CLIENT_TAB_TOKEN}' '${MOSH_HYGIENE_FLAG}'")
+      "bash -c ${MOSH_BOOT_Q} _ '${CLIENT_TAB_TOKEN}' '${MOSH_HYGIENE_FLAG}' '${FRONTIER_CLIENT_ID}'")
     BOOT_RC=$?
     if (( BOOT_RC == 255 )); then
       evict_dead_mux
       MOSH_BOOT_OUT=$(printf '%s\n' "$REMOTE_SESSION_CMD" | ssh -o BatchMode=yes -o ConnectTimeout=14 "$SSH_ALIAS" \
-        "bash -c ${MOSH_BOOT_Q} _ '${CLIENT_TAB_TOKEN}' '${MOSH_HYGIENE_FLAG}'")
+        "bash -c ${MOSH_BOOT_Q} _ '${CLIENT_TAB_TOKEN}' '${MOSH_HYGIENE_FLAG}' '${FRONTIER_CLIENT_ID}'")
       BOOT_RC=$?
     fi
     set -e
+    if (( BOOT_RC == 0 )) && [[ -n "$DEAD_CLIENT_MOSH_FILES" ]]; then
+      while IFS=$'\t' read -r _df; do
+        [[ -n "$_df" ]] && rm -f "$_df" 2>/dev/null || true
+      done <<< "$(printf '%s\n' "$DEAD_CLIENT_MOSH_FILES" | tr '\t' '\n')"
+    fi
     if (( BOOT_RC == 77 )); then
       printf '%s\n' "$MOSH_BOOT_OUT" >&2
       exit 77

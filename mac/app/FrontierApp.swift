@@ -1645,44 +1645,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             )
             return
         }
-        var dirs: [URL] = []
-        var files: [URL] = []
+        var items: [URL] = []
         for u in urls {
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
-            if isDir.boolValue {
-                dirs.append(u)
-            } else {
-                files.append(u)
-            }
+            guard FileManager.default.fileExists(atPath: u.path) else { continue }
+            items.append(u)
         }
-
-        if !dirs.isEmpty {
-            let folder = dirs[0]
-            setTransientBadge("arrow.triangle.2.circlepath")
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let (rc, out) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folder.path], timeoutSec: 40.0)
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    if rc == 0 {
-                        self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
-                        self.manualRefresh()
-                    } else {
-                        self.clearTransientBadge()
-                        let msg = humanErrorMessage(out, fallbackRu: "Не удалось подключить папку к синхронизации.", fallbackEn: "Could not sync this folder.")
-                        self.showNativeErrorAlert(tr("Не удалось подключить папку", "Could Not Sync Folder"), msg)
-                    }
-                }
-            }
-            if files.isEmpty { return }
-        }
-
-        guard !files.isEmpty else { return }
+        guard !items.isEmpty else { return }
         setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var uploaded = 0
-            for u in files {
-                let (rc, out) = runProcess(resolveHelper("cc-push-drop-file"), args: ["--paste", "--", u.path], timeoutSec: 30.0)
+            for u in items {
+                let (rc, out) = runProcess(resolveHelper("cc-push-drop-file"), args: ["--paste", "--", u.path], timeoutSec: 120.0)
                 if rc == 0 && !out.isEmpty {
                     uploaded += 1
                 }
@@ -1694,7 +1667,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 } else {
                     self.clearTransientBadge()
                     self.showNativeErrorAlert(
-                        tr("Файл не отправлен", "Upload Failed"),
+                        tr("Не удалось отправить на сервер", "Upload Failed"),
                         tr("Проверьте соединение с сервером и убедитесь, что открыто окно Claude Code.", "Check the server connection and make sure a Claude Code window is open.")
                     )
                 }
@@ -1708,54 +1681,51 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         let projMenu = NSMenu()
         let hasVSCode = hasVSCodeInstalled()
         let hasCursor = hasCursorInstalled()
-        if let st = st {
-            addDisabled(projMenu, localizeSyncStatus(st.mutagenStatus))
-            projMenu.addItem(NSMenuItem.separator())
-        }
         for proj in projects {
-            let showIt = makeItem(displayTildePath(proj.local), action: #selector(openProjectFinder(_:)))
-            showIt.representedObject = proj.local
-            projMenu.addItem(showIt)
+            let itemSub = NSMenu()
+
+            let openClaudeIt = makeItem(tr("Открыть в Claude", "Open in Claude"), action: #selector(openProjectInClaude(_:)))
+            openClaudeIt.representedObject = [proj.local, proj.name]
+            itemSub.addItem(openClaudeIt)
+
+            let finderIt = makeItem(tr("Показать в Finder", "Reveal in Finder"), action: #selector(openProjectFinder(_:)))
+            finderIt.representedObject = proj.local
+            itemSub.addItem(finderIt)
 
             if hasVSCode {
-                let vIt = makeItem("  VS Code", action: #selector(openProjectVSCode(_:)))
+                let vIt = makeItem(tr("Открыть в VS Code", "Open in VS Code"), action: #selector(openProjectVSCode(_:)))
                 vIt.representedObject = proj.remote
-                projMenu.addItem(vIt)
+                itemSub.addItem(vIt)
             }
             if hasCursor {
-                let cIt = makeItem("  Cursor", action: #selector(openProjectCursor(_:)))
+                let cIt = makeItem(tr("Открыть в Cursor", "Open in Cursor"), action: #selector(openProjectCursor(_:)))
                 cIt.representedObject = proj.remote
-                projMenu.addItem(cIt)
+                itemSub.addItem(cIt)
             }
-        }
-        if !projects.isEmpty {
-            projMenu.addItem(NSMenuItem.separator())
-            let stopSyncSub = NSMenu()
-            for proj in projects {
-                let rmIt = makeItem(proj.name, action: #selector(removeProjectSync(_:)))
-                rmIt.representedObject = proj.name
-                stopSyncSub.addItem(rmIt)
-            }
-            let stopSyncParent = NSMenuItem(
-                title: tr("Отключить синхронизацию", "Stop Syncing"),
+            itemSub.addItem(NSMenuItem.separator())
+            let rmIt = makeItem(tr("Отключить синхронизацию", "Stop Syncing"), action: #selector(removeProjectSync(_:)))
+            rmIt.representedObject = proj.name
+            itemSub.addItem(rmIt)
+
+            let folderParent = NSMenuItem(
+                title: displayTildePath(proj.local),
                 action: nil,
                 keyEquivalent: ""
             )
-            stopSyncParent.submenu = stopSyncSub
-            projMenu.addItem(stopSyncParent)
+            folderParent.submenu = itemSub
+            projMenu.addItem(folderParent)
         }
-        projMenu.addItem(makeItem(tr("Добавить папку…", "Add Folder…"), action: #selector(addProjectFolder)))
         return projMenu
     }
 
-    func addDiagnosticsSection(to menu: NSMenu, status st: FrontierStatus?, projects: [FrontierProject], allDetails: [TmuxSessionDetail], includeFolders: Bool = true) {
+    func addDiagnosticsSection(to menu: NSMenu, status st: FrontierStatus?, projects: [FrontierProject], allDetails: [TmuxSessionDetail]) {
         menu.addItem(NSMenuItem.separator())
         if let st = st {
             let hygShort = st.hygieneOk ? tr("только IPv4", "IPv4 only") : tr("проверить сервер", "check server")
             addDisabled(menu, "\(st.targetIp) · \(hygShort)")
         }
 
-        if includeFolders {
+        if !projects.isEmpty {
             let projParent = NSMenuItem(
                 title: "\(tr("Папки", "Folders")) (\(projects.count))",
                 action: nil,
@@ -1907,17 +1877,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         moshAlt.keyEquivalentModifierMask = [.option]
         menu.addItem(moshAlt)
 
-        menu.addItem(makeItem(tr("Открыть папку…", "Open Folder…"), action: #selector(openFolderInClaude)))
-        let showFoldersInline = !projects.isEmpty
-        if showFoldersInline {
-            let foldersItem = NSMenuItem(
-                title: "\(tr("Папки", "Folders")) (\(projects.count))",
-                action: nil,
-                keyEquivalent: ""
-            )
-            foldersItem.submenu = buildFoldersSubmenu(status: st, projects: projects)
-            menu.addItem(foldersItem)
-        }
         menu.addItem(makeItem("claude.ai", action: #selector(openAuthBrowser)))
 
         if !st.mirroredPorts.isEmpty {
@@ -1941,7 +1900,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
 
         if showDiagnostics {
-            addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails, includeFolders: !showFoldersInline)
+            addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
         }
 
         menu.addItem(NSMenuItem.separator())
@@ -2154,11 +2113,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         setTransientBadge("arrow.triangle.2.circlepath")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let alreadySynced = loadProjects().contains { proj in
+            let matchedProj = loadProjects().first { proj in
                 let base = proj.local.hasSuffix("/") ? String(proj.local.dropLast()) : proj.local
                 return folderPath == base || folderPath.hasPrefix(base + "/")
             }
-            if !alreadySynced {
+            if matchedProj == nil {
                 let (rc, out) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folderPath], timeoutSec: 40.0)
                 if rc != 0 {
                     DispatchQueue.main.async {
@@ -2166,6 +2125,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                         self.clearTransientBadge()
                         let msg = humanErrorMessage(out, fallbackRu: "Не удалось подключить папку к синхронизации.", fallbackEn: "Could not sync this folder.")
                         self.showNativeErrorAlert(tr("Не удалось подключить папку", "Could Not Sync Folder"), msg)
+                    }
+                    return
+                }
+            }
+            if let mp = matchedProj {
+                let base = mp.local.hasSuffix("/") ? String(mp.local.dropLast()) : mp.local
+                let normFolder = folderPath.hasSuffix("/") ? String(folderPath.dropLast()) : folderPath
+                if normFolder == base && self?.focusExistingSessionTerminal(mp.name, exactOnly: false) == true {
+                    DispatchQueue.main.async {
+                        self?.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.0)
                     }
                     return
                 }
@@ -2306,7 +2275,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                     if busy of t is true then
                         set ttl to ""
                         try
-                            set ttl to (custom title of t) & " " & (name of w)
+                            set ttl to (custom title of t)
+                            if t is selected tab of w then
+                                set ttl to ttl & " " & (name of w)
+                            end if
                         end try
                         if (ttl contains "frontier-shell --login") or ((ttl contains "[VPS") and (ttl contains "login")) then
                             set selected tab of w to t
@@ -2354,10 +2326,129 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
+    func focusExistingSessionTerminal(_ sessionName: String, exactOnly: Bool) -> Bool {
+        guard isValidSessionName(sessionName) else { return false }
+        let running = runningTerminalIds()
+        let modeArg = exactOnly ? "exact" : "prefix"
+        if running.contains("terminal") {
+            let script = """
+            on run argv
+                set sess to item 1 of argv
+                set mode to item 2 of argv
+                set exactTag to "] " & sess
+                set prefTag to "] " & sess & "-"
+                tell application "Terminal"
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            if busy of t is true then
+                                set ttl to ""
+                                try
+                                    set ttl to (custom title of t)
+                                    if t is selected tab of w then
+                                        set ttl to ttl & " " & (name of w)
+                                    end if
+                                end try
+                                if ttl contains "[VPS" then
+                                    set matched to false
+                                    if (ttl ends with exactTag) or (ttl contains (exactTag & " ")) or (ttl contains (exactTag & " —")) then
+                                        set matched to true
+                                    else if mode is "prefix" then
+                                        repeat with d in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"}
+                                            if ttl contains (prefTag & (d as text)) then
+                                                set matched to true
+                                                exit repeat
+                                            end if
+                                        end repeat
+                                    end if
+                                    if matched then
+                                        set selected tab of w to t
+                                        set index of w to 1
+                                        activate
+                                        return "FOUND"
+                                    end if
+                                end if
+                            end if
+                        end repeat
+                    end repeat
+                end tell
+                return ""
+            end run
+            """
+            let (rc, out) = runProcess("/usr/bin/osascript", args: ["-e", script, "--", sessionName, modeArg], timeoutSec: 0.9, mergeStderr: false)
+            if rc == 0 && out == "FOUND" { return true }
+        }
+        if running.contains("iterm") {
+            let script = """
+            on run argv
+                set sess to item 1 of argv
+                set mode to item 2 of argv
+                set exactTag to "] " & sess
+                set prefTag to "] " & sess & "-"
+                tell application "iTerm"
+                    repeat with w in windows
+                        repeat with tb in tabs of w
+                            repeat with s in sessions of tb
+                                set ttl to ""
+                                try
+                                    set ttl to name of s
+                                end try
+                                if ttl contains "[VPS" then
+                                    set matched to false
+                                    if (ttl ends with exactTag) or (ttl contains (exactTag & " ")) or (ttl contains (exactTag & " —")) then
+                                        set matched to true
+                                    else if mode is "prefix" then
+                                        repeat with d in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"}
+                                            if ttl contains (prefTag & (d as text)) then
+                                                set matched to true
+                                                exit repeat
+                                            end if
+                                        end repeat
+                                    end if
+                                    if matched then
+                                        select tb
+                                        select w
+                                        activate
+                                        return "FOUND"
+                                    end if
+                                end if
+                            end repeat
+                        end repeat
+                    end repeat
+                end tell
+                return ""
+            end run
+            """
+            let (rc, out) = runProcess("/usr/bin/osascript", args: ["-e", script, "--", sessionName, modeArg], timeoutSec: 0.9, mergeStderr: false)
+            if rc == 0 && out == "FOUND" { return true }
+        }
+        return false
+    }
+
+    @objc func openProjectInClaude(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        let folderPath = pair[0]
+        let projName = pair[1]
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if self?.focusExistingSessionTerminal(projName, exactOnly: false) == true {
+                return
+            }
+            let cmd = "cd \(shellQuote(folderPath)) && { clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))); }"
+            if !openCommandInTerminal(cmd) {
+                self?.showNativeErrorAlert(
+                    tr("Не удалось открыть терминал", "Could Not Open Terminal"),
+                    tr("Перейдите в папку в терминале и выполните: claude", "Open the folder in Terminal and run: claude")
+                )
+            }
+        }
+    }
+
     @objc func openTmuxSession(_ sender: NSMenuItem) {
         guard let sessionName = sender.representedObject as? String, isValidSessionName(sessionName) else { return }
         let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) -- \(shellQuote(sessionName))"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if self?.focusExistingSessionTerminal(sessionName, exactOnly: true) == true {
+                return
+            }
             if !openCommandInTerminal(cmd) {
                 self?.showNativeErrorAlert(tr("Не удалось открыть окно", "Could Not Open Window"), sessionName)
             }

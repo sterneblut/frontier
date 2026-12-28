@@ -127,7 +127,6 @@ if (( NO_SHELL_RC == 0 )); then
 fi
 
 DOMAIN="gui/$(id -u)"
-launchctl bootout "$DOMAIN/com.frontier.menubar" 2>/dev/null || true
 "$INSTALL_ROOT/mac/app/build-apps.sh"
 if [[ -w /Applications && -x /Applications/Frontier.app/Contents/MacOS/Frontier ]]; then
   APP_BIN="/Applications/Frontier.app/Contents/MacOS/Frontier"
@@ -336,9 +335,23 @@ SOCKS_PORT="${CC_AUTH_SOCKS_PORT:-10880}"
 UPSTREAM_SOCKS_PORT="${CC_UPSTREAM_SOCKS_PORT:-$((SOCKS_PORT + 1))}"
 LAUNCH_PATH="${HOME}/.frontier/bin:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
+write_plist_if_changed() {
+  local dest="$1" tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/frontier-plist.XXXXXX")"
+  cat > "$tmp"
+  if [[ -f "$dest" ]] && cmp -s "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  install -m 644 "$tmp" "$dest"
+  rm -f "$tmp"
+  return 0
+}
+
 # 5. LaunchAgent 1: Push-only client bridge daemon
 BRIDGE_PLIST="$HOME/Library/LaunchAgents/com.frontier.mac-bridge.plist"
-cat > "$BRIDGE_PLIST" <<PLIST
+BRIDGE_CHANGED=0
+if write_plist_if_changed "$BRIDGE_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -357,10 +370,14 @@ cat > "$BRIDGE_PLIST" <<PLIST
   <key>StandardErrorPath</key><string>${HOME}/.frontier/mac-bridge.err.log</string>
 </dict></plist>
 PLIST
+then
+  BRIDGE_CHANGED=1
+fi
 
 # 5b. LaunchAgent 1b: Filtered local Computer Use MCP bridge (`~/.frontier/cua-mcp.sock`)
 CUA_BRIDGE_PLIST="$HOME/Library/LaunchAgents/com.frontier.cua-bridge.plist"
-cat > "$CUA_BRIDGE_PLIST" <<PLIST
+CUA_CHANGED=0
+if write_plist_if_changed "$CUA_BRIDGE_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -380,10 +397,14 @@ cat > "$CUA_BRIDGE_PLIST" <<PLIST
   <key>StandardErrorPath</key><string>${HOME}/.frontier/cua-bridge.err.log</string>
 </dict></plist>
 PLIST
+then
+  CUA_CHANGED=1
+fi
 
 # 6. LaunchAgent 2: Direct-SSH reverse bridges (mac-bridge + cua-mcp) + upstream SOCKS5 (supervised by mac-bridge on :10880)
 LINK_PLIST="$HOME/Library/LaunchAgents/com.frontier.vps-link.plist"
-cat > "$LINK_PLIST" <<PLIST
+LINK_CHANGED=0
+if write_plist_if_changed "$LINK_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -415,10 +436,14 @@ cat > "$LINK_PLIST" <<PLIST
   <key>StandardErrorPath</key><string>${HOME}/.frontier/vps-link.err.log</string>
 </dict></plist>
 PLIST
+then
+  LINK_CHANGED=1
+fi
 
 # 7. LaunchAgent 3: Status probe & automatic localhost port forwarder
 PORT_PLIST="$HOME/Library/LaunchAgents/com.frontier.port-watcher.plist"
-cat > "$PORT_PLIST" <<PLIST
+PORT_CHANGED=0
+if write_plist_if_changed "$PORT_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -438,10 +463,14 @@ cat > "$PORT_PLIST" <<PLIST
   <key>StandardErrorPath</key><string>${HOME}/.frontier/port-watcher.err.log</string>
 </dict></plist>
 PLIST
+then
+  PORT_CHANGED=1
+fi
 
 # 8. LaunchAgent 4: Menu Bar App (Frontier.app, LSUIElement=true)
 MENU_PLIST="$HOME/Library/LaunchAgents/com.frontier.menubar.plist"
-cat > "$MENU_PLIST" <<PLIST
+MENU_CHANGED=0
+if write_plist_if_changed "$MENU_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -460,9 +489,19 @@ cat > "$MENU_PLIST" <<PLIST
   <key>StandardErrorPath</key><string>${HOME}/.frontier/menubar.err.log</string>
 </dict></plist>
 PLIST
+then
+  MENU_CHANGED=1
+fi
 
+# Prefer `launchctl kickstart -k` when the plist is unchanged and already loaded so macOS
+# backgroundtaskmanagementd never pops a duplicate "Background Items Added" banner on updates.
 rebootstrap_agent() {
-  local dom="$1" label="$2" plist="$3" i=0
+  local dom="$1" label="$2" plist="$3" changed="${4:-1}" i=0
+  if (( changed == 0 )) && launchctl print "${dom}/${label}" >/dev/null 2>&1; then
+    if launchctl kickstart -k "${dom}/${label}" 2>/dev/null; then
+      return 0
+    fi
+  fi
   launchctl bootout "${dom}/${label}" 2>/dev/null || true
   while (( i < 15 )); do
     launchctl print "${dom}/${label}" >/dev/null 2>&1 || break
@@ -478,33 +517,38 @@ rebootstrap_agent() {
   launchctl bootstrap "$dom" "$plist"
 }
 
-rebootstrap_agent "$DOMAIN" "com.frontier.mac-bridge" "$BRIDGE_PLIST"
-rebootstrap_agent "$DOMAIN" "com.frontier.cua-bridge" "$CUA_BRIDGE_PLIST"
+rebootstrap_agent "$DOMAIN" "com.frontier.mac-bridge" "$BRIDGE_PLIST" "$BRIDGE_CHANGED"
+rebootstrap_agent "$DOMAIN" "com.frontier.cua-bridge" "$CUA_BRIDGE_PLIST" "$CUA_CHANGED"
 
 VPS_REACHABLE=0
 if ssh -o BatchMode=yes -o ConnectTimeout=10 frontier-vps true 2>/dev/null; then
   VPS_REACHABLE=1
-  launchctl bootout "$DOMAIN/com.frontier.vps-link" 2>/dev/null || true
-  for _sp in "${SOCKS_PORT}" "${UPSTREAM_SOCKS_PORT}"; do
-    while IFS= read -r stale_pid; do
-      if [[ -n "$stale_pid" ]] && ps -p "$stale_pid" -o command= 2>/dev/null | grep -Eq "ssh.*(frontier-vps|${_sp})"; then
-        kill "$stale_pid" 2>/dev/null || true
-      fi
-    done < <(lsof -tiTCP:"${_sp}" -sTCP:LISTEN 2>/dev/null || true)
-  done
-  sleep 1
-  : > "$HOME/.frontier/vps-link.err.log"
-  rebootstrap_agent "$DOMAIN" "com.frontier.vps-link" "$LINK_PLIST"
+  if (( LINK_CHANGED == 1 )) || ! launchctl print "$DOMAIN/com.frontier.vps-link" >/dev/null 2>&1; then
+    launchctl bootout "$DOMAIN/com.frontier.vps-link" 2>/dev/null || true
+    for _sp in "${SOCKS_PORT}" "${UPSTREAM_SOCKS_PORT}"; do
+      while IFS= read -r stale_pid; do
+        if [[ -n "$stale_pid" ]] && ps -p "$stale_pid" -o command= 2>/dev/null | grep -Eq "ssh.*(frontier-vps|${_sp})"; then
+          kill "$stale_pid" 2>/dev/null || true
+        fi
+      done < <(lsof -tiTCP:"${_sp}" -sTCP:LISTEN 2>/dev/null || true)
+    done
+    sleep 1
+    : > "$HOME/.frontier/vps-link.err.log"
+    rebootstrap_agent "$DOMAIN" "com.frontier.vps-link" "$LINK_PLIST" 1
+  else
+    : > "$HOME/.frontier/vps-link.err.log"
+    rebootstrap_agent "$DOMAIN" "com.frontier.vps-link" "$LINK_PLIST" 0
+  fi
   sleep 2
   ssh -o BatchMode=yes frontier-vps true >/dev/null 2>&1 || true
 
-  rebootstrap_agent "$DOMAIN" "com.frontier.port-watcher" "$PORT_PLIST"
+  rebootstrap_agent "$DOMAIN" "com.frontier.port-watcher" "$PORT_PLIST" "$PORT_CHANGED"
   sleep 1
 else
   echo "WARNING: frontier-vps (${VPS_IP}) is currently unreachable over SSH; run 'frontier on' once the server is online." >&2
 fi
 
-rebootstrap_agent "$DOMAIN" "com.frontier.menubar" "$MENU_PLIST"
+rebootstrap_agent "$DOMAIN" "com.frontier.menubar" "$MENU_PLIST" "$MENU_CHANGED"
 
 # 9. Configure VS Code and Cursor Remote-SSH + pin anthropic.claude-code strictly to remote workspace (string-aware JSONC)
 for editor_dir in "$HOME/Library/Application Support/Code/User" "$HOME/Library/Application Support/Cursor/User"; do
