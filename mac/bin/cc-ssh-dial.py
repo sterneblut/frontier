@@ -21,6 +21,7 @@ import os
 import re
 import select
 import selectors
+import signal
 import socket
 import stat
 import struct
@@ -912,12 +913,21 @@ def self_test() -> int:
     assert pump_src.count("(errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK)") >= 4, "pump() must retry EINTR/EAGAIN on all 4 I/O paths"
     assert "cur_events" in pump_src and "sel.modify(" in pump_src, "pump() must cache selector masks and use sel.modify()"
 
+    # 8. Verify SIGHUP is ignored so ControlPersist masters never lose ProxyCommand on tab close
+    if hasattr(signal, "SIGHUP"):
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN, "cc-ssh-dial must ignore SIGHUP"
+        os.kill(os.getpid(), signal.SIGHUP)
+
     print("CC_SSH_DIAL_SELF_TEST_OK")
     return 0
 
 
 def main() -> int:
-    # Keep Python's default SIG_IGN for SIGPIPE so broken pipes raise BrokenPipeError cleanly
+    # Keep Python's default SIG_IGN for SIGPIPE so broken pipes raise BrokenPipeError cleanly.
+    # Also ignore SIGHUP so OpenSSH ControlPersist masters never lose their ProxyCommand pipe
+    # when the originating terminal tab closes; lifecycle stays bound strictly to ssh stdin/stdout EOF.
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         assert parse_darwin_vpn_utun("0/1 10.64.0.1 UGSc utun7\n") == "utun7"
         assert parse_darwin_vpn_utun("0/1 link#18 UCS utun2\n") == "utun2"

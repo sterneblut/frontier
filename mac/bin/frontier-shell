@@ -2577,11 +2577,12 @@ if [[ -t 0 && -t 1 && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" ]] && resolve_pty_wrap
   PTY_WRAP_ACTIVE=1
 fi
 TTY_SSH_ALIAS="$(resolve_tty_ssh_alias)"
-# Birth ControlPersist cm-tty master OUTSIDE cc-pty-wrap.py's PTY so slave-PTY close never SIGHUPs it
+# Birth ControlPersist cm-tty master OUTSIDE cc-pty-wrap.py's PTY in a detached POSIX session so tab close SIGHUP never kills ProxyCommand
 if [[ "$TTY_SSH_ALIAS" != "$SSH_ALIAS" ]]; then
   if ! ssh -n -O check "$TTY_SSH_ALIAS" </dev/null >/dev/null 2>&1; then
     evict_dead_mux "$TTY_SSH_ALIAS"
-    ssh -n -o BatchMode=yes -o ConnectTimeout=14 "$TTY_SSH_ALIAS" true </dev/null >/dev/null 2>&1 || true
+    python3 -I -c 'import subprocess,sys; subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, timeout=16)' \
+      ssh -n -o BatchMode=yes -o ConnectTimeout=14 "$TTY_SSH_ALIAS" true >/dev/null 2>&1 || true
   fi
 fi
 STAGED_TCP_ENTRY="$(stage_or_load_cached_entry "$REMOTE_ENTRY_HASH" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
