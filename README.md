@@ -23,11 +23,11 @@ Frontier wires the server and your computer together using the official native C
 
 - **One static IP for Anthropic.** Outbound Anthropic traffic leaves strictly from your server's IPv4 address. Before `claude` starts, `cc-hygiene` checks the egress IP, IPv6 lock, DNS, timezone, environment and settings file, and blocks startup if anything drifted.
 - **Isolated sign-in browser.** `frontier login` and `frontier browser` open a separate Chromium profile routed through the server's SSH tunnel. If the tunnel drops, the browser refuses to open. Your everyday browser and VPN stay untouched.
-- **Type `claude` as usual.** `cd` into any folder and run `claude` (or `cc`). Frontier keeps `/usr/bin/cc` untouched, routes both interactive terminals and child scripts/Makefiles to your server, syncs project folders (keeping `.git` and skipping heavy build folders), forwards flags and stdin pipes (`git diff | claude -p "review"`), and heals tunnels automatically after sleep or Wi-Fi switches.
+- **Type `claude` as usual.** Run `claude` (or `cc`). Frontier keeps `/usr/bin/cc` untouched, runs interactive sessions over auto-Mosh UDP with automatic TCP SSH fallback, keeps server workspaces independent of your local folders by default (no background two-way mirroring unless you opt in with `frontier sync add`), forwards flags and stdin pipes (`git diff | claude -p "review"`), and reattaches the exact live session after sleep or Wi-Fi switches.
 - **Desktop control works on Linux.** Frontier connects to your local `cua-driver` in background mode (without stealing your cursor or focus, and blocking `Claude.app`, password managers and local terminals) and keeps a persistent virtual desktop on the server when your laptop is closed.
-- **Clipboard, screenshots, files and dictation.** `Cmd+V` / `Ctrl+V` pastes screenshots on demand in `Terminal.app`, Ghostty, iTerm2, WezTerm, Kitty, Alacritty and Warp. Drag 1–20 files from Finder straight into the terminal to upload and rewrite paths automatically. Server `pbcopy` and `tmux` copy back to your clipboard even in `Terminal.app`. macOS Dictation (`Fn Fn`) works inline, and `frontier dictate` runs offline Whisper.
-- **`open`, `code .` and `localhost` work locally.** `open report.pdf`, `open .`, `code src/app.ts:42` and `cursor .` on the server open locally after flushing sync. Server dev ports appear on `localhost:<port>` automatically, with a QR code for your phone over local Wi-Fi.
-- **Quiet macOS menu bar app.** `Frontier.app` sits as a clean icon showing server location and latency, with `New Terminal`, `Open Folder…`, `claude.ai`, live `localhost:<port>` links when a dev server is running, and `Turn Off` (hold `Option` for IP, folders, sessions, Computer Use and reconnect).
+- **Clipboard, screenshots, files and dictation.** `Cmd+V` / `Ctrl+V` pastes screenshots on demand in `Terminal.app`, Ghostty, iTerm2, WezTerm, Kitty, Alacritty and Warp. Drag 1–20 files or folders from Finder straight into the terminal or onto the menu bar icon to upload one-way and rewrite paths automatically. Server `pbcopy` and `tmux` copy back to your clipboard even in `Terminal.app`. macOS Dictation (`Fn Fn`) works inline, and `frontier dictate` runs offline Whisper.
+- **`open`, `to-mac`, `code .` and `localhost` work locally.** `open report.pdf` previews safe files and URLs locally; `to-mac <file_or_dir>` (or `open -R`) delivers any file or folder of any size straight to `~/Downloads` and reveals it in Finder; `code src/app.ts:42` and `cursor .` open locally over Remote-SSH. Server dev ports appear on `localhost:<port>` automatically, with a QR code for your phone over local Wi-Fi.
+- **Quiet macOS menu bar app.** `Frontier.app` sits as a clean icon showing server location and latency, with `New Terminal`, `claude.ai`, live `localhost:<port>` links when a dev server is running, and `Turn Off` (drop files or folders onto the icon to upload; hold `Option` for IP, sessions, Computer Use and reconnect).
 - **Optional 24/7 Telegram control.** Linux port of [Architect](https://github.com/sternblut/architect) with the bot token isolated under a separate system user behind a local proxy.
 - **Safe updates, rollback and server moves.** `frontier update` deploys CI-verified commits atomically, `frontier rollback` reverts cleanly, and `frontier migrate <new-ip>` backs up transcripts with `age`, signs out on the old host and rebuilds on the new server.
 
@@ -112,14 +112,15 @@ flowchart LR
 | `frontier on` / `off` | Start or stop local services (server sessions keep running) |
 | `frontier login` | Sign in to Claude Code through the isolated server browser |
 | `frontier browser [url]` | Open `claude.ai` or billing through the server IP |
-| `frontier sync add [dir]` | Add a project folder to two-way sync (`list`, `flush`, `rm <name>`) |
-| `frontier status [--json]` | Show latency, egress check, sync, Computer Use, mirrored ports and open windows |
+| `frontier sync add [dir]` | Optional two-way folder sync (`list`, `flush`, `rm <name>`) — off by default |
+| `frontier status [--json]` | Show latency, egress check, Computer Use, mirrored ports and open windows |
 | `frontier cua [status\|on\|off]` | Check, enable or disable Computer Use bridge to this computer's desktop |
 | `frontier quarantine [status\|on\|off]` | Check, pause or restore local browser Claude extensions |
 | `frontier wrap [status\|on\|off]` | Toggle transparent remote `claude` shell integration |
 | `frontier telegram [setup\|status\|pair\|off]` | Set up or manage the optional Telegram Architect bot |
 | `frontier preview <port>` | Share a server dev port on local Wi-Fi with a QR code |
-| `frontier push <file...>` | Upload a file to the server and paste its path into `tmux` |
+| `frontier push [--dest <dir>] <path...>` | Upload files or folders one-way to the server |
+| `frontier pull [-R] <remote> [dest]` | Download any file or folder from the server (`to-mac` works from the server) |
 | `frontier update` / `rollback` | Deploy a CI-verified update or roll back to the previous release |
 | `frontier backup` / `migrate <ip>` | Save an `age`-encrypted backup or move cleanly to a new server |
 

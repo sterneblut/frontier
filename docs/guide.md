@@ -22,20 +22,17 @@ During setup, Frontier:
 - installs server-side browser, document, virtual desktop, data and offline voice tools (`Playwright`, `LibreOffice`, `Typst`, virtual desktop + Linux `cua-driver`, `DuckDB`, `faster-whisper`, `mosh`, `tmux`) — servers with under `3.5 GB` RAM automatically use the lighter `core` profile (skipping Playwright, LibreOffice and Whisper unless `FRONTIER_PROFILE=full` is set);
 - sets up background local services, shell integration (`~/.zshrc` / `~/.bashrc` + `~/.frontier/bin/claude`, leaving `/usr/bin/cc` and `~/.local/bin/claude` untouched), completions and VS Code / Cursor remote pinning (backing up existing editor settings and leaving existing WezTerm/Ghostty configs intact).
 
-## 2. Working across projects
+## 2. Workspaces and file transfer
 
-Just `cd` into any folder and run `claude` (or `cc`):
+Run `claude` (or `cc`) from any terminal:
 
 ```sh
-cd ~/work/my-api
 claude
 ```
 
-All native Claude Code flags and pipes work transparently (`claude -c`, `claude -r`, `claude -w feat`, `claude agents`, `git diff | claude -p "review"`), and if the server is unreachable the wrapper fails closed instead of silently falling back to your local IP (bypass with `FRONTIER_LOCAL=1 claude` or toggle with `frontier wrap off`).
+All native Claude Code flags and pipes work transparently (`claude -c`, `claude -r`, `claude -w feat`, `claude agents`, `git diff | claude -p "review"`), and if the server is unreachable the wrapper fails closed instead of silently falling back to your local IP (bypass with `FRONTIER_LOCAL=1 claude` or toggle with `frontier wrap off`). Interactive sessions use auto-Mosh UDP with automatic TCP SSH fallback and reattach the exact live session on reconnect with zero duplicates. Pass `cc --shell` for a plain server bash shell instead of launching `claude` directly.
 
-If the folder is not synced yet, Frontier syncs project folders (those with markers like `.git` or `package.json`, as well as dedicated workspace subdirectories such as `~/Desktop/<project>` or `~/work/<project>`) automatically, or asks once for other folders (including `~/Documents` and `~/Downloads`), starts two-way Mutagen sync, mirrors the path on the server and opens Claude Code straight inside that directory. You can also pick any folder from **Open Folder…** in `Frontier.app`, drop a folder onto the menu bar icon, or run `frontier sync add .`. Pass `cc --shell` for a plain server bash shell instead of launching `claude` directly.
-
-Mutagen keeps `.git` synced (skipping only transient lockfiles and local `fsmonitor` sockets) so `git status`, `git diff`, `git commit` and `claude --worktree` work natively on the server, while excluding heavy cross-OS build directories (`node_modules`, `target`, `.next`, `.build`, `.venv`, `__pycache__`, etc.). Add extra per-project exclusions in `.frontierignore`. For GitHub SSH auth on the server, `frontier ssh-key` copies `/home/claude/.ssh/id_ed25519_github.pub` to your clipboard.
+By default, server workspaces under `/home/claude` are **independent** of local folders on your computer — background two-way mirroring is off (`FRONTIER_AUTO_SYNC=0`), so moving, reorganizing or deleting files on the server (or working across multiple concurrent sessions) never modifies or deletes files on your laptop. If you happen to run `claude` from a local folder whose name matches an existing `/home/claude/projects/<name>` directory, Frontier lands directly in that server directory. When you explicitly want live two-way folder mirroring for a single project, opt in with `frontier sync add .` (Mutagen keeps `.git` synced while skipping heavy build folders; add exclusions in `.frontierignore`). For GitHub SSH auth on the server, `frontier ssh-key` copies `/home/claude/.ssh/id_ed25519_github.pub` to your clipboard.
 
 ## 3. Computer Use, clipboard, screenshots, local files, editors and ports
 
@@ -44,12 +41,11 @@ Mutagen keeps `.git` synced (skipping only transient lockfiles and local `fsmoni
   - A second always-on server desktop target stays available 24/7 for unattended browser and document QA even with the laptop lid closed.
 - **Text:** `Cmd+C` / `Cmd+V` work both ways. Server `pbcopy` and `tmux` mouse selection push UTF-8 back to your computer automatically, so copying works even in Apple `Terminal.app`. For a newline, use `Shift+Enter` in Ghostty/WezTerm (`Ctrl+J` in `Terminal.app`).
 - **Screenshots:** take a screenshot and press `Cmd+V` or `Ctrl+V` directly in `Terminal.app`, Ghostty, iTerm2, WezTerm, Kitty, Alacritty or Warp (or run `frontier paste` from any shell). Uploads happen strictly on demand — never touching text or password managers, and clearing automatically on the server shortly after pasting.
-- **Local files:** three ways, without manual `scp`:
-  1. Drag 1–20 files from Finder straight into your terminal — Frontier uploads them into `~/.frontier/inbox/` (auto-cleaned after 14 days) and rewrites the paths automatically (dotfiles, symlinks and secret folders like `~/.ssh` are refused).
-  2. Copy files in Finder (`Cmd+C`) and press `Ctrl+V` in your terminal, or drop files/folders onto the `Frontier.app` menu bar icon.
-  3. Run `frontier push <file>`.
+- **One-way file & folder transfer (no size cap):**
+  1. **Computer → Server:** drag 1–20 files *or folders* from Finder straight into your terminal or onto the `Frontier.app` menu bar icon — Frontier uploads them one-way to `~/.frontier/inbox/` (auto-cleaned after 14 days; dotfiles, symlinks and secret folders like `~/.ssh` are refused) and rewrites the paths automatically; or copy in Finder (`Cmd+C`) + `Ctrl+V`; or run `frontier push [--dest <remote_dir>] <file_or_dir...>`.
+  2. **Server → Computer:** run `open <file_or_url>` to preview safe documents, images, audio or URLs locally; run `to-mac <file_or_dir>` (or `open -R <file_or_dir>`) to deliver any file or folder of any size straight to `~/Downloads` (with exec bits stripped and macOS quarantine applied) and reveal it in Finder; or pull from your computer via `frontier pull [-R] <remote_path> [local_dest]`.
 - **Dictation:** standard macOS Dictation (`Fn Fn`) works directly inside any terminal. For offline local `mlx-whisper` (Apple Silicon) or server Whisper from the CLI, run `frontier dictate [--lang ru|en]`.
-- **Opening files, editors and ports:** on the server, `open report.pdf` and `open .` open synced files and folders locally (flushing sync first so edits never land in a temp copy), and `code .`, `code src/app.ts:42`, `code -d old.ts new.ts` or `cursor .` opens local VS Code or Cursor over Remote-SSH at that exact file, line or diff (delegating directly to VS Code's own `remote-cli` inside Remote-SSH terminals so `code --wait` works with Git). User dev servers appear on `localhost:<port>` automatically while internal Claude/IDE sockets are filtered out.
+- **Editors and ports:** on the server, `code .`, `code src/app.ts:42`, `code -d old.ts new.ts` or `cursor .` opens local VS Code or Cursor over Remote-SSH at that exact file, line or diff (delegating directly to VS Code's own `remote-cli` inside Remote-SSH terminals so `code --wait` works with Git). User dev servers appear on `localhost:<port>` automatically while internal Claude/IDE sockets are filtered out.
 - **Phone preview:** click **localhost:3000 → Phone QR Code…** in `Frontier.app` for a QR window (closes its LAN tunnel when dismissed), or run `frontier preview 3000` in a terminal. Traffic stays on your local Wi-Fi; your phone never contacts Anthropic.
 
 ## 4. Keeping one static IP and signing in

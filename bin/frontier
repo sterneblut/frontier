@@ -1247,6 +1247,9 @@ case "$cmd" in
       for s in $(mutagen sync list 2>/dev/null | awk '/^Name: frontier-/{print $2}'); do
         mutagen sync pause "$s" >/dev/null 2>&1 || true
       done
+      if _mut_list="$(mutagen sync list 2>/dev/null)" && ! grep -q '^Identifier:' <<< "$_mut_list"; then
+        mutagen daemon stop >/dev/null 2>&1 || true
+      fi
     fi
     ssh -O exit frontier-vps 2>/dev/null || true
     if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -1777,6 +1780,9 @@ PY
       for s in $(mutagen sync list 2>/dev/null | awk '/^Name: frontier-/{print $2}'); do
         mutagen sync terminate "$s" 2>/dev/null || true
       done
+      if _mut_list="$(mutagen sync list 2>/dev/null)" && ! grep -q '^Identifier:' <<< "$_mut_list"; then
+        mutagen daemon stop >/dev/null 2>&1 || true
+      fi
     fi
     if [[ -L "$HOME/.local/bin/cc" ]]; then
       cc_target="$(readlink "$HOME/.local/bin/cc" 2>/dev/null || true)"

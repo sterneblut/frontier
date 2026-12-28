@@ -1,17 +1,17 @@
 # Frontier — daily guide
 
-## 1. Open Claude Code, windows, folders and editors
-- **Start working:** `cd` into any folder and run `claude` (or `cc`). Project folders (`.git`, `package.json`, etc.) and workspace subdirectories sync automatically; `/usr/bin/cc` and `~/.local/bin/claude` stay untouched (`FRONTIER_LOCAL=1 claude` runs locally). Use `cc --shell` for bash or `cc --mosh` on flaky Wi-Fi; reconnects reattach the exact same live session.
-- **Menu bar (macOS):** `Frontier.app` shows server location and latency with **New Terminal**, **Open Folder…**, **claude.ai**, live `localhost:<port>` QR links when running, and **Turn Off** — hold `Option` for IP, folders, sessions, Computer Use and reconnect.
+## 1. Open Claude Code, workspaces and editors
+- **Start working:** run `claude` (or `cc`). Server workspaces under `/home/claude` stay independent of your local folders by default (no background two-way folder mirroring, so server cleanups never touch local files; opt-in sync: `frontier sync add`). Auto-Mosh keeps sessions alive across sleep and Wi-Fi switches with automatic TCP SSH fallback; `/usr/bin/cc` and `~/.local/bin/claude` stay untouched (`FRONTIER_LOCAL=1 claude` runs locally). Use `cc --shell` for bash.
+- **Menu bar (macOS):** `Frontier.app` shows server location and latency with **New Terminal**, **claude.ai**, live `localhost:<port>` QR links when running, and **Turn Off** — drop files or folders onto the icon to upload; hold `Option` for IP, sessions, Computer Use and reconnect.
 - **VS Code & Cursor:** run `code .` or `cursor src/app.ts:42` on the server to open your local editor over Remote-SSH at that exact file and line (`anthropic.claude-code` stays pinned to the server).
 - **Pause / resume:** `frontier off` stops local services and tunnels while server sessions keep running; `frontier on` brings them back.
 
-## 2. Computer Use, clipboard, screenshots, local files and ports
+## 2. Computer Use, clipboard, screenshots, files and ports
 - **Computer Use:** works in the background with your local `cua-driver` (zero cursor/focus theft; blocks `Claude.app` / `claude.ai`, Keychain/password managers and terminals; toggle via `frontier cua on|off`) and keeps a persistent virtual desktop on the server when your laptop is closed.
 - **Text & dictation:** `Cmd+C` / `Cmd+V` work both ways (server `pbcopy` and `tmux` copy work even in `Terminal.app`). Newline: `Shift+Enter` in Ghostty/WezTerm (`Ctrl+J` in `Terminal.app`). Use standard macOS Dictation (`Fn Fn`) directly in any terminal, or run `frontier dictate` for offline local `mlx-whisper` / server Whisper.
 - **Screenshots:** press `Cmd+V` or `Ctrl+V` directly in `Terminal.app`, Ghostty, iTerm2, WezTerm, Kitty, Alacritty or Warp (or `frontier paste`). Uploads run strictly on demand — never touching text or password managers.
-- **Local files:** drag 1–20 files from Finder straight into the terminal (paths rewrite automatically; dotfiles/secrets refused), copy in Finder + `Ctrl+V`, drop on the menu bar icon, or run `frontier push <file>`.
-- **`open` & `localhost`:** `open report.pdf` and `open .` run locally (flushing sync first; executables, `.html` and `.svg` refused). Real user dev ports appear on `localhost:<port>` (internal Claude/IDE sockets filtered out); share on phone via **localhost:3000 → Phone QR Code…** or `frontier preview 3000`.
+- **Send to server:** drag 1–20 files or folders from Finder straight into the terminal or onto the menu bar icon (uploaded one-way to `~/.frontier/inbox/`; dotfiles/secrets refused), copy in Finder + `Ctrl+V`, or run `frontier push [--dest <dir>] <path...>`.
+- **Open, download & `localhost`:** on the server, `open report.pdf` previews safe documents, images or URLs locally (executables, `.html` and `.svg` refused); `to-mac <file_or_dir>` (or `open -R`) saves any file or folder of any size straight into `~/Downloads` and reveals it in Finder. From your computer: `frontier pull [-R] <remote> [dest]`. User dev ports appear on `localhost:<port>` (internal Claude/IDE sockets filtered out); share on phone via **localhost:3000 → Phone QR Code…** or `frontier preview 3000`.
 
 ## 3. Keeping one static IPv4 for Anthropic
 - **One egress IP:** the server drops all IPv6 traffic, enforces DNS-over-TLS and blocks cloud metadata for non-root users. Mandatory hooks and settings are root-locked, and startup is blocked automatically if IP, DNS, timezone, environment or settings drift.

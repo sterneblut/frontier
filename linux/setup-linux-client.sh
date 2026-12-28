@@ -251,6 +251,24 @@ Host frontier-vps
     TCPKeepAlive yes
     IPQoS ef
 
+Host frontier-vps-tty
+    HostName {ip}
+    User claude
+    IdentityFile "{key}"
+    IdentitiesOnly yes
+    UserKnownHostsFile "{kh}"
+    StrictHostKeyChecking yes
+    ForwardAgent no
+    AddressFamily inet
+    SetEnv LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+    ControlMaster no
+    ControlPath none
+    ConnectTimeout 14
+    ServerAliveInterval 5
+    ServerAliveCountMax 2
+    TCPKeepAlive yes
+    IPQoS ef
+
 Host frontier-vps-sync
     HostName {ip}
     User claude

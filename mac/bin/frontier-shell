@@ -424,12 +424,67 @@ run_interactive_cmd_timeout() {
 run_interactive_mosh() {
   local timeout_s="$1" mosh_ip="$2" mosh_port="$3" mosh_term="$4"
   local pty_wrap=""
-  local stall_s="${FRONTIER_MOSH_STALL_SEC:-6.5}"
+  local stall_s="${FRONTIER_MOSH_STALL_SEC:-10.5}"
   if [[ -t 0 && -t 1 && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" ]] && pty_wrap="$(resolve_pty_wrapper)"; then
     python3 "$pty_wrap" --connect-timeout "$timeout_s" --mosh-stall-timeout "$stall_s" --mosh-udp "${mosh_ip}:${mosh_port}" -- env TERM="$mosh_term" mosh-client
   else
     env TERM="$mosh_term" mosh-client "$mosh_ip" "$mosh_port"
   fi
+}
+
+resolve_tty_ssh_alias() {
+  if [[ "$SSH_ALIAS" == "frontier-vps" ]]; then
+    local base_host tty_host
+    base_host=$(ssh -G "$SSH_ALIAS" 2>/dev/null | awk '$1=="hostname"{print $2; exit}' || true)
+    tty_host=$(ssh -G "frontier-vps-tty" 2>/dev/null | awk '$1=="hostname"{print $2; exit}' || true)
+    if [[ -n "$base_host" && "$tty_host" == "$base_host" ]]; then
+      printf 'frontier-vps-tty\n'
+      return 0
+    fi
+  fi
+  printf '%s\n' "$SSH_ALIAS"
+}
+
+stage_remote_entry() {
+  local tok="$1" body="$2"
+  [[ "$tok" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+  local stage_script='
+set -euo pipefail
+TOK="$1"
+RDIR="/run/user/$(id -u)"
+if [ ! -d "$RDIR" ] || [ ! -O "$RDIR" ] || [ -L "$RDIR" ]; then
+  RDIR="/tmp/frontier-u$(id -u)"
+  if [ -L "$RDIR" ] || { [ -e "$RDIR" ] && [ ! -O "$RDIR" ]; }; then
+    RDIR="$HOME/.frontier/run"
+  fi
+fi
+mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
+ENTRY="$RDIR/frontier-entry-${TOK}.sh"
+umask 077
+{
+  printf "#!/usr/bin/env bash\n"
+  printf "unset LD_PRELOAD FRONTIER_BOOT_HYGIENE_OK\n"
+  cat
+} > "$ENTRY"
+chmod 700 "$ENTRY"
+printf "%s\n" "$ENTRY"
+'
+  local stage_q out="" rc=0
+  stage_q=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$stage_script")
+  set +e
+  out=$(printf '%s\n' "$body" | ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" "bash -c ${stage_q} _ '${tok}'" 2>/dev/null)
+  rc=$?
+  if (( rc == 255 )); then
+    evict_dead_mux
+    out=$(printf '%s\n' "$body" | ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" "bash -c ${stage_q} _ '${tok}'" 2>/dev/null)
+    rc=$?
+  fi
+  set -e
+  if (( rc == 0 )) && [[ "$out" =~ ^/[A-Za-z0-9_./-]+/frontier-entry-[A-Za-z0-9_-]+\.sh$ ]] && [[ "$out" != *"/.."* && "$out" != *"../"* ]]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  return 1
 }
 
 evict_dead_mux() {
@@ -739,7 +794,7 @@ env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOS
             if [[ "$m_spid" =~ ^[0-9]+$ ]]; then
               ACTIVE_MOSH_SPID=""
               if ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$SSH_ALIAS" \
-                "if [ -r \"/proc/${m_spid}/comm\" ] && [ \"\$(cat \"/proc/${m_spid}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill '${m_spid}' 2>/dev/null || true; fi" >/dev/null 2>&1; then
+                "if [ -r \"/proc/${m_spid}/comm\" ] && [ \"\$(cat \"/proc/${m_spid}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill -15 '${m_spid}' 2>/dev/null || true; sleep 0.12; if [ -r \"/proc/${m_spid}/comm\" ] && [ \"\$(cat \"/proc/${m_spid}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill -9 '${m_spid}' 2>/dev/null || true; fi; fi" >/dev/null 2>&1; then
                 rm -f "$CLIENT_MOSH_TOMBSTONE" 2>/dev/null || true
               fi
             fi
@@ -750,7 +805,7 @@ env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOS
             if [[ "$m_spid" =~ ^[0-9]+$ ]]; then
               ACTIVE_MOSH_SPID=""
               if ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$SSH_ALIAS" \
-                "if [ -r \"/proc/${m_spid}/comm\" ] && [ \"\$(cat \"/proc/${m_spid}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill '${m_spid}' 2>/dev/null || true; fi" >/dev/null 2>&1; then
+                "if [ -r \"/proc/${m_spid}/comm\" ] && [ \"\$(cat \"/proc/${m_spid}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill -15 '${m_spid}' 2>/dev/null || true; sleep 0.12; if [ -r \"/proc/${m_spid}/comm\" ] && [ \"\$(cat \"/proc/${m_spid}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill -9 '${m_spid}' 2>/dev/null || true; fi; fi" >/dev/null 2>&1; then
                 rm -f "$CLIENT_MOSH_TOMBSTONE" 2>/dev/null || true
               fi
             fi
@@ -761,11 +816,20 @@ env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOS
   fi
 
   if (( mosh_done == 0 )); then
-    local l_backoff=1 l_attempts=0 l_rc=0
+    local l_backoff=1 l_attempts=0 l_rc=0 l_tty_alias l_tok l_staged=""
+    l_tty_alias="$(resolve_tty_ssh_alias)"
+    l_tok="$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+    l_staged="$(stage_remote_entry "login-${l_tok}" "$remote_login_cmd" 2>/dev/null || true)"
     while (( l_attempts < 8 )); do
       l_attempts=$((l_attempts + 1))
       set +e
-      env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "$remote_login_cmd"
+      if [[ -n "$l_staged" && "$l_tty_alias" != "$SSH_ALIAS" ]]; then
+        env TERM="$REMOTE_TERM" ssh -t "$l_tty_alias" "bash ${l_staged}"
+      elif [[ -n "$l_staged" ]]; then
+        env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "bash ${l_staged}"
+      else
+        env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "$remote_login_cmd"
+      fi
       l_rc=$?
       set -e
       if (( l_rc != 255 )); then
@@ -779,7 +843,11 @@ env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOS
       fi
       sleep "$l_backoff"
       (( l_backoff < 4 )) && l_backoff=$((l_backoff + 1))
+      l_staged="$(stage_remote_entry "login-${l_tok}" "$remote_login_cmd" 2>/dev/null || true)"
     done
+    if [[ -n "$l_staged" ]]; then
+      ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$SSH_ALIAS" "rm -f -- '${l_staged}'" >/dev/null 2>&1 || true
+    fi
   fi
 
   if [[ -t 1 ]]; then
@@ -1489,7 +1557,7 @@ cleanup_client_session() {
     local _tomb="${CLIENT_MOSH_TOMBSTONE:-}"
     ACTIVE_MOSH_SPID=""
     (if ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$SSH_ALIAS" \
-      "if [ -r \"/proc/${_spid}/comm\" ] && [ \"\$(cat \"/proc/${_spid}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill '${_spid}' 2>/dev/null || true; fi" </dev/null >/dev/null 2>&1; then
+      "if [ -r \"/proc/${_spid}/comm\" ] && [ \"\$(cat \"/proc/${_spid}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill -15 '${_spid}' 2>/dev/null || true; sleep 0.12; if [ -r \"/proc/${_spid}/comm\" ] && [ \"\$(cat \"/proc/${_spid}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill -9 '${_spid}' 2>/dev/null || true; fi; fi" </dev/null >/dev/null 2>&1; then
         [[ -n "$_tomb" ]] && rm -f "$_tomb" 2>/dev/null || true
       fi) &
   elif [[ -n "${CLIENT_MOSH_TOMBSTONE:-}" ]]; then
@@ -1594,13 +1662,17 @@ if cid:
         cid_files_to_unlink.append(cf)
 
 killed = []
+reaped_recent = False
 for spid in sorted(to_kill):
     pdir = f"/proc/{spid}"
     try:
-        if os.stat(pdir).st_uid != uid:
+        st_p = os.stat(pdir)
+        if st_p.st_uid != uid:
             continue
         comm = open(f"{pdir}/comm", encoding="utf-8", errors="ignore").read().strip()
         if comm == "mosh-server":
+            if (now - st_p.st_mtime) < 6.0:
+                reaped_recent = True
             os.kill(spid, 15)
             killed.append(spid)
     except OSError:
@@ -1613,11 +1685,42 @@ for cf in cid_files_to_unlink:
         pass
 
 if killed:
-    deadline = time.monotonic() + 0.35
+    # Unconnected mosh-server exits on SIGTERM in ~60ms, but a previously-connected mosh-server
+    # whose client died via SIGKILL waits ~1.7s for SSP shutdown ACK. Escalate SIGTERM -> SIGKILL
+    # after 100ms so <0.2s crash-reopens see tmux session_attached=0 and create zero duplicates.
+    deadline = time.monotonic() + 0.10
     while time.monotonic() < deadline:
         if not any(os.path.exists(f"/proc/{p}") for p in killed):
             break
         time.sleep(0.02)
+    still_alive = []
+    for spid in killed:
+        pdir = f"/proc/{spid}"
+        try:
+            if os.stat(pdir).st_uid != uid:
+                continue
+            comm = open(f"{pdir}/comm", encoding="utf-8", errors="ignore").read().strip()
+            if comm == "mosh-server":
+                os.kill(spid, 9)
+                still_alive.append(spid)
+        except OSError:
+            pass
+    if still_alive:
+        kill_dl = time.monotonic() + 0.25
+        while time.monotonic() < kill_dl:
+            if not any(os.path.exists(f"/proc/{p}") for p in still_alive):
+                break
+            time.sleep(0.02)
+    # Only clear stale claim markers when a <6s-old mosh-server just crashed (older crashed tabs'
+    # claims already expired past picker_py's 4.0s window, so live parallel tabs stay protected)
+    if reaped_recent:
+        claim_cutoff = time.time() - 0.25
+        for clf in glob.glob(os.path.join(rdir, "frontier-claim-*")):
+            try:
+                if os.path.getmtime(clf) < claim_cutoff:
+                    os.unlink(clf)
+            except OSError:
+                pass
     time.sleep(0.05)
 '''.strip()
 picker_py = r'''
@@ -1712,7 +1815,7 @@ if [ -f "$TAB_FILE" ]; then
   rm -f "$TAB_FILE" 2>/dev/null || true
   exit "${{_erc:-0}}"
 fi
-{f'if [ -x /usr/local/bin/cc-hygiene ]; then /usr/local/bin/cc-hygiene preflight || {{ _hrc=$?; rm -f "$TAB_FILE" 2>/dev/null || true; exit "$_hrc"; }}; fi' if tmux_inner else ''}
+{f'if [ "${{FRONTIER_BOOT_HYGIENE_OK:-0}}" != "1" ] && [ -x /usr/local/bin/cc-hygiene ]; then /usr/local/bin/cc-hygiene preflight || {{ _hrc=$?; rm -f "$TAB_FILE" 2>/dev/null || true; exit "$_hrc"; }}; fi; unset FRONTIER_BOOT_HYGIENE_OK' if tmux_inner else 'unset FRONTIER_BOOT_HYGIENE_OK'}
 TARGET_DIR="$( {{ {cd_cmd} && pwd -P; }} 2>/dev/null || echo /home/claude )"
 TGT="$(
   exec 9>"$LOCK_FILE"
@@ -1783,8 +1886,10 @@ set -euo pipefail
 TOK="$1"
 DO_HYG="$2"
 CID="${3:-}"
+HYG_DONE=0
 if [ "$DO_HYG" = "1" ] && [ -x /usr/local/bin/cc-hygiene ]; then
   /usr/local/bin/cc-hygiene preflight
+  HYG_DONE=1
 fi
 command -v mosh-server >/dev/null 2>&1 || exit 127
 RDIR="/run/user/$(id -u)"
@@ -1796,6 +1901,7 @@ umask 077
 {
   printf "#!/usr/bin/env bash\n"
   printf "unset LD_PRELOAD\n"
+  [ "$HYG_DONE" = "1" ] && printf "export FRONTIER_BOOT_HYGIENE_OK=1\n"
   printf "rm -f -- \"\$0\" 2>/dev/null || true\n"
   cat
 } > "$ENTRY"
@@ -1890,7 +1996,7 @@ printf "%s\n" "$OUT"
         if [[ "$MOSH_SPID" =~ ^[0-9]+$ ]]; then
           ACTIVE_MOSH_SPID=""
           if ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$SSH_ALIAS" \
-            "if [ -r \"/proc/${MOSH_SPID}/comm\" ] && [ \"\$(cat \"/proc/${MOSH_SPID}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill '${MOSH_SPID}' 2>/dev/null || true; fi" >/dev/null 2>&1; then
+            "if [ -r \"/proc/${MOSH_SPID}/comm\" ] && [ \"\$(cat \"/proc/${MOSH_SPID}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill -15 '${MOSH_SPID}' 2>/dev/null || true; sleep 0.12; if [ -r \"/proc/${MOSH_SPID}/comm\" ] && [ \"\$(cat \"/proc/${MOSH_SPID}/comm\" 2>/dev/null)\" = 'mosh-server' ]; then kill -9 '${MOSH_SPID}' 2>/dev/null || true; fi; fi" >/dev/null 2>&1; then
             rm -f "$CLIENT_MOSH_TOMBSTONE" 2>/dev/null || true
           fi
         fi
@@ -1909,9 +2015,17 @@ PTY_WRAP_ACTIVE=0
 if [[ -t 0 && -t 1 && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" ]] && resolve_pty_wrapper >/dev/null; then
   PTY_WRAP_ACTIVE=1
 fi
+TTY_SSH_ALIAS="$(resolve_tty_ssh_alias)"
+STAGED_TCP_ENTRY="$(stage_remote_entry "tcp-${CLIENT_TAB_TOKEN}" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
 while true; do
   set +e
-  FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_cmd env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "$REMOTE_SESSION_CMD"
+  if [[ -n "$STAGED_TCP_ENTRY" && "$TTY_SSH_ALIAS" != "$SSH_ALIAS" ]]; then
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_cmd env TERM="$REMOTE_TERM" ssh -t "$TTY_SSH_ALIAS" "bash ${STAGED_TCP_ENTRY}"
+  elif [[ -n "$STAGED_TCP_ENTRY" ]]; then
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_cmd env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "bash ${STAGED_TCP_ENTRY}"
+  else
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_cmd env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "$REMOTE_SESSION_CMD"
+  fi
   RC=$?
   set -e
   if [[ -f "$CLIENT_CONNECTED_FLAG" ]] || (( RC != 255 )); then
@@ -1928,6 +2042,9 @@ while true; do
     fi
   fi
   if (( RC != 255 )); then
+    if [[ -n "$STAGED_TCP_ENTRY" ]]; then
+      ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$SSH_ALIAS" "rm -f -- '${STAGED_TCP_ENTRY}'" >/dev/null 2>&1 || true
+    fi
     exit "$RC"
   fi
   if (( CLAUDE_PASSTHROUGH == 1 && CONNECTED_ONCE == 0 )); then
@@ -1949,4 +2066,5 @@ while true; do
   fi
   sleep "$BACKOFF"
   (( BACKOFF < 8 )) && BACKOFF=$(( BACKOFF * 2 ))
+  STAGED_TCP_ENTRY="$(stage_remote_entry "tcp-${CLIENT_TAB_TOKEN}" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
 done

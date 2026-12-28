@@ -75,6 +75,7 @@ INTERNAL_COMMS = {
 }
 
 # Reap any orphaned mosh-server PIDs passed by dead client tombstones before scanning tmux
+_reaped_mosh = []
 for _arg in sys.argv[1:]:
     if not _arg.isdigit():
         continue
@@ -88,8 +89,25 @@ for _arg in sys.argv[1:]:
         _comm = open(f"{_pdir}/comm", encoding="utf-8", errors="ignore").read().strip()
         if _comm == "mosh-server":
             os.kill(_spid, 15)
+            _reaped_mosh.append(_spid)
     except OSError:
         pass
+if _reaped_mosh:
+    _dl = time.monotonic() + 0.10
+    while time.monotonic() < _dl:
+        if not any(os.path.exists(f"/proc/{_p}") for _p in _reaped_mosh):
+            break
+        time.sleep(0.02)
+    for _spid in _reaped_mosh:
+        _pdir = f"/proc/{_spid}"
+        try:
+            if os.stat(_pdir).st_uid != uid:
+                continue
+            _comm = open(f"{_pdir}/comm", encoding="utf-8", errors="ignore").read().strip()
+            if _comm == "mosh-server":
+                os.kill(_spid, 9)
+        except OSError:
+            pass
 
 # Collect IDE lockfile ports (~/.claude/ide/<port>.lock)
 ide_ports = set()

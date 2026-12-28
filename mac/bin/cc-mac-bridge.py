@@ -251,7 +251,8 @@ def wait_for_synced_path(raw_target: Path, mut_name: str | None, dry_run: bool) 
         if raw_target.exists():
             return True
         time.sleep(0.05)
-    if not dry_run and mut_name and shutil.which("mutagen"):
+    mut_sock = Path(os.environ.get("MUTAGEN_DATA_DIRECTORY") or (Path.home() / ".mutagen")) / "daemon" / "daemon.sock"
+    if not dry_run and mut_name and shutil.which("mutagen") and mut_sock.is_socket():
         try:
             subprocess.run(
                 ["mutagen", "sync", "flush", mut_name],

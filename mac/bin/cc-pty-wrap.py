@@ -40,7 +40,8 @@ from typing import Callable
 
 DARWIN_IP_BOUND_IF = 25
 UTUN_RE = re.compile(r"^utun\d+$")
-MOSH_UDP_REBIND_STALL_S = 2.0
+# Strictly > Mosh 3.0s idle server HEARTBEAT_INTERVAL + global RTT + jitter so idle sessions never rebind/stall
+MOSH_UDP_REBIND_STALL_S = 4.2
 
 BRACKET_START = b"\x1b[200~"
 BRACKET_END = b"\x1b[201~"
@@ -250,7 +251,7 @@ class _MoshUdpRelay:
     for the VPS IP out `en0`, while transparently rebinding to a fresh ephemeral UDP socket
     across VPN NAT rotations, Wi-Fi <-> hotspot handoffs, or VPN on/off toggles.
     Steady-state overhead: 0 threads, 0 subprocesses (netstat is only queried on startup,
-    kernel socket error, or >= 2.0s of unacknowledged client TX).
+    kernel socket error, or >= 4.2s of unacknowledged client TX, strictly > Mosh 3.0s heartbeat).
     """
 
     def __init__(self, remote_host: str, remote_port: int, *, force_relay: bool = False) -> None:
@@ -265,6 +266,7 @@ class _MoshUdpRelay:
         self.last_rebind_ts: float = 0.0
         self.rebind_count: int = 0
         self.stalled_rebinds: int = 0
+        self.rx_packets: int = 0
 
         self.local_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.local_sock.setblocking(False)
@@ -389,6 +391,7 @@ class _MoshUdpRelay:
                 return
             if not data:
                 return
+            self.rx_packets += 1
             self.unacked_tx_since = None
             self.first_unacked_tx_since = None
             self.stalled_rebinds = 0
@@ -903,7 +906,14 @@ def run_pty(
                 and mosh_stall_timeout_s > 0.0
                 and udp_relay.is_stalled(now, mosh_stall_timeout_s)
             )
-            if stalled_udp or (connect_timeout_s is not None and not connected_marked and (now - start_mono) >= connect_timeout_s):
+            # Once the server has answered at least one UDP datagram (rx_packets > 0), UDP 60000:60050 is
+            # proven open; allow up to 15s for cold remote tmux/shell startup before timing out connect.
+            eff_connect_timeout = (
+                max(connect_timeout_s, 15.0)
+                if (udp_relay is not None and udp_relay.rx_packets > 0 and connect_timeout_s is not None)
+                else connect_timeout_s
+            )
+            if stalled_udp or (eff_connect_timeout is not None and not connected_marked and (now - start_mono) >= eff_connect_timeout):
                 connect_timed_out = True
                 try:
                     os.kill(pid, signal.SIGTERM)
@@ -1143,21 +1153,31 @@ def self_test() -> int:
             assert got == pkt, f"Packet {idx} mismatch"
             total_rx += len(got)
         assert total_rx > 100_000, f"Expected >100KB echoed, got {total_rx}"
+        assert relay.rx_packets >= 110, f"Expected >=110 rx_packets, got {relay.rx_packets}"
         assert len(rem_addrs) >= 2, f"Expected fresh upstream UDP source port after rebind, got {rem_addrs}"
         assert relay.locked_client_addr == cli.getsockname()
 
-        # 5. Mid-session UDP stall detection across 2 rebinds -> is_stalled() True, then resets on server reply
+        # 5a. Healthy idle Mosh 3.0s heartbeat cadence (< MOSH_UDP_REBIND_STALL_S=4.2s) must NOT rebind or stall
+        t_idle = time.monotonic()
+        relay.first_unacked_tx_since = t_idle - 3.3
+        relay.unacked_tx_since = t_idle - 3.3
+        relay.last_rebind_ts = t_idle - 10.0
+        relay.stalled_rebinds = 0
+        relay.maybe_rebind_stalled(t_idle)
+        assert relay.stalled_rebinds == 0 and not relay.is_stalled(t_idle, 10.5), "3.3s idle heartbeat must not rebind"
+
+        # 5b. Genuine mid-session UDP blackhole across 2 full 4.2s rebind windows (>= 10.5s) -> is_stalled() True
         t_base = time.monotonic()
-        relay.first_unacked_tx_since = t_base - 7.0
-        relay.unacked_tx_since = t_base - 3.0
-        relay.last_rebind_ts = t_base - 3.0
+        relay.first_unacked_tx_since = t_base - 11.0
+        relay.unacked_tx_since = t_base - 4.5
+        relay.last_rebind_ts = t_base - 4.5
         relay.stalled_rebinds = 0
         relay.maybe_rebind_stalled(t_base)
-        assert relay.stalled_rebinds == 1 and not relay.is_stalled(t_base, 6.5)
-        relay.unacked_tx_since = t_base - 3.0
-        relay.last_rebind_ts = t_base - 3.0
+        assert relay.stalled_rebinds == 1 and not relay.is_stalled(t_base, 10.5)
+        relay.unacked_tx_since = t_base - 4.5
+        relay.last_rebind_ts = t_base - 4.5
         relay.maybe_rebind_stalled(t_base)
-        assert relay.stalled_rebinds == 2 and relay.is_stalled(t_base, 6.5), "2 stalled rebinds over 6.5s must trigger failover"
+        assert relay.stalled_rebinds == 2 and relay.is_stalled(t_base, 10.5), "2 stalled rebinds over 10.5s must trigger failover"
         # Incoming server reply resets stall state cleanly
         cli.sendto(b"RECOVERY_PKT_123456", ("127.0.0.1", relay.local_port))
         dl = time.monotonic() + 2.0
@@ -1173,7 +1193,7 @@ def self_test() -> int:
                 relay.handle_rem_readable(nt)
             if cli in rr:
                 cli.recvfrom(4096)
-        assert relay.first_unacked_tx_since is None and relay.stalled_rebinds == 0 and not relay.is_stalled(time.monotonic(), 6.5)
+        assert relay.first_unacked_tx_since is None and relay.stalled_rebinds == 0 and not relay.is_stalled(time.monotonic(), 10.5)
     finally:
         relay.close()
         echo_srv.close()

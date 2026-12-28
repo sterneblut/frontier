@@ -3867,6 +3867,40 @@ elif args and args[0] == "kill-session":
         self.assertIn("openrsync", cli_src)
         self.assertIn('kill -TERM -- "-${old_spid}"', cli_src)
 
+    def test_wave93_mosh_heartbeat_sigkill_reap_tty_alias_and_mutagen_guard(self) -> None:
+        import re
+
+        pty_src = (REPO / "mac" / "bin" / "cc-pty-wrap.py").read_text(encoding="utf-8")
+        fs_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        pw_src = (REPO / "mac" / "bin" / "cc-port-watcher.py").read_text(encoding="utf-8")
+        bridge_src = (REPO / "mac" / "bin" / "cc-mac-bridge.py").read_text(encoding="utf-8")
+        mac_setup = (REPO / "mac" / "setup-mac.sh").read_text(encoding="utf-8")
+        lin_setup = (REPO / "linux" / "setup-linux-client.sh").read_text(encoding="utf-8")
+
+        # 1. Mosh UDP relay rebind stall threshold strictly > 3.0s server heartbeat & rx_packets connect grace
+        m = re.search(r"MOSH_UDP_REBIND_STALL_S\s*=\s*([0-9.]+)", pty_src)
+        self.assertIsNotNone(m)
+        self.assertGreaterEqual(float(m.group(1)), 4.0)
+        self.assertIn("self.rx_packets += 1", pty_src)
+        self.assertIn("udp_relay.rx_packets > 0", pty_src)
+        self.assertIn("FRONTIER_MOSH_STALL_SEC:-10.5", fs_src)
+        self.assertIn("FRONTIER_BOOT_HYGIENE_OK", fs_src)
+
+        # 2. SIGTERM -> SIGKILL escalation & stale claim cleanup when reaping dead mosh-server
+        self.assertIn("os.kill(spid, 9)", fs_src)
+        self.assertIn("frontier-claim-*", fs_src)
+        self.assertIn("kill -9 '${_spid}'", fs_src)
+        self.assertIn("os.kill(_spid, 9)", pw_src)
+
+        # 3. Clean TCP SSH alias (frontier-vps-tty) & remote entry staging
+        self.assertIn("Host frontier-vps-tty", mac_setup)
+        self.assertIn("Host frontier-vps-tty", lin_setup)
+        self.assertIn("resolve_tty_ssh_alias", fs_src)
+        self.assertIn("stage_remote_entry", fs_src)
+
+        # 4. cc-mac-bridge checks daemon.sock before invoking mutagen sync flush
+        self.assertIn("mut_sock.is_socket()", bridge_src)
+
 
 if __name__ == "__main__":
     unittest.main()

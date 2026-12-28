@@ -8,10 +8,11 @@
 /*
  * Frontier mosh-server UDP PMTUD helper (libmosh_nodf.so).
  *
- * mosh-server hardcodes IP_PMTUDISC_DO (DF=1) with ~1280-1300B UDP datagrams
- * and has no IP_RECVERR backoff handler. Over any MTU=1280 VPN tunnel
- * (WireGuard, AmneziaWG, Tailscale, WARP, IPsec) where max UDP payload is
- * 1252 bytes, every full-screen TUI frame >1252B is blackholed forever.
+ * Older distro mosh-server (< 1.4) sets IP_PMTUDISC_DO (DF=1) on ~1280-1300B
+ * UDP datagrams without IP_RECVERR backoff, blackholing frames >1252B across
+ * MTU=1280 VPN tunnels (WireGuard, AmneziaWG, Tailscale, WARP, IPsec). Newer
+ * mosh 1.4.0 sets IP_PMTUDISC_DONT upstream; this interposer guarantees
+ * IP_PMTUDISC_DONT (DF=0) across all supported Linux distro Mosh versions.
  *
  * Preloaded strictly on mosh-server:
  *  1) Constructor resolves real setsockopt and strips LD_PRELOAD before main()

@@ -40,14 +40,14 @@
 #v(2.5pt)
 #line(length: 100%, stroke: 1.2pt + rgb("#0f172a"))
 
-#sec("1. Open Claude Code, windows, folders and editors")
+#sec("1. Open Claude Code, workspaces and editors")
 #table(
   columns: (28%, 72%),
   inset: (x: 5pt, y: 3.1pt),
   stroke: (x: none, y: 0.4pt + rgb("#e2e8f0")),
   align: left + horizon,
-  [*Start working*], [`cd` into any folder and run #mono("claude") (or #mono("cc")). Project folders (`.git`, `package.json`, etc.) and workspace subdirectories sync automatically; `/usr/bin/cc` and `~/.local/bin/claude` stay untouched. Use #mono("cc --shell") for bash or #mono("cc --mosh") on flaky Wi-Fi; reconnects reattach the same live session.],
-  [*Menu bar (macOS)*], [`Frontier.app` shows server location and latency with *New Terminal*, *Open Folder…*, *claude.ai*, live `localhost:<port>` QR links when running, and *Turn Off* — hold `Option` for IP, folders, sessions, Computer Use and reconnect.],
+  [*Start working*], [Run #mono("claude") (or #mono("cc")). Server workspaces under `/home/claude` stay independent of local folders by default (no background two-way mirroring, so server cleanups never touch local files; opt-in sync: #mono("frontier sync add")). Auto-Mosh keeps sessions alive across Wi-Fi switches with automatic TCP SSH fallback; `/usr/bin/cc` and `~/.local/bin/claude` stay untouched.],
+  [*Menu bar (macOS)*], [`Frontier.app` shows server location and latency with *New Terminal*, *claude.ai*, live `localhost:<port>` QR links when running, and *Turn Off* — drop files or folders onto the icon to upload; hold `Option` for IP, sessions, Computer Use and reconnect.],
   [*VS Code & Cursor*], [Run #mono("code .") or #mono("cursor src/app.ts:42") on the server to open your local editor over Remote-SSH at that exact file and line. `anthropic.claude-code` stays pinned to the server.],
   [*Pause / resume*], [#mono("frontier off") stops local services and tunnels while server sessions keep running; #mono("frontier on") brings them back.],
 )
@@ -61,8 +61,8 @@
   [*Computer Use*], [Connects in the background to your local `cua-driver` (zero cursor/focus theft; blocks `Claude.app`, Keychain, password managers and terminals; toggle via #mono("frontier cua on|off")) and keeps a persistent virtual desktop on the server when your laptop is closed.],
   [*Text & dictation*], [Normal #mono("Cmd+C") / #mono("Cmd+V") work both ways (server `pbcopy` and `tmux` copy work even in `Terminal.app`). Newline: #mono("Shift+Enter") in Ghostty/WezTerm (#mono("Ctrl+J") in `Terminal.app`). Use macOS Dictation (#mono("Fn Fn")) inline, or #mono("frontier dictate") for offline Whisper.],
   [*Screenshots*], [Take a screenshot and press #mono("Cmd+V") or #mono("Ctrl+V") directly in `Terminal.app`, Ghostty, iTerm2, WezTerm, Kitty, Alacritty or Warp (or #mono("frontier paste")). Uploads run strictly on demand.],
-  [*Local files*], [Drag 1–20 files from Finder straight into the terminal (paths rewrite to `~/.frontier/inbox/` automatically; dotfiles/secrets refused), copy in Finder + #mono("Ctrl+V"), drop on the menu bar icon, or run #mono("frontier push <file>").],
-  [*`open` & `localhost`*], [On the server, #mono("open report.pdf") and #mono("open .") open locally (flushing sync first; executables, `.html` and `.svg` refused). User dev ports appear on `localhost:<port>` (internal Claude/IDE sockets filtered out); use *localhost:3000 → Phone QR Code…* or #mono("frontier preview 3000").],
+  [*Send to server*], [Drag 1–20 files or folders from Finder straight into the terminal or onto the menu bar icon (uploaded one-way to `~/.frontier/inbox/`; dotfiles/secrets refused), copy in Finder + #mono("Ctrl+V"), or run #mono("frontier push <path...>").],
+  [*Open & take back*], [On the server, #mono("open report.pdf") previews safe docs/images/URLs locally; #mono("to-mac <file_or_dir>") (or #mono("open -R")) saves any file or folder of any size straight to `~/Downloads` and reveals it in Finder. From your computer: #mono("frontier pull [-R] <remote> [dest]"). User dev ports appear on `localhost:<port>` (phone QR: #mono("frontier preview 3000")).],
 )
 
 #sec("3. Keeping one static IPv4 for Anthropic")
