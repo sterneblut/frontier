@@ -4421,6 +4421,30 @@ elif args and args[0] == "kill-session":
             self.assertIsNotNone(cua_w11.inspect_tool_call("browser_cdp", {"cdp_method": cdp_m}))
         self.assertIsNotNone(cua_w11.inspect_tool_call("browser", {"steps": [{"tab": 2}]}))
 
+        # 8. Wave-11b: detect_local_lan_ipv4 parsers skip VPN tunnels (utun6/wg0/docker0) & prefer physical en0/wlan0
+        sample_ifconfig = (
+            "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n"
+            "\tinet 127.0.0.1 netmask 0xff000000\n"
+            "utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n"
+            "\tinet 10.72.196.163 --> 10.72.196.163 netmask 0xffffffff\n"
+            "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+            "\tinet 172.20.10.9 netmask 0xfffffff0 broadcast 172.20.10.15\n"
+        )
+        self.assertEqual(bridge_w11.parse_lan_ipv4_from_ifconfig(sample_ifconfig), "172.20.10.9")
+        sample_ip_addr = (
+            "1: lo    inet 127.0.0.1/8 scope host lo\n"
+            "3: wg0   inet 10.66.0.2/32 scope global wg0\n"
+            "4: docker0 inet 172.17.0.1/16 scope global docker0\n"
+            "5: wlan0 inet 192.168.1.42/24 brd 192.168.1.255 scope global dynamic wlan0\n"
+        )
+        self.assertEqual(bridge_w11.parse_lan_ipv4_from_ip_addr(sample_ip_addr), "192.168.1.42")
+
+        # 9. Wave-11b: frontier-shell content-addressed entry cache & parameterized _TAB_TOK contract
+        fs_w11b = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        self.assertIn("stage_or_load_cached_entry", fs_w11b)
+        self.assertIn('_TAB_TOK="${{1:-default}}"', fs_w11b)
+        self.assertIn("exec bash '${STAGED_TCP_ENTRY}' '${CLIENT_TAB_TOKEN}'", fs_w11b)
+
 
 if __name__ == "__main__":
     unittest.main()

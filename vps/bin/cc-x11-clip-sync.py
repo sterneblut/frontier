@@ -264,9 +264,20 @@ def self_test() -> int:
             try:
                 conn, _ = srv.accept()
                 with conn:
-                    data = conn.recv(65536).decode("utf-8")
+                    conn.settimeout(3.0)
+                    bufs = []
+                    while True:
+                        part = conn.recv(65536)
+                        if not part:
+                            break
+                        bufs.append(part)
+                    data = b"".join(bufs).decode("utf-8")
                     received.append(json.loads(data.strip()))
                     conn.sendall(b'{"ok": true}\n')
+                    try:
+                        conn.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
             finally:
                 srv.close()
 

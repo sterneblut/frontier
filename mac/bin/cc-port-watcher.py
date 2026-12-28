@@ -37,6 +37,7 @@ CUA_SOCK_FILE = FRONTIER_DIR / "cua-mcp.sock"
 POLL_SEC = float(os.environ.get("CC_PORT_POLL_SEC") or "3.0")
 
 DEFAULT_PROTECTED_PORTS = {9222, 9229, 10880, 10881, 47300, 47301}
+_TTY_PREWARM_LOCK = threading.Lock()
 IPV4_BIND_HEX = ("0100007F", "00000000")
 IPV6_DUAL_BIND_HEX = (
     "00000000000000000000000000000000",
@@ -761,10 +762,10 @@ def sanitize_server_projects(raw_projects: object) -> list[dict[str, str]]:
 _CONSEC_PROBE_TIMEOUTS = 0
 
 
-def _resolve_control_path() -> Path | None:
+def _resolve_control_path(alias: str = SSH_ALIAS) -> Path | None:
     try:
         out = subprocess.check_output(
-            ["ssh", "-G", SSH_ALIAS],
+            ["ssh", "-G", alias],
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2.0,
@@ -780,8 +781,8 @@ def _resolve_control_path() -> Path | None:
     return None
 
 
-def _evict_dead_control_master() -> None:
-    """Clear zombie SSH ControlMaster socket for SSH_ALIAS with flock + 3s freshness guard."""
+def _evict_dead_control_master(alias: str = SSH_ALIAS) -> None:
+    """Clear zombie SSH ControlMaster socket for `alias` with flock + 3s freshness guard."""
     import fcntl
 
     FRONTIER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -793,7 +794,7 @@ def _evict_dead_control_master() -> None:
         pass
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        cm = _resolve_control_path()
+        cm = _resolve_control_path(alias)
         if cm is not None and cm.exists():
             try:
                 if (time.time() - cm.stat().st_mtime) < 3.0:
@@ -802,7 +803,7 @@ def _evict_dead_control_master() -> None:
                 pass
         try:
             subprocess.run(
-                ["ssh", "-O", "exit", SSH_ALIAS],
+                ["ssh", "-n", "-O", "exit", alias],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -812,7 +813,7 @@ def _evict_dead_control_master() -> None:
             pass
         try:
             chk = subprocess.run(
-                ["ssh", "-O", "check", SSH_ALIAS],
+                ["ssh", "-n", "-O", "check", alias],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1281,6 +1282,40 @@ def main() -> None:
                 ping_ms = measure_network_rtt_ms(target_ip)
                 if ping_ms is not None:
                     net_rtt_ms = ping_ms
+                if not once and tenv.get("FRONTIER_WRAP_CLAUDE", "1") != "0" and SSH_ALIAS == "frontier-vps":
+                    ssh_cfg = Path.home() / ".ssh" / "config"
+                    try:
+                        has_tty_host = ssh_cfg.is_file() and bool(
+                            re.search(r"(?m)^\s*Host\s+frontier-vps-tty(?:\s|$)", ssh_cfg.read_text(encoding="utf-8", errors="ignore"))
+                        )
+                    except OSError:
+                        has_tty_host = False
+                    if has_tty_host and _TTY_PREWARM_LOCK.acquire(blocking=False):
+                        def _prewarm_cm_tty() -> None:
+                            try:
+                                chk = subprocess.run(
+                                    ["ssh", "-n", "-O", "check", "frontier-vps-tty"],
+                                    stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    timeout=2,
+                                )
+                                if chk.returncode == 0:
+                                    return
+                                _evict_dead_control_master("frontier-vps-tty")
+                                subprocess.run(
+                                    ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "frontier-vps-tty", "true"],
+                                    stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    timeout=14,
+                                )
+                            except Exception:
+                                pass
+                            finally:
+                                _TTY_PREWARM_LOCK.release()
+
+                        threading.Thread(target=_prewarm_cm_tty, daemon=True).start()
             elif not online:
                 net_rtt_ms = None
             cap_frontier_logs(FRONTIER_DIR)

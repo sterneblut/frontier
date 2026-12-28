@@ -682,6 +682,36 @@ run_interactive_mosh() {
 
 resolve_tty_ssh_alias() {
   if [[ "$SSH_ALIAS" == "frontier-vps" ]]; then
+    if [[ -r "$HOME/.ssh/config" ]]; then
+      local cfg_match=""
+      cfg_match="$(awk '
+        BEGIN { cur=""; base=""; tty="" }
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        tolower($1) == "host" {
+          cur = ""
+          for (i = 2; i <= NF; i++) {
+            if ($i == "frontier-vps") cur = "base"
+            else if ($i == "frontier-vps-tty") cur = "tty"
+          }
+          next
+        }
+        tolower($1) == "hostname" && NF >= 2 {
+          if (cur == "base" && base == "") base = $2
+          else if (cur == "tty" && tty == "") tty = $2
+        }
+        END {
+          if (base != "" && tty == base) print "MATCH"
+          else if (base != "" && tty != "") print "MISMATCH"
+        }
+      ' "$HOME/.ssh/config" 2>/dev/null || true)"
+      if [[ "$cfg_match" == "MATCH" ]]; then
+        printf 'frontier-vps-tty\n'
+        return 0
+      elif [[ "$cfg_match" == "MISMATCH" ]]; then
+        printf '%s\n' "$SSH_ALIAS"
+        return 0
+      fi
+    fi
     local base_host tty_host
     base_host=$(ssh -G "$SSH_ALIAS" 2>/dev/null | awk '$1=="hostname"{print $2; exit}' || true)
     tty_host=$(ssh -G "frontier-vps-tty" 2>/dev/null | awk '$1=="hostname"{print $2; exit}' || true)
@@ -691,6 +721,44 @@ resolve_tty_ssh_alias() {
     fi
   fi
   printf '%s\n' "$SSH_ALIAS"
+}
+
+stage_or_load_cached_entry() {
+  local hash="$1" body="$2"
+  [[ "$hash" =~ ^[0-9a-f]{16}$ ]] || return 1
+  local cache_dir="$HOME/.frontier/entry-cache"
+  local alias_safe="${SSH_ALIAS//[^A-Za-z0-9_.-]/_}"
+  local cache_file="${cache_dir}/${alias_safe}-${hash}.path"
+  if [[ -r "$cache_file" ]]; then
+    local mtime="" now_s="" cached_path=""
+    now_s="$(date +%s 2>/dev/null || echo 0)"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      mtime="$(stat -f %m "$cache_file" 2>/dev/null || echo 0)"
+    else
+      mtime="$(stat -c %Y "$cache_file" 2>/dev/null || echo 0)"
+    fi
+    if [[ "$mtime" =~ ^[0-9]+$ && "$now_s" =~ ^[0-9]+$ ]] && (( now_s - mtime < 43200 )); then
+      IFS= read -r cached_path < "$cache_file" 2>/dev/null || true
+      if [[ "$cached_path" =~ ^/[A-Za-z0-9_./-]+/frontier-entry-h-${hash}\.sh$ ]] && [[ "$cached_path" != *"/.."* && "$cached_path" != *"../"* ]]; then
+        printf '%s\n' "$cached_path"
+        return 0
+      fi
+    fi
+  fi
+  local staged=""
+  staged="$(stage_remote_entry "h-${hash}" "$body" 2>/dev/null || true)"
+  if [[ -n "$staged" ]]; then
+    (
+      umask 077
+      mkdir -p "$cache_dir"
+      chmod 700 "$cache_dir" 2>/dev/null || true
+      printf '%s\n' "$staged" > "${cache_file}.tmp.$$"
+      mv -f "${cache_file}.tmp.$$" "$cache_file"
+    ) 2>/dev/null || true
+    printf '%s\n' "$staged"
+    return 0
+  fi
+  return 1
 }
 
 stage_remote_entry() {
@@ -708,14 +776,20 @@ if [ ! -d "$RDIR" ] || [ ! -O "$RDIR" ] || [ -L "$RDIR" ]; then
 fi
 mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
 ENTRY="$RDIR/frontier-entry-${TOK}.sh"
+TMP_ENTRY="${ENTRY}.tmp.$$"
 umask 077
-{
+if {
   printf "#!/usr/bin/env bash\n"
   printf "touch -- \"\$0\" 2>/dev/null || true\n"
   printf "unset LD_PRELOAD FRONTIER_BOOT_HYGIENE_OK\n"
   cat
-} > "$ENTRY"
-chmod 700 "$ENTRY"
+} > "$TMP_ENTRY"; then
+  chmod 700 "$TMP_ENTRY"
+  mv -f "$TMP_ENTRY" "$ENTRY"
+else
+  rm -f "$TMP_ENTRY" 2>/dev/null || true
+  exit 1
+fi
 printf "%s\n" "$ENTRY"
 '
   local stage_q out="" rc=0
@@ -1436,6 +1510,8 @@ try:
         (fdir / "mosh-udp-blocked.ts").unlink()
     except OSError:
         pass
+    if force:
+        shutil.rmtree(fdir / "entry-cache", ignore_errors=True)
     evict_stale_tty_mux(force)
     cm_ok = False if force else check_cm()
     bridge_socks_ok = False if force else check_port(socks_port)
@@ -2252,8 +2328,9 @@ umask 077
 RDIR="/run/user/$(id -u)"
 [ -d "$RDIR" ] || RDIR="/tmp/frontier-u$(id -u)"
 mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
-TAB_FILE="$RDIR/frontier-tab-{tab_token}"
-TABRC_FILE="$RDIR/frontier-tabrc-{tab_token}"
+_TAB_TOK="${{1:-default}}"
+TAB_FILE="$RDIR/frontier-tab-${{_TAB_TOK}}"
+TABRC_FILE="$RDIR/frontier-tabrc-${{_TAB_TOK}}"
 LOCK_FILE="$RDIR/frontier-tmux.lock"
 GC_STAMP="$RDIR/.frontier-gc.stamp"
 _gc_now="$(date +%s)"
@@ -2344,9 +2421,13 @@ if ! tmux has-session -t "=$TGT" 2>/dev/null; then
 fi
 exit 0
 """
+import hashlib
+print(hashlib.sha256(script.encode("utf-8")).hexdigest()[:16])
 print(script)
 PY
 )"
+REMOTE_ENTRY_HASH="${REMOTE_SESSION_CMD%%$'\n'*}"
+REMOTE_SESSION_CMD="${REMOTE_SESSION_CMD#*$'\n'}"
 
 # Default interactive transport: zero-banner roaming TCP SSH (`cc-pty-wrap.py --roaming-ssh` +
 # Happy-Eyeballs `cc-ssh-dial.py` `:22`/`:443` + `tmux`) — immune to VPN UDP packet loss and
@@ -2389,7 +2470,7 @@ ENTRY="$RDIR/frontier-entry-${TOK}.sh"
 )
 PRELOAD_ARGS=()
 [ -r /usr/local/lib/frontier/libmosh_nodf.so ] && PRELOAD_ARGS=(LD_PRELOAD=/usr/local/lib/frontier/libmosh_nodf.so)
-OUT="$(env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOSH_SERVER_SIGNAL_TMOUT=60 LC_ALL=en_US.UTF-8 mosh-server new -s -c 256 -i 0.0.0.0 -p 60000:60050 -l LANG=en_US.UTF-8 -l LC_ALL=en_US.UTF-8 -- /usr/bin/env -u LD_PRELOAD /bin/bash "$ENTRY" 2>&1)"
+OUT="$(env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOSH_SERVER_SIGNAL_TMOUT=60 LC_ALL=en_US.UTF-8 mosh-server new -s -c 256 -i 0.0.0.0 -p 60000:60050 -l LANG=en_US.UTF-8 -l LC_ALL=en_US.UTF-8 -- /usr/bin/env -u LD_PRELOAD /bin/bash "$ENTRY" "$TOK" 2>&1)"
 if [ -n "$CID" ]; then
   SPID="$(printf "%s\n" "$OUT" | awk "/\[mosh-server detached, pid = [0-9]+\]/{sub(/.*pid = /, \"\"); sub(/\].*/, \"\"); print; exit}")"
   if [[ "$SPID" =~ ^[0-9]+$ ]]; then
@@ -2496,23 +2577,32 @@ if [[ -t 0 && -t 1 && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" ]] && resolve_pty_wrap
   PTY_WRAP_ACTIVE=1
 fi
 TTY_SSH_ALIAS="$(resolve_tty_ssh_alias)"
-STAGED_TCP_ENTRY="$(stage_remote_entry "tcp-${CLIENT_TAB_TOKEN}" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
+# Birth ControlPersist cm-tty master OUTSIDE cc-pty-wrap.py's PTY so slave-PTY close never SIGHUPs it
+if [[ "$TTY_SSH_ALIAS" != "$SSH_ALIAS" ]]; then
+  if ! ssh -n -O check "$TTY_SSH_ALIAS" </dev/null >/dev/null 2>&1; then
+    evict_dead_mux "$TTY_SSH_ALIAS"
+    ssh -n -o BatchMode=yes -o ConnectTimeout=14 "$TTY_SSH_ALIAS" true </dev/null >/dev/null 2>&1 || true
+  fi
+fi
+STAGED_TCP_ENTRY="$(stage_or_load_cached_entry "$REMOTE_ENTRY_HASH" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
 RE_STAGE_TRIES=0
 while true; do
   set +e
   if [[ -n "$STAGED_TCP_ENTRY" && "$TTY_SSH_ALIAS" != "$SSH_ALIAS" ]]; then
-    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -t "$TTY_SSH_ALIAS" "[ -r '${STAGED_TCP_ENTRY}' ] && exec bash '${STAGED_TCP_ENTRY}' || exit 254"
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -t "$TTY_SSH_ALIAS" "[ -r '${STAGED_TCP_ENTRY}' ] && exec bash '${STAGED_TCP_ENTRY}' '${CLIENT_TAB_TOKEN}' || exit 254"
   elif [[ -n "$STAGED_TCP_ENTRY" ]]; then
-    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "[ -r '${STAGED_TCP_ENTRY}' ] && exec bash '${STAGED_TCP_ENTRY}' || exit 254"
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "[ -r '${STAGED_TCP_ENTRY}' ] && exec bash '${STAGED_TCP_ENTRY}' '${CLIENT_TAB_TOKEN}' || exit 254"
   else
-    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "$REMOTE_SESSION_CMD"
+    REMOTE_FALLBACK_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$REMOTE_SESSION_CMD")"
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "bash -c ${REMOTE_FALLBACK_Q} _ '${CLIENT_TAB_TOKEN}'"
   fi
   RC=$?
   set -e
-  # If a VPS reboot or >3-day cleanup cleared /run/user/<uid>/frontier-entry-*, re-stage once and reconnect seamlessly
+  # If a VPS reboot or >3-day cleanup cleared /run/user/<uid>/frontier-entry-*, invalidate cache, re-stage once, and reconnect seamlessly
   if (( RC == 254 )) && [[ -n "$STAGED_TCP_ENTRY" ]] && (( RE_STAGE_TRIES < 3 )); then
     RE_STAGE_TRIES=$(( RE_STAGE_TRIES + 1 ))
-    STAGED_TCP_ENTRY="$(stage_remote_entry "tcp-${CLIENT_TAB_TOKEN}" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
+    rm -f "$HOME/.frontier/entry-cache/${SSH_ALIAS//[^A-Za-z0-9_.-]/_}-${REMOTE_ENTRY_HASH}.path" 2>/dev/null || true
+    STAGED_TCP_ENTRY="$(stage_or_load_cached_entry "$REMOTE_ENTRY_HASH" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
     continue
   fi
   RE_STAGE_TRIES=0
@@ -2530,7 +2620,8 @@ while true; do
     fi
   fi
   if (( RC != 255 )); then
-    if [[ -n "$STAGED_TCP_ENTRY" ]]; then
+    # Never delete shared content-addressed frontier-entry-h-* scripts on tab exit (they are GC'd after 3d)
+    if [[ -n "$STAGED_TCP_ENTRY" && "$STAGED_TCP_ENTRY" == */frontier-entry-tcp-* ]]; then
       ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$SSH_ALIAS" "rm -f -- '${STAGED_TCP_ENTRY}'" >/dev/null 2>&1 || true
     fi
     exit "$RC"
@@ -2554,5 +2645,6 @@ while true; do
   fi
   sleep "$BACKOFF"
   (( BACKOFF < 8 )) && BACKOFF=$(( BACKOFF * 2 ))
-  STAGED_TCP_ENTRY="$(stage_remote_entry "tcp-${CLIENT_TAB_TOKEN}" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
+  rm -f "$HOME/.frontier/entry-cache/${SSH_ALIAS//[^A-Za-z0-9_.-]/_}-${REMOTE_ENTRY_HASH}.path" 2>/dev/null || true
+  STAGED_TCP_ENTRY="$(stage_or_load_cached_entry "$REMOTE_ENTRY_HASH" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
 done

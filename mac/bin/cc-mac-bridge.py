@@ -1764,9 +1764,128 @@ def is_valid_local_lan_ipv4(ip_str: str) -> bool:
                 pass
 
 
+_IGNORED_LAN_IF_PREFIXES = (
+    "utun", "tun", "tap", "wg", "tailscale", "awdl", "llw", "bridge",
+    "docker", "br-", "veth", "virbr", "lo",
+)
+
+
+def _is_rfc1918_unicast(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return False
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return False
+    return any(ip in net for net in _RFC1918_NETS)
+
+
+def parse_lan_ipv4_from_ifconfig(text: str) -> str | None:
+    """Parse BSD/macOS `ifconfig` output, skipping VPN/virtual interfaces (`utun*`, `awdl*`, `bridge*`, etc.)."""
+    preferred: str | None = None
+    en_fallback: str | None = None
+    other_fallback: str | None = None
+    cur_if = ""
+    cur_ok = False
+    for raw in text.splitlines():
+        m_if = re.match(r"^([A-Za-z0-9._-]+):\s+flags=[0-9a-fx]+<([^>]*)>", raw)
+        if m_if:
+            cur_if = m_if.group(1)
+            flags = set(m_if.group(2).split(","))
+            if_l = cur_if.lower()
+            cur_ok = (
+                "UP" in flags
+                and "RUNNING" in flags
+                and "LOOPBACK" not in flags
+                and not any(if_l.startswith(pref) for pref in _IGNORED_LAN_IF_PREFIXES)
+            )
+            continue
+        if not cur_ok:
+            continue
+        m_in = re.match(r"^\s+inet\s+(\d+\.\d+\.\d+\.\d+)\b", raw)
+        if not m_in:
+            continue
+        cand = m_in.group(1)
+        if not _is_rfc1918_unicast(cand):
+            continue
+        if cur_if == "en0":
+            preferred = cand
+        elif cur_if.startswith("en") and en_fallback is None:
+            en_fallback = cand
+        elif other_fallback is None:
+            other_fallback = cand
+    return preferred or en_fallback or other_fallback
+
+
+def parse_lan_ipv4_from_ip_addr(text: str) -> str | None:
+    """Parse Linux `ip -4 -o addr show up scope global` output, skipping VPN/container interfaces."""
+    preferred: str | None = None
+    fallback: str | None = None
+    for raw in text.splitlines():
+        m = re.match(r"^\d+:\s+([A-Za-z0-9._@-]+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/\d+", raw.strip())
+        if not m:
+            continue
+        if_name = m.group(1).split("@", 1)[0]
+        if_l = if_name.lower()
+        if any(if_l.startswith(pref) for pref in _IGNORED_LAN_IF_PREFIXES):
+            continue
+        cand = m.group(2)
+        if not _is_rfc1918_unicast(cand):
+            continue
+        if if_l.startswith(("wlan", "wlp", "eth", "enp", "eno")):
+            if preferred is None:
+                preferred = cand
+        elif fallback is None:
+            fallback = cand
+    return preferred or fallback
+
+
 def detect_local_lan_ipv4() -> str | None:
-    """Detect a local RFC1918 IPv4 address bound on this host."""
-    for probe_target in (("192.168.255.255", 9), ("10.255.255.255", 9), ("1.1.1.1", 53)):
+    """Detect a physical LAN RFC1918 IPv4 bound on this host, skipping VPN tunnels (`utun*`, `wg*`, etc.)."""
+    if sys.platform == "darwin":
+        for en_if in ("en0", "en1"):
+            try:
+                out = subprocess.check_output(
+                    ["/usr/sbin/ipconfig", "getifaddr", en_if],
+                    stdin=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.5,
+                ).strip()
+                if out and is_valid_local_lan_ipv4(out):
+                    return out
+            except Exception:
+                pass
+        try:
+            if_out = subprocess.check_output(
+                ["/sbin/ifconfig"],
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2.0,
+            )
+            cand = parse_lan_ipv4_from_ifconfig(if_out)
+            if cand and is_valid_local_lan_ipv4(cand):
+                return cand
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            ip_out = subprocess.check_output(
+                ["ip", "-4", "-o", "addr", "show", "up", "scope", "global"],
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2.0,
+            )
+            cand = parse_lan_ipv4_from_ip_addr(ip_out)
+            if cand and is_valid_local_lan_ipv4(cand):
+                return cand
+        except Exception:
+            pass
+
+    # Last-resort fallback when interface enumerators are unavailable
+    for probe_target in (("192.168.255.255", 9), ("172.31.255.255", 9), ("10.255.255.255", 9)):
         s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

@@ -468,6 +468,7 @@ case "$cmd" in
     elif command -v systemctl >/dev/null 2>&1; then
       systemctl --user stop frontier-port-watcher.service frontier-vps-link.service frontier-cua-bridge.service frontier-mac-bridge.service 2>/dev/null || true
     fi
+    rm -rf "$HOME/.frontier/entry-cache" 2>/dev/null || true
     rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" "$HOME/.frontier/runtime-status.json" 2>/dev/null || true
     echo "$(t "Локальные службы Frontier остановлены. Сессии на сервере продолжают работать." "Local Frontier services stopped. Sessions on the server keep running.")"
     ;;
@@ -971,7 +972,7 @@ REMOTE_CLAUDE_UPGRADE
     rm -f "$HOME/.config/fish/conf.d/frontier.fish"
     rm -rf "$HOME/.frontier/app" "$HOME/.frontier/bin" "$HOME/.frontier/configs" "$HOME/.frontier/docs" \
       "$HOME/.frontier/completions" "$HOME/.frontier/shell" "$HOME/.frontier/remote-open-cache" \
-      "$HOME/.frontier/runtime-status.json" "$HOME/.frontier/cm-"* "$HOME/.frontier/mirrored-ports.json" \
+      "$HOME/.frontier/entry-cache" "$HOME/.frontier/runtime-status.json" "$HOME/.frontier/cm-"* "$HOME/.frontier/mirrored-ports.json" \
       "$HOME/.frontier"/*.log "$HOME/.frontier"/*.sock "$HOME/.frontier"/*.lock
     for rc_file in "$HOME/.zshrc" "$HOME/.bashrc"; do
       if [[ -f "$rc_file" ]] && grep -Fq "# >>> frontier >>>" "$rc_file" 2>/dev/null; then
