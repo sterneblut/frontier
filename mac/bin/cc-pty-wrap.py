@@ -253,8 +253,10 @@ class _MoshUdpRelay:
         self.candidate_client_addr: tuple[str, int] | None = None
         self.bound_utun: str | None = None
         self.unacked_tx_since: float | None = None
+        self.first_unacked_tx_since: float | None = None
         self.last_rebind_ts: float = 0.0
         self.rebind_count: int = 0
+        self.stalled_rebinds: int = 0
 
         self.local_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.local_sock.setblocking(False)
@@ -348,6 +350,8 @@ class _MoshUdpRelay:
                 self.rem_sock.send(data)
                 if self.unacked_tx_since is None:
                     self.unacked_tx_since = now
+                if self.first_unacked_tx_since is None:
+                    self.first_unacked_tx_since = now
             except OSError as exc:
                 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR, errno.ENOBUFS, errno.ECONNREFUSED):
                     continue
@@ -356,6 +360,8 @@ class _MoshUdpRelay:
                         self.rem_sock.send(data)
                         if self.unacked_tx_since is None:
                             self.unacked_tx_since = now
+                        if self.first_unacked_tx_since is None:
+                            self.first_unacked_tx_since = now
                     except OSError:
                         pass
 
@@ -376,6 +382,8 @@ class _MoshUdpRelay:
             if not data:
                 return
             self.unacked_tx_since = None
+            self.first_unacked_tx_since = None
+            self.stalled_rebinds = 0
             if self.locked_client_addr is None and self.candidate_client_addr is not None:
                 self.locked_client_addr = self.candidate_client_addr
             if self.locked_client_addr is not None:
@@ -390,7 +398,16 @@ class _MoshUdpRelay:
             and (now - self.unacked_tx_since) >= MOSH_UDP_REBIND_STALL_S
             and (now - self.last_rebind_ts) >= MOSH_UDP_REBIND_STALL_S
         ):
+            self.stalled_rebinds += 1
             self.rebind(now)
+
+    def is_stalled(self, now: float, stall_timeout_s: float) -> bool:
+        return (
+            stall_timeout_s > 0.0
+            and self.first_unacked_tx_since is not None
+            and (now - self.first_unacked_tx_since) >= stall_timeout_s
+            and self.stalled_rebinds >= 2
+        )
 
     def close(self) -> None:
         for s in (self.local_sock, self.rem_sock):
@@ -635,6 +652,7 @@ def run_pty(
     connect_timeout_s: float | None = None,
     mosh_udp: tuple[str, int] | None = None,
     mosh_force_relay: bool = False,
+    mosh_stall_timeout_s: float = 0.0,
 ) -> int:
     exec_cmd = list(cmd)
     if not (os.isatty(0) and os.isatty(1)):
@@ -871,7 +889,12 @@ def run_pty(
                 if rem_sock_snap is not None and rem_sock_snap in r_ready and udp_relay.rem_sock is rem_sock_snap:
                     udp_relay.handle_rem_readable(now)
                 udp_relay.maybe_rebind_stalled(now)
-            if connect_timeout_s is not None and not connected_marked and (now - start_mono) >= connect_timeout_s:
+            stalled_udp = (
+                udp_relay is not None
+                and mosh_stall_timeout_s > 0.0
+                and udp_relay.is_stalled(now, mosh_stall_timeout_s)
+            )
+            if stalled_udp or (connect_timeout_s is not None and not connected_marked and (now - start_mono) >= connect_timeout_s):
                 connect_timed_out = True
                 try:
                     os.kill(pid, signal.SIGTERM)
@@ -988,8 +1011,8 @@ def run_pty(
     else:
         status = child_status
     if connect_timed_out:
-        # Leave any alternate screen buffer cleanly before caller falls back to TCP SSH
-        write_all(1, b"\x1b[?1049l\x1b[?25h")
+        # Leave alternate screen buffer, reset scroll margins & erase Mosh blue banner before TCP SSH takeover
+        write_all(1, b"\x1b[?1049l\x1b[r\x1b[0m\x1b[2J\x1b[H\x1b[?25h")
         return 75
     if os.WIFEXITED(status):
         return os.WEXITSTATUS(status)
@@ -1104,6 +1127,35 @@ def self_test() -> int:
         assert total_rx > 100_000, f"Expected >100KB echoed, got {total_rx}"
         assert len(rem_addrs) >= 2, f"Expected fresh upstream UDP source port after rebind, got {rem_addrs}"
         assert relay.locked_client_addr == cli.getsockname()
+
+        # 5. Mid-session UDP stall detection across 2 rebinds -> is_stalled() True, then resets on server reply
+        t_base = time.monotonic()
+        relay.first_unacked_tx_since = t_base - 7.0
+        relay.unacked_tx_since = t_base - 3.0
+        relay.last_rebind_ts = t_base - 3.0
+        relay.stalled_rebinds = 0
+        relay.maybe_rebind_stalled(t_base)
+        assert relay.stalled_rebinds == 1 and not relay.is_stalled(t_base, 6.5)
+        relay.unacked_tx_since = t_base - 3.0
+        relay.last_rebind_ts = t_base - 3.0
+        relay.maybe_rebind_stalled(t_base)
+        assert relay.stalled_rebinds == 2 and relay.is_stalled(t_base, 6.5), "2 stalled rebinds over 6.5s must trigger failover"
+        # Incoming server reply resets stall state cleanly
+        cli.sendto(b"RECOVERY_PKT_123456", ("127.0.0.1", relay.local_port))
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl and relay.first_unacked_tx_since is not None:
+            rr, _, _ = select.select([echo_srv, cli] + relay.select_fds(), [], [], 0.05)
+            nt = time.monotonic()
+            if relay.local_sock in rr:
+                relay.handle_local_readable(nt)
+            if echo_srv in rr:
+                d, src = echo_srv.recvfrom(4096)
+                echo_srv.sendto(d, src)
+            if relay.rem_sock is not None and relay.rem_sock in rr:
+                relay.handle_rem_readable(nt)
+            if cli in rr:
+                cli.recvfrom(4096)
+        assert relay.first_unacked_tx_since is None and relay.stalled_rebinds == 0 and not relay.is_stalled(time.monotonic(), 6.5)
     finally:
         relay.close()
         echo_srv.close()
@@ -1127,13 +1179,14 @@ def parse_mosh_udp_arg(raw: str) -> tuple[str, int]:
 def main() -> int:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: cc-pty-wrap.py [--self-test] [--connect-timeout <sec>] [--mosh-udp <host>:<port>] [--mosh-force-relay] -- <command> [args...]")
+        print("Usage: cc-pty-wrap.py [--self-test] [--connect-timeout <sec>] [--mosh-udp <host>:<port>] [--mosh-stall-timeout <sec>] [--mosh-force-relay] -- <command> [args...]")
         return 0
     if args[0] == "--self-test":
         return self_test()
     connect_timeout_s: float | None = None
     mosh_udp: tuple[str, int] | None = None
     mosh_force_relay = False
+    mosh_stall_timeout_s: float = 0.0
     while args and args[0] != "--":
         if args[0] == "--connect-timeout" and len(args) >= 2:
             try:
@@ -1149,6 +1202,13 @@ def main() -> int:
                 print(str(exc), file=sys.stderr)
                 return 2
             args = args[2:]
+        elif args[0] == "--mosh-stall-timeout" and len(args) >= 2:
+            try:
+                mosh_stall_timeout_s = max(0.0, float(args[1]))
+            except ValueError:
+                print(f"Invalid --mosh-stall-timeout: {args[1]}", file=sys.stderr)
+                return 2
+            args = args[2:]
         elif args[0] == "--mosh-force-relay":
             mosh_force_relay = True
             args = args[1:]
@@ -1157,13 +1217,14 @@ def main() -> int:
     if args and args[0] == "--":
         args = args[1:]
     if not args:
-        print("Usage: cc-pty-wrap.py [--connect-timeout <sec>] [--mosh-udp <host>:<port>] -- <command> [args...]", file=sys.stderr)
+        print("Usage: cc-pty-wrap.py [--connect-timeout <sec>] [--mosh-udp <host>:<port>] [--mosh-stall-timeout <sec>] -- <command> [args...]", file=sys.stderr)
         return 2
     return run_pty(
         args,
         connect_timeout_s=connect_timeout_s,
         mosh_udp=mosh_udp,
         mosh_force_relay=mosh_force_relay,
+        mosh_stall_timeout_s=mosh_stall_timeout_s,
     )
 
 

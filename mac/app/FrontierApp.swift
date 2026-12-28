@@ -700,12 +700,13 @@ func openCommandInTerminal(_ command: String) -> Bool {
         guard appReadyToLaunch("iTerm") else { return false }
         let script = """
         on run argv
+            set cmd to item 1 of argv
             tell application "iTerm"
                 activate
                 if (count of windows) > 0 then
-                    tell current window to create tab with default profile command (item 1 of argv)
+                    tell current window to create tab with default profile command ("/bin/bash -lc " & quoted form of cmd)
                 else
-                    create window with default profile command (item 1 of argv)
+                    create window with default profile command ("/bin/bash -lc " & quoted form of cmd)
                 end if
             end tell
         end run
@@ -732,7 +733,17 @@ func openCommandInTerminal(_ command: String) -> Bool {
         on run argv
             tell application "Terminal"
                 activate
-                do script (item 1 of argv)
+                set newTab to do script (item 1 of argv)
+                try
+                    set targetWin to first window whose tabs contains newTab
+                    set b to bounds of targetWin
+                    set winW to (item 3 of b) - (item 1 of b)
+                    set winH to (item 4 of b) - (item 2 of b)
+                    if winW < 900 or winH < 540 then
+                        set number of columns of newTab to 136
+                        set number of rows of newTab to 40
+                    end if
+                end try
             end tell
         end run
         """
@@ -1693,13 +1704,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     // MARK: - Self-Evident 5-State Native macOS Menu (`menuNeedsUpdate`)
 
-    func addDiagnosticsSection(to menu: NSMenu, status st: FrontierStatus?, projects: [FrontierProject], allDetails: [TmuxSessionDetail]) {
-        menu.addItem(NSMenuItem.separator())
-        if let st = st {
-            let hygShort = st.hygieneOk ? tr("только IPv4", "IPv4 only") : tr("проверить сервер", "check server")
-            addDisabled(menu, "\(st.targetIp) · \(hygShort)")
-        }
-
+    func buildFoldersSubmenu(status st: FrontierStatus?, projects: [FrontierProject]) -> NSMenu {
         let projMenu = NSMenu()
         let hasVSCode = hasVSCodeInstalled()
         let hasCursor = hasCursorInstalled()
@@ -1740,13 +1745,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             projMenu.addItem(stopSyncParent)
         }
         projMenu.addItem(makeItem(tr("Добавить папку…", "Add Folder…"), action: #selector(addProjectFolder)))
-        let projParent = NSMenuItem(
-            title: "\(tr("Папки", "Folders")) (\(projects.count))",
-            action: nil,
-            keyEquivalent: ""
-        )
-        projParent.submenu = projMenu
-        menu.addItem(projParent)
+        return projMenu
+    }
+
+    func addDiagnosticsSection(to menu: NSMenu, status st: FrontierStatus?, projects: [FrontierProject], allDetails: [TmuxSessionDetail], includeFolders: Bool = true) {
+        menu.addItem(NSMenuItem.separator())
+        if let st = st {
+            let hygShort = st.hygieneOk ? tr("только IPv4", "IPv4 only") : tr("проверить сервер", "check server")
+            addDisabled(menu, "\(st.targetIp) · \(hygShort)")
+        }
+
+        if includeFolders {
+            let projParent = NSMenuItem(
+                title: "\(tr("Папки", "Folders")) (\(projects.count))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            projParent.submenu = buildFoldersSubmenu(status: st, projects: projects)
+            menu.addItem(projParent)
+        }
 
         if !allDetails.isEmpty {
             let sessMenu = NSMenu()
@@ -1891,6 +1908,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         menu.addItem(moshAlt)
 
         menu.addItem(makeItem(tr("Открыть папку…", "Open Folder…"), action: #selector(openFolderInClaude)))
+        let showFoldersInline = !projects.isEmpty
+        if showFoldersInline {
+            let foldersItem = NSMenuItem(
+                title: "\(tr("Папки", "Folders")) (\(projects.count))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            foldersItem.submenu = buildFoldersSubmenu(status: st, projects: projects)
+            menu.addItem(foldersItem)
+        }
         menu.addItem(makeItem("claude.ai", action: #selector(openAuthBrowser)))
 
         if !st.mirroredPorts.isEmpty {
@@ -1914,7 +1941,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
 
         if showDiagnostics {
-            addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
+            addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails, includeFolders: !showFoldersInline)
         }
 
         menu.addItem(NSMenuItem.separator())
@@ -2143,7 +2170,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                     return
                 }
             }
-            let cmd = "cd \(shellQuote(folderPath)) && \(shellQuote(resolveHelper("frontier-shell")))"
+            let cmd = "cd \(shellQuote(folderPath)) && { clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))); }"
             let ok = openCommandInTerminal(cmd)
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -2270,9 +2297,39 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
+    func focusExistingLoginTerminal() -> Bool {
+        guard runningTerminalIds().contains("terminal") else { return false }
+        let script = """
+        tell application "Terminal"
+            repeat with w in windows
+                repeat with t in tabs of w
+                    if busy of t is true then
+                        set ttl to ""
+                        try
+                            set ttl to (custom title of t) & " " & (name of w)
+                        end try
+                        if (ttl contains "frontier-shell --login") or ((ttl contains "[VPS") and (ttl contains "login")) then
+                            set selected tab of w to t
+                            set index of w to 1
+                            activate
+                            return "FOUND"
+                        end if
+                    end if
+                end repeat
+            end repeat
+        end tell
+        return ""
+        """
+        let (rc, out) = runProcess("/usr/bin/osascript", args: ["-e", script], timeoutSec: 0.7, mergeStderr: false)
+        return rc == 0 && out == "FOUND"
+    }
+
     @objc func openLoginInTerminal() {
-        let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) --login"
+        let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) --login-and-start"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if self?.focusExistingLoginTerminal() == true {
+                return
+            }
             if !openCommandInTerminal(cmd) {
                 self?.showNativeErrorAlert(tr("Не удалось открыть терминал", "Could Not Open Terminal"), tr("Запустите в терминале: frontier login", "Run in Terminal: frontier login"))
             }
@@ -2280,7 +2337,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     @objc func openPrimaryTerminal() {
-        let cmd = shellQuote(resolveHelper("frontier-shell"))
+        let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell")))"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if !openCommandInTerminal(cmd) {
                 self?.showNativeErrorAlert(tr("Не удалось открыть терминал", "Could Not Open Terminal"), tr("Запустите в терминале: claude", "Run in Terminal: claude"))
@@ -2289,7 +2346,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     @objc func openMoshTerminal() {
-        let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) --mosh"
+        let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) --mosh"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if !openCommandInTerminal(cmd) {
                 self?.showNativeErrorAlert(tr("Не удалось открыть терминал", "Could Not Open Terminal"), tr("Запустите в терминале: frontier shell --mosh", "Run in Terminal: frontier shell --mosh"))
@@ -2299,7 +2356,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func openTmuxSession(_ sender: NSMenuItem) {
         guard let sessionName = sender.representedObject as? String, isValidSessionName(sessionName) else { return }
-        let cmd = "\(shellQuote(resolveHelper("frontier-shell"))) -- \(shellQuote(sessionName))"
+        let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) -- \(shellQuote(sessionName))"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if !openCommandInTerminal(cmd) {
                 self?.showNativeErrorAlert(tr("Не удалось открыть окно", "Could Not Open Window"), sessionName)
@@ -2391,13 +2448,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     @objc func forceReconnect() {
         setTransientBadge("arrow.triangle.2.circlepath")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (rc, _) = runProcess(resolveHelper("frontier-shell"), args: ["--reconnect", "--force"], timeoutSec: 15.0)
-            _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
+            _ = runProcess(resolveHelper("frontier-shell"), args: ["--reconnect", "--force", "--no-restart-watcher"], timeoutSec: 28.0)
+            _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 10.0)
             let updated = loadCachedStatus(maxAgeSec: 60)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if let u = updated { self.latest = u }
-                if rc == 0 && (self.latest?.online ?? false) {
+                if self.latest?.online == true {
                     self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
                 } else {
                     self.clearTransientBadge()

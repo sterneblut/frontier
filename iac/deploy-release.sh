@@ -223,6 +223,23 @@ chown root:root /usr/local/bin /usr/local/lib 2>/dev/null || true
 chmod 755 /usr/local/bin /usr/local/lib 2>/dev/null || true
 install -m 755 "$REL_DIR/vps/bin/xdg-open" /usr/local/bin/xdg-open
 ln -sf /usr/local/bin/xdg-open /usr/local/bin/open
+ln -sf /usr/local/bin/xdg-open /usr/local/bin/to-mac
+if [[ -f "$REL_DIR/iac/configs/mosh_nodf.c" ]]; then
+  if ! command -v gcc >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc libc6-dev >/dev/null 2>&1 || true
+  fi
+  if command -v gcc >/dev/null 2>&1; then
+    install -d -m 755 -o root -g root /usr/local/lib/frontier
+    if gcc -shared -fPIC -O2 -Wall -Wextra "$REL_DIR/iac/configs/mosh_nodf.c" -o /usr/local/lib/frontier/.libmosh_nodf.so.new -ldl; then
+      chown root:root /usr/local/lib/frontier/.libmosh_nodf.so.new
+      chmod 755 /usr/local/lib/frontier/.libmosh_nodf.so.new
+      mv -Tf /usr/local/lib/frontier/.libmosh_nodf.so.new /usr/local/lib/frontier/libmosh_nodf.so
+    else
+      rm -f /usr/local/lib/frontier/.libmosh_nodf.so.new
+    fi
+  fi
+fi
 if [[ -f "$REL_DIR/vps/bin/code" ]]; then
   install -m 755 "$REL_DIR/vps/bin/code" /usr/local/bin/code
   ln -sf /usr/local/bin/code /usr/local/bin/cursor

@@ -1075,7 +1075,8 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIsNone(path_bad)
         self.assertIn("non-local", err_bad)
 
-        self.assertEqual(xdg.parse_args(["--", "-weird-name.pdf"]), ["-weird-name.pdf"])
+        self.assertEqual(xdg.parse_args(["--", "-weird-name.pdf"]), (["-weird-name.pdf"], False))
+        self.assertEqual(xdg.parse_args(["-R", "--", "-weird-name.pdf"]), (["-weird-name.pdf"], True))
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td).resolve()
@@ -1802,7 +1803,13 @@ EXPECTED_SETTINGS_SHA256=""
 
                 actions.clear()
                 self.assertEqual(xdg.handle_target(str(doc_f)), 1)
-                self.assertEqual(actions, ["open_synced"], "Registered synced file must NEVER fall back to ephemeral open_push_file cache")
+                self.assertEqual(actions, ["open_synced", "deliver_and_open_synced"], "Registered synced file may deliver directly into synced folder, NEVER ephemeral open_push_file cache")
+
+                unsafe_f = proj / "page.html"
+                unsafe_f.write_text("<h1>x</h1>", encoding="utf-8")
+                actions.clear()
+                self.assertEqual(xdg.handle_target(str(unsafe_f)), 1)
+                self.assertEqual(actions, ["open_synced"], "Unsafe synced extension must NOT call deliver_and_open_synced or open_push_file")
             finally:
                 xdg.PROJECTS_FILE = prev_xpf
                 xdg.send_request = prev_xsend
@@ -2091,10 +2098,11 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIsNone(diff_p)
         self.assertEqual(targets, [("/Users/alice/proj/src/app.ts", 42, 5)])
 
-        # 4. vps/bin/xdg-open consumes macOS -a / -b option values instead of treating app names as files
+        # 4. vps/bin/xdg-open consumes macOS -a / -b option values and supports -R / --reveal
         xdg_mod = load_mod("vps_xdg_wave5", REPO / "vps" / "bin" / "xdg-open")
-        self.assertEqual(xdg_mod.parse_args(["-a", "Google Chrome", "https://example.com"]), ["https://example.com"])
-        self.assertEqual(xdg_mod.parse_args(["-b", "com.apple.Preview", "report.pdf"]), ["report.pdf"])
+        self.assertEqual(xdg_mod.parse_args(["-a", "Google Chrome", "https://example.com"]), (["https://example.com"], False))
+        self.assertEqual(xdg_mod.parse_args(["-b", "com.apple.Preview", "report.pdf"]), (["report.pdf"], False))
+        self.assertEqual(xdg_mod.parse_args(["--reveal", "report.pdf"]), (["report.pdf"], True))
 
         # 5. Remote tmux session validation & Terminal.app control-char rejection + cc-auth-browser Wave-5 flags
         swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
@@ -3345,6 +3353,414 @@ EXPECTED_SETTINGS_SHA256=""
         )
         fs_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
         self.assertIn("--mosh-udp", fs_src)
+
+        # 9. Wave-9 invariants: NAT-proof tmux+Mosh login, 10s ControlMaster dead-peer detection,
+        #    dead-mux eviction in port-watcher & frontier-shell, root-isolated atomic `upgrade-claude`
+        self.assertIn("run_resilient_login", fs_src)
+        self.assertIn("frontier-login", fs_src)
+        self.assertIn("evict_dead_mux", fs_src)
+        self.assertIn("Paste code here if prompted", fs_src)
+        self.assertIn("upgrade-claude", fs_src)
+
+        mac_setup_src = (REPO / "mac" / "setup-mac.sh").read_text(encoding="utf-8")
+        linux_setup_src = (REPO / "linux" / "setup-linux-client.sh").read_text(encoding="utf-8")
+        for s_name, s_src in (("mac/setup-mac.sh", mac_setup_src), ("linux/setup-linux-client.sh", linux_setup_src)):
+            self.assertIn("ServerAliveInterval 5", s_src, f"{s_name} must use 5s keepalive for 10s dead-mux detection")
+            self.assertIn("ServerAliveCountMax 2", s_src, f"{s_name} must use count 2 for 10s dead-mux detection")
+
+        pw_src = (REPO / "mac" / "bin" / "cc-port-watcher.py").read_text(encoding="utf-8")
+        self.assertIn("_evict_dead_control_master", pw_src)
+        self.assertIn("_collect_dead_mosh_tombstones", pw_src)
+
+        cli_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
+        self.assertIn("upgrade-claude)", cli_src)
+        self.assertIn("mktemp -d /root/.frontier-claude-up.XXXXXX", cli_src)
+        self.assertIn("mv -Tf /usr/local/lib/frontier/.claude-real.new /usr/local/lib/frontier/claude-real", cli_src)
+        self.assertIn('b"\\x7fELF"', cli_src)
+
+        # 9a. Generated remote login scripts (with adversarial extra args) MUST pass `bash -n` cleanly!
+        r_ls = subprocess.run(
+            ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--print-login-scripts", "--email", "a'b$(id)\"x"],
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(r_ls.returncode, 0, r_ls.stderr)
+        login_inner_s, remote_login_s = r_ls.stdout.split("<<<FRONTIER_LOGIN_SCRIPT_SEP>>>\n", 1)
+        for label, scr in (("login_inner", login_inner_s), ("remote_login_cmd", remote_login_s)):
+            bn = subprocess.run(["bash", "-n"], input=scr, text=True, capture_output=True, timeout=5)
+            self.assertEqual(bn.returncode, 0, f"{label} bash -n failed: {bn.stderr}\n{scr}")
+        self.assertIn("tmux new-session -d -s frontier-login bash -lc ", remote_login_s)
+        self.assertNotIn('"bash -lc ', remote_login_s)
+
+        # 9b. Functional test of surgical detached wizard reaper (tall 50-row terminal, live git-diff safety,
+        #     multi-window safety, attached safety, post-login created safety)
+        r_reap = subprocess.run(
+            ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--print-reap-script"],
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(r_reap.returncode, 0, r_reap.stderr)
+        reap_sh = r_reap.stdout
+        bn_reap = subprocess.run(["bash", "-n"], input=reap_sh, text=True, capture_output=True, timeout=5)
+        self.assertEqual(bn_reap.returncode, 0, f"reap_sh bash -n failed: {bn_reap.stderr}")
+
+        with tempfile.TemporaryDirectory() as td_reap:
+            td_rp = Path(td_reap).resolve()
+            (td_rp / ".claude").mkdir()
+            creds = td_rp / ".claude" / ".credentials.json"
+            creds.write_text('{"oauth":"ok"}\n', encoding="utf-8")
+            cred_mt = int(creds.stat().st_mtime)
+            old_ts = cred_mt - 3600
+            new_ts = cred_mt + 60
+            killed_log = td_rp / "killed.txt"
+            fake_bin = td_rp / "bin"
+            fake_bin.mkdir()
+            fake_tmux = fake_bin / "tmux"
+            fake_tmux.write_text(
+                f"""#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+if args and args[0] == "list-sessions":
+    rows = [
+        "wiz_tall|0|{old_ts}|{old_ts}|1|1|claude|claude-real|99999|%1",
+        "wiz_attached|1|{old_ts}|{old_ts}|1|1|claude|claude-real|99999|%2",
+        "wiz_multiwin|0|{old_ts}|{old_ts}|2|1|claude|claude-real|99999|%3",
+        "live_diff|0|{new_ts}|{new_ts}|1|1|claude|claude-real|99999|%4",
+        "live_shell|0|{old_ts}|{old_ts}|1|1|shell|bash|99999|%5",
+        "frontier-login|0|{old_ts}|{old_ts}|1|1|login|claude-real|99999|%6",
+        "post_login_text|0|{new_ts}|{new_ts}|1|1|claude|claude-real|99999|%7",
+    ]
+    print("\\n".join(rows))
+elif args and args[0] == "capture-pane":
+    pane = args[args.index("-t") + 1]
+    if pane in ("%1", "%2", "%3", "%5", "%6", "%7"):
+        # Tall 50-row terminal: wizard prompt in row 12 followed by 38 blank rows!
+        print("\\n" * 10 + " Paste code here if prompted\\n >\\n" + "\\n" * 38)
+    elif pane == "%4":
+        # Live working session diffing frontier-shell (contains substring inside grep line, NOT standalone prompt)
+        print("+ if grep -Eq 'Paste code here if prompted' ; then\\n")
+elif args and args[0] == "kill-session":
+    t = args[args.index("-t") + 1]
+    with open({str(killed_log)!r}, "a", encoding="utf-8") as f:
+        f.write(t + "\\n")
+""",
+                encoding="utf-8",
+            )
+            fake_tmux.chmod(0o755)
+            r_exec = subprocess.run(
+                ["bash", "-c", reap_sh],
+                env={**os.environ, "HOME": str(td_rp), "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"},
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
+            killed = killed_log.read_text(encoding="utf-8").splitlines() if killed_log.is_file() else []
+            self.assertEqual(killed, ["=wiz_tall"], f"Only detached pre-login tall wizard should be reaped, got {killed}")
+
+        # 9c. Functional test: `frontier-shell --claude update` delegates to `frontier upgrade-claude`,
+        #     and `frontier-shell --login` fails non-zero (never false-positive 0) when frontier-login.rc is absent
+        with tempfile.TemporaryDirectory() as td_up:
+            td_up_p = Path(td_up).resolve()
+            fdir = td_up_p / ".frontier"
+            fbin = fdir / "bin"
+            fbin.mkdir(parents=True)
+            (fdir / "target.env").write_text("CC_EXPECTED_IPV4='203.0.113.10'\nFRONTIER_WRAP_CLAUDE='1'\n", encoding="utf-8")
+            (td_up_p / ".claude").mkdir()
+            (td_up_p / ".claude" / ".credentials.json").write_text('{"stale":"1"}\n', encoding="utf-8")
+            fake_cli = fbin / "frontier"
+            fake_cli.write_text("#!/bin/sh\necho \"FAKE_FRONTIER_CALLED:$*\"\n", encoding="utf-8")
+            fake_cli.chmod(0o755)
+            r_up = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--claude", "update"],
+                env={**os.environ, "HOME": str(td_up_p)},
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(r_up.returncode, 0, r_up.stderr)
+            self.assertIn("FAKE_FRONTIER_CALLED:upgrade-claude", r_up.stdout)
+
+            # Mock cc-auth-browser & ssh so `--login` exercises non-zero rc when frontier-login.rc is missing
+            fake_auth = fbin / "cc-auth-browser"
+            fake_auth.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_auth.chmod(0o755)
+            fake_ssh_dir = td_up_p / "mbin"
+            fake_ssh_dir.mkdir()
+            fake_ssh = fake_ssh_dir / "ssh"
+            fake_ssh.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  *frontier-login.rc*) echo 1; exit 0 ;;\n"
+                "  *) exit 0 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_ssh.chmod(0o755)
+            r_login_fail = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--login"],
+                env={**os.environ, "HOME": str(td_up_p), "PATH": f"{fake_ssh_dir}:{os.environ.get('PATH', '')}"},
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(r_login_fail.returncode, 1, f"Missing frontier-login.rc must return 1, got {r_login_fail.returncode}")
+
+            # 9d. `--login-and-start` must propagate non-zero login failure (never start claude) and
+            #     transition cleanly when auth succeeds or is already logged in.
+            r_las_fail = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--login-and-start"],
+                env={**os.environ, "HOME": str(td_up_p), "PATH": f"{fake_ssh_dir}:{os.environ.get('PATH', '')}"},
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(r_las_fail.returncode, 1, f"--login-and-start must fail when login fails, got {r_las_fail.returncode}")
+
+            # When auth status reports loggedIn=true, --login-and-start skips login and execs normal frontier-shell (non-TTY bash -l)
+            fake_ssh.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  *\"auth status\"*) echo '{\"loggedIn\": true}'; exit 0 ;;\n"
+                "  *\"exec bash -l\"*) echo 'TRANSITIONED_TO_SHELL_OK'; exit 0 ;;\n"
+                "  *) exit 0 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_ssh.chmod(0o755)
+            r_las_ok = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--login-and-start"],
+                env={**os.environ, "HOME": str(td_up_p), "PATH": f"{fake_ssh_dir}:{os.environ.get('PATH', '')}"},
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(r_las_ok.returncode, 0, r_las_ok.stderr)
+            self.assertIn("TRANSITIONED_TO_SHELL_OK", r_las_ok.stdout)
+
+        # 9e. Ensure zero raw wildcard `rm -f "$HOME"/.frontier/cm-*` remain in frontier-shell,
+        #     and FrontierApp.swift uses --login-and-start, clean clear+exec, comfortable 136x40 geometry,
+        #     fixed forceReconnect, and inline Folders submenu
+        self.assertNotIn('rm -f "$HOME"/.frontier/cm-*', fs_src)
+        self.assertNotIn('set-option -t "=$PICKED"', fs_src)
+        self.assertNotIn("set-option -t '=frontier-login'", fs_src)
+        self.assertIn("libmosh_nodf.so", fs_src)
+        self.assertIn("--mosh-stall-timeout", fs_src)
+        self.assertIn("ACTIVE_MOSH_SPID", fs_src)
+        self.assertIn("-o ControlMaster=no -o ControlPath=none", fs_src)
+
+        app_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
+        self.assertIn("--login-and-start", app_src)
+        self.assertIn("clear 2>/dev/null || true; exec ", app_src)
+        self.assertIn("number of columns of newTab to 136", app_src)
+        self.assertIn("focusExistingLoginTerminal", app_src)
+        self.assertIn("buildFoldersSubmenu", app_src)
+        self.assertIn('"--no-restart-watcher"', app_src)
+
+        # 9f. Host frontier-vps-sync isolation, context7 removal, and frontier pull
+        for s_name, s_src in (("mac/setup-mac.sh", mac_setup_src), ("linux/setup-linux-client.sh", linux_setup_src)):
+            self.assertIn("Host frontier-vps-sync", s_src, f"{s_name} must define isolated bulk sync SSH host")
+            self.assertIn("IPQoS throughput", s_src)
+        owner_cfg = json.loads((REPO / "iac" / "configs" / "claude-settings-owner.json").read_text(encoding="utf-8"))
+        self.assertNotIn("context7@claude-plugins-official", owner_cfg.get("enabledPlugins") or {})
+        self.assertIn("pull)", cli_src)
+        self.assertIn("frontier-vps-sync", cli_src)
+
+        # 9g. Linux compile + LD_PRELOAD functional verification of iac/configs/mosh_nodf.c
+        mosh_nodf_c = REPO / "iac" / "configs" / "mosh_nodf.c"
+        self.assertTrue(mosh_nodf_c.is_file())
+        if sys.platform.startswith("linux") and shutil.which("gcc"):
+            with tempfile.TemporaryDirectory() as td_c:
+                so_path = Path(td_c) / "libmosh_nodf.so"
+                cr = subprocess.run(
+                    ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", str(mosh_nodf_c), "-o", str(so_path), "-ldl"],
+                    text=True, capture_output=True, timeout=15,
+                )
+                self.assertEqual(cr.returncode, 0, f"mosh_nodf.c compile failed: {cr.stderr}")
+                probe = subprocess.run(
+                    [
+                        sys.executable, "-c",
+                        "import os, socket; "
+                        "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+                        "s.setsockopt(socket.IPPROTO_IP, 10, 2); "
+                        "v = s.getsockopt(socket.IPPROTO_IP, 10); "
+                        "lp = os.environ.get('LD_PRELOAD'); "
+                        "print(f'MTU_DISC={v} LD_PRELOAD={lp}'); "
+                        "assert v == 0, f'expected IP_PMTUDISC_DONT (0), got {v}'; "
+                        "assert lp is None, f'LD_PRELOAD leaked to main(): {lp}'",
+                    ],
+                    env={**os.environ, "LD_PRELOAD": str(so_path)},
+                    text=True, capture_output=True, timeout=10,
+                )
+                self.assertEqual(probe.returncode, 0, f"libmosh_nodf.so probe failed: {probe.stdout} {probe.stderr}")
+
+        # 9h. Bridge file-delivery edge cases: deliver_and_open_synced + save_to_downloads (collision-free & safe)
+        with tempfile.TemporaryDirectory() as td_f:
+            td_fp = Path(td_f).resolve()
+            proj_dir = td_fp / "myproj"
+            proj_dir.mkdir()
+            dl_dir = td_fp / "Downloads"
+            dl_dir.mkdir()
+            pjson = td_fp / "projects.json"
+            pjson.write_text(json.dumps({"projects": [{"name": "myproj", "local": str(proj_dir), "remote": "/home/claude/projects/myproj"}]}), encoding="utf-8")
+            old_env = {k: os.environ.get(k) for k in ("CC_BRIDGE_PROJECTS_FILE", "CC_BRIDGE_DOWNLOADS_DIR", "CC_BRIDGE_DRY_RUN")}
+            try:
+                os.environ["CC_BRIDGE_PROJECTS_FILE"] = str(pjson)
+                os.environ["CC_BRIDGE_DOWNLOADS_DIR"] = str(dl_dir)
+                os.environ["CC_BRIDGE_DRY_RUN"] = "1"
+                spec = importlib.util.spec_from_file_location("cc_mac_bridge_w9", str(REPO / "mac" / "bin" / "cc-mac-bridge.py"))
+                assert spec and spec.loader
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+
+                # Instant delivery of newly created server report before Mutagen finishes staging
+                b64_pdf = base64.b64encode(b"%PDF-1.4\n%test\n").decode("ascii")
+                r_del = mod.handle_payload({
+                    "action": "deliver_and_open_synced",
+                    "project": "myproj",
+                    "rel_path": "out/Отчёт_28_12.pdf",
+                    "data_b64": b64_pdf,
+                    "reveal": False,
+                })
+                self.assertTrue(r_del.get("ok"), r_del)
+                self.assertEqual((proj_dir / "out" / "Отчёт_28_12.pdf").read_bytes(), b"%PDF-1.4\n%test\n")
+
+                # Must NOT overwrite existing local file on Mac!
+                (proj_dir / "out" / "Отчёт_28_12.pdf").write_bytes(b"LOCAL_EDITED_BYTES")
+                r_no_ow = mod.handle_payload({
+                    "action": "deliver_and_open_synced",
+                    "project": "myproj",
+                    "rel_path": "out/Отчёт_28_12.pdf",
+                    "data_b64": b64_pdf,
+                    "reveal": False,
+                })
+                self.assertTrue(r_no_ow.get("ok"), r_no_ow)
+                self.assertEqual((proj_dir / "out" / "Отчёт_28_12.pdf").read_bytes(), b"LOCAL_EDITED_BYTES")
+
+                # Hidden VCS/tool config paths, dotdirs, bundles, directories, and trailing-dot bypasses must be refused
+                for bad_rel in (".git/config", ".vscode/tasks.json", "foo.workflow/run.txt", "evil.command.", "report.pdf."):
+                    r_bad_rel = mod.handle_payload({
+                        "action": "deliver_and_open_synced",
+                        "project": "myproj",
+                        "rel_path": bad_rel,
+                        "data_b64": b64_pdf,
+                        "reveal": True if bad_rel != "report.pdf." else False,
+                    })
+                    self.assertFalse(r_bad_rel.get("ok"), f"Must reject {bad_rel}")
+                self.assertFalse((proj_dir / "report.pdf.").exists())
+
+                # Existing directory at rel_path must be refused
+                (proj_dir / "fake.pdf").mkdir()
+                r_dir_target = mod.handle_payload({
+                    "action": "deliver_and_open_synced",
+                    "project": "myproj",
+                    "rel_path": "fake.pdf",
+                    "data_b64": b64_pdf,
+                    "reveal": False,
+                })
+                self.assertFalse(r_dir_target.get("ok"))
+
+                # Symlink ancestor under project root must be refused
+                sym_dir = proj_dir / "escape"
+                sym_dir.symlink_to(td_fp)
+                r_sym = mod.handle_payload({
+                    "action": "deliver_and_open_synced",
+                    "project": "myproj",
+                    "rel_path": "escape/pwn.pdf",
+                    "data_b64": b64_pdf,
+                    "reveal": False,
+                })
+                self.assertFalse(r_sym.get("ok"))
+
+                # save_to_downloads (`to-mac` / `open -R`) saves collision-free & refuses dangerous extensions (incl. trailing dots/spaces)
+                b64_zip = base64.b64encode(b"PK\x03\x04dummy").decode("ascii")
+                r_dl1 = mod.handle_payload({"action": "save_to_downloads", "filename": "отчёт.zip", "data_b64": b64_zip})
+                r_dl2 = mod.handle_payload({"action": "save_to_downloads", "filename": "отчёт.zip", "data_b64": b64_zip})
+                self.assertTrue(r_dl1.get("ok") and r_dl2.get("ok"), (r_dl1, r_dl2))
+                self.assertNotEqual(r_dl1["path"], r_dl2["path"])
+                self.assertTrue(Path(r_dl1["path"]).is_file() and Path(r_dl2["path"]).is_file())
+                for bad_dl in ("evil.command", "evil.command.", "evil.app.", "evil.pkg...", "evil.command .", "evil.webloc."):
+                    r_bad = mod.handle_payload({"action": "save_to_downloads", "filename": bad_dl, "data_b64": b64_zip})
+                    self.assertFalse(r_bad.get("ok"), f"save_to_downloads must reject {bad_dl!r}")
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        # 9i. Pass-2 regressions: REMOTE_PROBE_PY executes cleanly (has `import sys`),
+        #     evict_dead_mux runs cleanly on stock /usr/bin/python3 (3.9.6),
+        #     --login-and-start uses /usr/local/bin/claude (not claude-real) and fails closed on rc=77,
+        #     xdg-open allows mirrored project-root symlink while refusing arbitrary symlinks,
+        #     and bin/frontier enforces --safe-links + process-group kill + openrsync/GNU rsync quoting.
+        pw_mod = load_mod("cc_port_watcher_w9", REPO / "mac" / "bin" / "cc-port-watcher.py")
+        r_probe_exec = subprocess.run(
+            [sys.executable, "-c", pw_mod.REMOTE_PROBE_PY, "99999999"],
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(r_probe_exec.returncode, 0, f"REMOTE_PROBE_PY failed: {r_probe_exec.stderr}")
+        probe_obj = json.loads(r_probe_exec.stdout.strip())
+        self.assertIn("ports", probe_obj)
+        self.assertIn("tmuxSessions", probe_obj)
+
+        # Stock /usr/bin/python3 compatibility for evict_dead_mux()
+        ev_start = fs_src.index("evict_dead_mux() {")
+        ev_py_start = fs_src.index("<<'PY'", ev_start)
+        ev_py_body = fs_src[fs_src.index("\n", ev_py_start) + 1 : fs_src.index("\nPY\n", ev_py_start)]
+        sys_py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+        with tempfile.TemporaryDirectory() as td_ev:
+            r_ev = subprocess.run(
+                [sys_py, "-c", ev_py_body, "nonexistent-frontier-alias"],
+                env={**os.environ, "HOME": td_ev},
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(r_ev.returncode, 0, f"evict_dead_mux crashed on {sys_py}: {r_ev.stderr}")
+
+        # --login-and-start must call /usr/local/bin/claude (never claude-real) and fail closed on exit 77
+        self.assertIn("'/usr/local/bin/claude auth status 2>/dev/null'", fs_src)
+        self.assertNotIn("claude-real auth status", fs_src)
+        with tempfile.TemporaryDirectory() as td_77:
+            td_77p = Path(td_77).resolve()
+            (td_77p / ".frontier" / "bin").mkdir(parents=True)
+            (td_77p / ".frontier" / "target.env").write_text("CC_EXPECTED_IPV4='203.0.113.10'\n", encoding="utf-8")
+            mbin = td_77p / "mbin"
+            mbin.mkdir()
+            fssh = mbin / "ssh"
+            fssh.write_text("#!/bin/sh\nexit 77\n", encoding="utf-8")
+            fssh.chmod(0o755)
+            r_77 = subprocess.run(
+                ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--login-and-start"],
+                env={**os.environ, "HOME": str(td_77p), "PATH": f"{mbin}:{os.environ.get('PATH', '')}"},
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(r_77.returncode, 77, f"--login-and-start must propagate rc=77 fail-closed, got {r_77.returncode}")
+
+        # xdg-open allows mirrored project-root symlink while refusing arbitrary symlinks
+        xdg_w9 = load_mod("vps_xdg_open_w9", REPO / "vps" / "bin" / "xdg-open")
+        with tempfile.TemporaryDirectory() as td_sym:
+            td_sp = Path(td_sym).resolve()
+            real_proj = td_sp / "projects" / "demo"
+            real_proj.mkdir(parents=True)
+            mirrored = td_sp / "Users" / "me" / "demo"
+            mirrored.parent.mkdir(parents=True)
+            mirrored.symlink_to(real_proj)
+            arb_link = td_sp / "arb_link"
+            arb_link.symlink_to(td_sp)
+            pjson_s = td_sp / "projects.json"
+            pjson_s.write_text(json.dumps({"projects": [{"name": "demo", "local": str(mirrored), "remote": str(real_proj)}]}), encoding="utf-8")
+            prev_xpf = xdg_w9.PROJECTS_FILE
+            prev_xsend = xdg_w9.send_request
+            seen_req = []
+            xdg_w9.PROJECTS_FILE = pjson_s
+            xdg_w9.send_request = lambda payload: (seen_req.append(payload) or {"ok": True})
+            try:
+                self.assertEqual(xdg_w9.handle_target(str(mirrored)), 0)
+                self.assertEqual(len(seen_req), 1)
+                self.assertEqual(seen_req[0]["action"], "open_synced_dir")
+                seen_req.clear()
+                self.assertEqual(xdg_w9.handle_target(str(arb_link)), 1)
+                self.assertEqual(seen_req, [])
+            finally:
+                xdg_w9.PROJECTS_FILE = prev_xpf
+                xdg_w9.send_request = prev_xsend
+
+        # CLIENT_MOSH_TOMBSTONE & ACTIVE_MOSH_SPID must be initialized before run_resilient_login() (set -u safe)
+        self.assertLess(fs_src.index("CLIENT_MOSH_TOMBSTONE="), fs_src.index("run_resilient_login() {"))
+        self.assertLess(fs_src.index("ACTIVE_MOSH_SPID="), fs_src.index("run_resilient_login() {"))
+
+        self.assertIn("--safe-links", cli_src)
+        self.assertIn("--no-devices", cli_src)
+        self.assertIn("openrsync", cli_src)
+        self.assertIn('kill -TERM -- "-${old_spid}"', cli_src)
 
 
 if __name__ == "__main__":

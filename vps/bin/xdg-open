@@ -8,11 +8,13 @@ and local `file:///...` URIs emitted by Linux tools.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import socket
 import sys
 import time
+import zipfile
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -22,8 +24,9 @@ DEFAULT_REMOTE_ROOT = Path("/home/claude/frontier").resolve()
 MAX_PUSH_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
 SAFE_OPEN_EXTS = {
     ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
-    ".csv", ".xlsx", ".docx", ".pptx",
-    ".txt", ".md", ".json", ".mp4", ".mov",
+    ".csv", ".tsv", ".xlsx", ".docx", ".pptx", ".odt", ".ods", ".odp", ".rtf",
+    ".txt", ".md", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".log", ".sql",
+    ".mp4", ".mov", ".mp3", ".wav", ".m4a",
 }
 
 POLICY_REFUSAL_MARKERS = (
@@ -109,8 +112,41 @@ def unwrap_file_uri(arg: str) -> tuple[str | None, str | None]:
     return path, None
 
 
-def handle_target(arg: str) -> int:
+def zip_directory_bounded(root: Path, max_bytes: int) -> tuple[bytes | None, str | None]:
+    buf = io.BytesIO()
+    total_raw = 0
+    file_count = 0
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for dp, dns, fns in os.walk(root, followlinks=False):
+            dp_p = Path(dp)
+            dns[:] = [d for d in dns if not (dp_p / d).is_symlink()]
+            for fn in fns:
+                fp = dp_p / fn
+                if fp.is_symlink() or not fp.is_file():
+                    continue
+                try:
+                    sz = fp.stat().st_size
+                except OSError:
+                    continue
+                total_raw += sz
+                if total_raw > max_bytes * 2:
+                    return None, f"directory exceeds transfer cap — pull directly from your computer: frontier pull {root}"
+                rel = fp.relative_to(root.parent)
+                zf.write(fp, arcname=str(rel))
+                file_count += 1
+    if file_count == 0:
+        return None, f"directory has no regular files to transfer: {root}"
+    raw = buf.getvalue()
+    if len(raw) > max_bytes:
+        return None, f"zip archive exceeds 50 MiB bridge cap ({len(raw)} bytes) — pull directly from your computer: frontier pull {root}"
+    return raw, None
+
+
+def handle_target(arg: str, *, reveal: bool = False, force_downloads: bool = False) -> int:
     if arg.startswith(("http://", "https://")):
+        if force_downloads:
+            print(f"to-mac error: URLs cannot be downloaded to Downloads (use 'open {arg}')", file=sys.stderr)
+            return 2
         res = send_request({"action": "open_url", "url": arg})
         if not res.get("ok"):
             print(f"cc-open error: {res.get('error', 'unknown')}", file=sys.stderr)
@@ -124,59 +160,116 @@ def handle_target(arg: str) -> int:
             return 1
         arg = unwrapped
 
-    p = Path(arg).expanduser()
-    p = (Path.cwd() / p).resolve() if not p.is_absolute() else p.resolve()
+    raw_p = Path(arg).expanduser()
+    raw_abs = (Path.cwd() / raw_p) if not raw_p.is_absolute() else raw_p
+    p = raw_abs.resolve()
+    if raw_abs.is_symlink():
+        # Allow Frontier's own mirrored client symlink pointing to a registered
+        # project root while continuing to refuse all other symlinks.
+        synced_roots = {root for _, root in load_synced_projects()}
+        if p not in synced_roots:
+            print(f"cc-open error: symlinks are refused: {raw_abs}", file=sys.stderr)
+            return 1
 
     if not p.exists():
         print(f"cc-open error: file not found: {p}", file=sys.stderr)
         return 1
     if p.is_dir():
+        if not force_downloads:
+            for proj_name, remote_root in load_synced_projects():
+                try:
+                    rel = p.relative_to(remote_root)
+                    rel_s = "." if str(rel) == "." else str(rel)
+                    res = send_request({"action": "open_synced_dir", "project": proj_name, "rel_path": rel_s, "reveal": reveal})
+                    if res.get("ok"):
+                        return 0
+                    err_msg = str(res.get("error") or "synced directory unavailable locally")
+                    if "synced project root not registered" in err_msg:
+                        continue
+                    print(f"cc-open error: {err_msg}", file=sys.stderr)
+                    return 1
+                except ValueError:
+                    continue
+        if force_downloads or reveal:
+            zip_bytes, zerr = zip_directory_bounded(p, MAX_PUSH_BYTES)
+            if zerr or zip_bytes is None:
+                print(f"cc-open error: {zerr}", file=sys.stderr)
+                return 1
+            res = send_request({
+                "action": "save_to_downloads",
+                "filename": f"{p.name}.zip",
+                "data_b64": base64.b64encode(zip_bytes).decode("ascii"),
+                "reveal": True,
+            })
+            if not res.get("ok"):
+                print(f"cc-open error: {res.get('error', 'unknown')}", file=sys.stderr)
+                return 1
+            if res.get("path"):
+                print(res["path"])
+            return 0
+        print(f"cc-open error: opening unsynced directories is refused (use 'to-mac {p}' or 'frontier pull {p}')", file=sys.stderr)
+        return 1
+
+    # Check if file resides inside any synced project directory.
+    if not force_downloads:
         for proj_name, remote_root in load_synced_projects():
             try:
                 rel = p.relative_to(remote_root)
-                rel_s = "." if str(rel) == "." else str(rel)
-                res = send_request({"action": "open_synced_dir", "project": proj_name, "rel_path": rel_s})
+                res = send_request({"action": "open_synced", "project": proj_name, "rel_path": str(rel), "reveal": reveal})
                 if res.get("ok"):
                     return 0
-                err_msg = str(res.get("error") or "synced directory unavailable locally")
+                err_msg = str(res.get("error") or "synced file unavailable locally")
                 if "synced project root not registered" in err_msg:
                     continue
+                if "synced file not yet present locally" in err_msg:
+                    ext = p.suffix.lower()
+                    if not reveal and ext not in SAFE_OPEN_EXTS:
+                        print(f"cc-open error: extension '{ext or '(none)'}' is not in safe allowlist", file=sys.stderr)
+                        return 1
+                    size = p.stat().st_size
+                    if size <= MAX_PUSH_BYTES:
+                        dres = send_request({
+                            "action": "deliver_and_open_synced",
+                            "project": proj_name,
+                            "rel_path": str(rel),
+                            "data_b64": base64.b64encode(p.read_bytes()).decode("ascii"),
+                            "reveal": reveal,
+                        })
+                        if dres.get("ok"):
+                            return 0
+                        err_msg = str(dres.get("error") or err_msg)
                 print(f"cc-open error: {err_msg}", file=sys.stderr)
                 return 1
             except ValueError:
                 continue
-        print(f"cc-open error: opening directories is refused for safety: {p}", file=sys.stderr)
+
+    size = p.stat().st_size
+    if size > MAX_PUSH_BYTES:
+        print(f"cc-open error: file exceeds 50 MiB bridge cap ({size} bytes) — pull directly from your computer: frontier pull {p}", file=sys.stderr)
         return 1
 
-    # Check if file resides inside any synced project directory.
-    # Never fall through to the ephemeral 24h cache for registered synced projects
-    # (editing a cached copy instead of the live synced file would silently lose edits).
-    for proj_name, remote_root in load_synced_projects():
-        try:
-            rel = p.relative_to(remote_root)
-            res = send_request({"action": "open_synced", "project": proj_name, "rel_path": str(rel)})
-            if res.get("ok"):
-                return 0
-            err_msg = str(res.get("error") or "synced file unavailable locally")
-            if "synced project root not registered" in err_msg:
-                continue
-            print(f"cc-open error: {err_msg}", file=sys.stderr)
+    # `to-mac` or `open -R` on an unsynced server file saves safely into client ~/Downloads and reveals in Finder
+    if force_downloads or reveal:
+        res = send_request({
+            "action": "save_to_downloads",
+            "filename": p.name,
+            "data_b64": base64.b64encode(p.read_bytes()).decode("ascii"),
+            "reveal": True,
+        })
+        if not res.get("ok"):
+            print(f"cc-open error: {res.get('error', 'unknown')}", file=sys.stderr)
             return 1
-        except ValueError:
-            continue
+        if res.get("path"):
+            print(res["path"])
+        return 0
 
     # Fast-fail locally before reading or base64-encoding disallowed file extensions
     ext = p.suffix.lower()
     if ext not in SAFE_OPEN_EXTS:
-        print(f"cc-open error: extension '{ext or '(none)'}' is not in safe allowlist", file=sys.stderr)
+        print(f"cc-open error: extension '{ext or '(none)'}' is not in safe allowlist (use 'to-mac {p}' or 'open -R {p}' to save & reveal in Downloads)", file=sys.stderr)
         return 1
 
     # Otherwise stream file bytes into client's auto-cleaned cache
-    size = p.stat().st_size
-    if size > MAX_PUSH_BYTES:
-        print(f"cc-open error: file exceeds 50 MiB push cap ({size} bytes)", file=sys.stderr)
-        return 1
-
     data_b64 = base64.b64encode(p.read_bytes()).decode("ascii")
     res = send_request({
         "action": "open_push_file",
@@ -189,14 +282,19 @@ def handle_target(arg: str) -> int:
     return 0
 
 
-def parse_args(argv: list[str]) -> list[str]:
+def parse_args(argv: list[str]) -> tuple[list[str], bool]:
     targets: list[str] = []
+    reveal = False
     after_dd = False
     i = 0
     while i < len(argv):
         a = argv[i]
         if not after_dd and a == "--":
             after_dd = True
+            i += 1
+            continue
+        if not after_dd and a in ("-R", "--reveal"):
+            reveal = True
             i += 1
             continue
         if not after_dd and a in ("-a", "-b"):
@@ -207,17 +305,24 @@ def parse_args(argv: list[str]) -> list[str]:
             continue
         targets.append(a)
         i += 1
-    return targets
+    return targets, reveal
 
 
 def main() -> int:
-    args = parse_args(sys.argv[1:])
+    invoked = Path(sys.argv[0]).name
+    force_downloads = (invoked == "to-mac")
+    args, reveal = parse_args(sys.argv[1:])
+    if force_downloads:
+        reveal = True
     if not args:
-        print("Usage: open [--] <file_or_url...>", file=sys.stderr)
+        if force_downloads:
+            print("Usage: to-mac [--] <file_or_dir...>", file=sys.stderr)
+        else:
+            print("Usage: open [-R] [--] <file_or_url...>", file=sys.stderr)
         return 2
     rc = 0
     for arg in args:
-        rc |= handle_target(arg)
+        rc |= handle_target(arg, reveal=reveal, force_downloads=force_downloads)
     return rc
 
 

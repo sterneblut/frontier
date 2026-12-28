@@ -280,7 +280,7 @@ chmod 644 /etc/profile.d/00-frontier-locale.sh
 echo "--- [2/8] APT packages (profile=${RESOLVED_PROFILE}, core + mosh + chrony + QA tools) ---"
 apt-get update -qq
 APT_PKGS=(
-  chrony nftables tmux mosh autossh xvfb openbox at-spi2-core libatk-adaptor xclip wl-clipboard qrencode age git gh rsync
+  chrony nftables tmux mosh autossh xvfb openbox at-spi2-core libatk-adaptor xclip wl-clipboard qrencode age git gh rsync gcc libc6-dev
   dbus-user-session systemd-resolved
   ripgrep fd-find jq ffmpeg tesseract-ocr tesseract-ocr-eng
   qpdf pandoc shellcheck btop bat fzf
@@ -695,6 +695,14 @@ fi
 
 install -m 755 "$STAGE/vps/bin/xdg-open" /usr/local/bin/xdg-open
 ln -sf /usr/local/bin/xdg-open /usr/local/bin/open
+ln -sf /usr/local/bin/xdg-open /usr/local/bin/to-mac
+if [[ -f "$STAGE/iac/configs/mosh_nodf.c" ]] && command -v gcc >/dev/null 2>&1; then
+  install -d -m 755 -o root -g root /usr/local/lib/frontier
+  gcc -shared -fPIC -O2 -Wall -Wextra "$STAGE/iac/configs/mosh_nodf.c" -o /usr/local/lib/frontier/.libmosh_nodf.so.new -ldl
+  chown root:root /usr/local/lib/frontier/.libmosh_nodf.so.new
+  chmod 755 /usr/local/lib/frontier/.libmosh_nodf.so.new
+  mv -Tf /usr/local/lib/frontier/.libmosh_nodf.so.new /usr/local/lib/frontier/libmosh_nodf.so
+fi
 install -m 755 "$STAGE/vps/bin/code" /usr/local/bin/code
 ln -sf /usr/local/bin/code /usr/local/bin/cursor
 install -m 755 "$STAGE/vps/bin/pbcopy" /usr/local/bin/pbcopy

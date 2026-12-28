@@ -43,6 +43,7 @@ TARGET_ENV_FILE = FRONTIER_DIR / "target.env"
 PROJECTS_FILE = Path(os.environ.get("CC_BRIDGE_PROJECTS_FILE") or (FRONTIER_DIR / "projects.json"))
 MIRRORED_PORTS_FILE = FRONTIER_DIR / "mirrored-ports.json"
 CACHE_DIR = FRONTIER_DIR / "remote-open-cache"
+DOWNLOADS_DIR = Path(os.environ.get("CC_BRIDGE_DOWNLOADS_DIR") or (HOME / "Downloads"))
 SSH_ALIAS = os.environ.get("CC_SSH_ALIAS") or "frontier-vps"
 
 MAX_CACHE_BYTES = 200 * 1024 * 1024  # 200 MiB
@@ -63,8 +64,15 @@ _LAST_CONFIRM_DENY_TS = -1e9
 # Strictly non-active document/media/text formats (no .html/.htm/.svg, no legacy macro .doc/.xls/.ppt)
 SAFE_OPEN_EXTS = {
     ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
-    ".csv", ".xlsx", ".docx", ".pptx",
-    ".txt", ".md", ".json", ".mp4", ".mov",
+    ".csv", ".tsv", ".xlsx", ".docx", ".pptx", ".odt", ".ods", ".odp", ".rtf",
+    ".txt", ".md", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".log", ".sql",
+    ".mp4", ".mov", ".mp3", ".wav", ".m4a",
+}
+# Extensions refused even for reveal-only ~/Downloads delivery (macOS/Windows executables & launchers)
+UNSAFE_DOWNLOAD_EXTS = {
+    ".app", ".pkg", ".dmg", ".command", ".action", ".workflow", ".scpt", ".scptd",
+    ".terminal", ".webloc", ".inetloc", ".url", ".exe", ".msi", ".bat", ".cmd",
+    ".ps1", ".vbs", ".jar", ".lnk",
 }
 
 
@@ -540,8 +548,9 @@ def handle_payload(req: dict) -> dict:
         proj_root, mut_name = resolve_project_entry(req.get("project"))
         if proj_root is None:
             return {"ok": False, "error": "synced project root not registered"}
+        reveal = bool(req.get("reveal"))
         rel = str(req.get("rel_path") or "").lstrip("/")
-        if ".." in Path(rel).parts:
+        if not rel or ".." in Path(rel).parts:
             return {"ok": False, "error": "path escapes project root"}
         raw_target = proj_root / rel
         if not wait_for_synced_path(raw_target, mut_name, dry_run):
@@ -553,18 +562,131 @@ def handle_payload(req: dict) -> dict:
             target.relative_to(proj_root)
         except (OSError, ValueError):
             return {"ok": False, "error": "path escapes project root"}
-        err = validate_safe_file(raw_target) or validate_safe_file(target)
-        if err:
-            return {"ok": False, "error": err}
+        if reveal:
+            if target.is_dir():
+                return {"ok": False, "error": "directories and bundles are refused"}
+            if any(part.lower().endswith((".app", ".pkg", ".bundle", ".framework")) for part in target.parts):
+                return {"ok": False, "error": "application bundles are refused"}
+        else:
+            err = validate_safe_file(raw_target) or validate_safe_file(target)
+            if err:
+                return {"ok": False, "error": err}
         if dry_run:
-            return {"ok": True, "route": "open-synced", "path": str(target)}
-        spawn_detached([open_cmd(), str(target)])
-        return {"ok": True, "route": "open-synced", "path": str(target)}
+            return {"ok": True, "route": "reveal-synced" if reveal else "open-synced", "path": str(target)}
+        if reveal and sys.platform == "darwin":
+            spawn_detached(["/usr/bin/open", "-R", str(target)])
+        elif reveal:
+            spawn_detached([open_cmd(), str(target.parent)])
+        else:
+            spawn_detached([open_cmd(), str(target)])
+        return {"ok": True, "route": "reveal-synced" if reveal else "open-synced", "path": str(target)}
+
+    if action == "deliver_and_open_synced":
+        proj_root, _ = resolve_project_entry(req.get("project"))
+        if proj_root is None:
+            return {"ok": False, "error": "synced project root not registered"}
+        reveal = bool(req.get("reveal"))
+        rel = str(req.get("rel_path") or "").lstrip("/")
+        rel_p = Path(rel)
+        if not rel or rel_p.is_absolute() or ".." in rel_p.parts:
+            return {"ok": False, "error": "path escapes project root"}
+        if any(part.startswith(".") for part in rel_p.parts):
+            return {"ok": False, "error": "hidden paths and dotfiles are refused for direct delivery"}
+        bundle_exts = (".app", ".pkg", ".bundle", ".framework", ".workflow", ".action", ".scptd", ".prefpane", ".plugin", ".saver")
+        if any(part.rstrip(". ").lower().endswith(bundle_exts) for part in rel_p.parts):
+            return {"ok": False, "error": "application bundles are refused"}
+        clean_name = rel_p.name.rstrip(". ")
+        if not clean_name or rel_p.name != clean_name:
+            return {"ok": False, "error": "invalid filename"}
+        ext = Path(clean_name).suffix.lower()
+        all_exts = {s.lower() for s in Path(clean_name).suffixes} | {rel_p.suffix.lower()}
+        if not reveal and ext not in SAFE_OPEN_EXTS:
+            return {"ok": False, "error": f"extension '{ext or '(none)'}' is not in safe allowlist"}
+        if reveal and (ext in UNSAFE_DOWNLOAD_EXTS or (all_exts & UNSAFE_DOWNLOAD_EXTS)):
+            return {"ok": False, "error": f"extension '{ext}' is refused for safety"}
+        b64 = str(req.get("data_b64") or "")
+        try:
+            data = base64.b64decode(b64, validate=True)
+        except Exception:
+            return {"ok": False, "error": "invalid base64"}
+        if len(data) > 50 * 1024 * 1024:
+            return {"ok": False, "error": "payload too large"}
+        # Walk every ancestor component under proj_root and refuse any symlink
+        cur = proj_root
+        for part in rel_p.parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                return {"ok": False, "error": "symlinks are refused"}
+            if cur.exists() and not cur.is_dir():
+                return {"ok": False, "error": "invalid parent directory"}
+        raw_target = proj_root / rel_p
+        if raw_target.is_symlink():
+            return {"ok": False, "error": "symlinks are refused"}
+        created_new = False
+        if not raw_target.exists():
+            raw_target.parent.mkdir(parents=True, exist_ok=True)
+            if has_symlink_under(proj_root, raw_target.parent):
+                return {"ok": False, "error": "symlinks are refused"}
+            fd, tmp_name = tempfile.mkstemp(dir=str(raw_target.parent), prefix=".frontier-deliver.")
+            try:
+                os.fchmod(fd, 0o644)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                try:
+                    os.link(tmp_name, str(raw_target))
+                    created_new = True
+                except FileExistsError:
+                    pass
+                finally:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        if raw_target.is_symlink() or has_symlink_under(proj_root, raw_target):
+            return {"ok": False, "error": "symlinks are refused"}
+        try:
+            target = raw_target.resolve(strict=True)
+            target.relative_to(proj_root)
+        except (OSError, ValueError):
+            return {"ok": False, "error": "path escapes project root"}
+        if target.is_dir():
+            return {"ok": False, "error": "directories and bundles are refused"}
+        if not reveal:
+            ferr = validate_safe_file(raw_target) or validate_safe_file(target)
+            if ferr:
+                return {"ok": False, "error": ferr}
+        if created_new and os.path.exists("/usr/bin/xattr"):
+            try:
+                os.chmod(target, 0o644)
+                subprocess.run(
+                    ["/usr/bin/xattr", "-w", "com.apple.quarantine", "0081;00000000;FrontierBridge;", str(target)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+            except OSError:
+                pass
+        if dry_run:
+            return {"ok": True, "route": "deliver-reveal-synced" if reveal else "deliver-open-synced", "path": str(target), "bytes": len(data)}
+        if reveal and sys.platform == "darwin":
+            spawn_detached(["/usr/bin/open", "-R", str(target)])
+        elif reveal:
+            spawn_detached([open_cmd(), str(target.parent)])
+        else:
+            spawn_detached([open_cmd(), str(target)])
+        return {"ok": True, "route": "deliver-reveal-synced" if reveal else "deliver-open-synced", "path": str(target), "bytes": len(data)}
 
     if action == "open_synced_dir":
         proj_root, mut_name = resolve_project_entry(req.get("project"))
         if proj_root is None:
             return {"ok": False, "error": "synced project root not registered"}
+        reveal = bool(req.get("reveal"))
         rel = str(req.get("rel_path") or "").lstrip("/")
         if ".." in Path(rel).parts:
             return {"ok": False, "error": "path escapes project root"}
@@ -583,9 +705,60 @@ def handle_payload(req: dict) -> dict:
         if any(part.lower().endswith((".app", ".pkg", ".bundle", ".framework")) for part in target.parts):
             return {"ok": False, "error": "application bundles are refused"}
         if dry_run:
-            return {"ok": True, "route": "open-synced-dir", "path": str(target)}
-        spawn_detached([open_cmd(), str(target)])
-        return {"ok": True, "route": "open-synced-dir", "path": str(target)}
+            return {"ok": True, "route": "reveal-synced-dir" if reveal else "open-synced-dir", "path": str(target)}
+        if reveal and sys.platform == "darwin":
+            spawn_detached(["/usr/bin/open", "-R", str(target)])
+        else:
+            spawn_detached([open_cmd(), str(target)])
+        return {"ok": True, "route": "reveal-synced-dir" if reveal else "open-synced-dir", "path": str(target)}
+
+    if action == "save_to_downloads":
+        norm_filename = unicodedata.normalize("NFC", str(req.get("filename") or "file.bin"))
+        cleaned_base = Path(norm_filename).name.rstrip(". ")
+        raw_obj = Path(cleaned_base or "file.bin")
+        raw_ext = re.sub(r"[^A-Za-z0-9.]+", "", raw_obj.suffix.lower())[:12]
+        raw_stem = re.sub(r"[^A-Za-z0-9._\-\u0400-\u04FF ()]+", "_", raw_obj.stem)[:110].strip("._ ") or "file"
+        assembled_p = Path(f"{raw_stem}{raw_ext}")
+        all_dl_exts = {s.lower() for s in assembled_p.suffixes} | {raw_ext}
+        if raw_ext in UNSAFE_DOWNLOAD_EXTS or (all_dl_exts & UNSAFE_DOWNLOAD_EXTS):
+            return {"ok": False, "error": f"extension '{assembled_p.suffix.lower() or raw_ext}' is refused for safety"}
+        b64 = str(req.get("data_b64") or "")
+        try:
+            data = base64.b64decode(b64, validate=True)
+        except Exception:
+            return {"ok": False, "error": "invalid base64"}
+        if len(data) > 50 * 1024 * 1024:
+            return {"ok": False, "error": "payload too large"}
+        dl_dir = Path(os.environ.get("CC_BRIDGE_DOWNLOADS_DIR") or str(DOWNLOADS_DIR))
+        if dl_dir.is_symlink():
+            return {"ok": False, "error": "downloads directory is a symlink"}
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        dest = None
+        for idx in range(1, 200):
+            cand_name = f"{raw_stem}{raw_ext}" if idx == 1 else f"{raw_stem} ({idx}){raw_ext}"
+            cand = dl_dir / cand_name
+            try:
+                fd = os.open(str(cand), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                continue
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+            except Exception:
+                cand.unlink(missing_ok=True)
+                raise
+            dest = cand
+            break
+        if dest is None:
+            return {"ok": False, "error": "could not allocate unique filename in Downloads"}
+        quarantine_and_strip_exec(dest)
+        if dry_run:
+            return {"ok": True, "route": "mac-downloads", "path": str(dest), "bytes": len(data)}
+        if sys.platform == "darwin":
+            spawn_detached(["/usr/bin/open", "-R", str(dest)])
+        else:
+            spawn_detached([open_cmd(), str(dl_dir)])
+        return {"ok": True, "route": "mac-downloads", "path": str(dest), "bytes": len(data)}
 
     if action == "open_push_file":
         norm_filename = unicodedata.normalize("NFC", str(req.get("filename") or "file.bin"))

@@ -64,7 +64,7 @@ INTERNAL_PORT_COMMS = {
 }
 
 REMOTE_PROBE_PY = r"""
-import glob, json, os, shutil, subprocess, time
+import glob, json, os, shutil, subprocess, sys, time
 
 uid = os.getuid()
 INTERNAL_COMMS = {
@@ -73,6 +73,23 @@ INTERNAL_COMMS = {
     "xvfb", "openbox", "dbus-daemon", "at-spi-bus-laun", "at-spi2-registr",
     "chrome", "chromium", "headless_shell", "lightpanda",
 }
+
+# Reap any orphaned mosh-server PIDs passed by dead client tombstones before scanning tmux
+for _arg in sys.argv[1:]:
+    if not _arg.isdigit():
+        continue
+    _spid = int(_arg)
+    if _spid <= 1:
+        continue
+    _pdir = f"/proc/{_spid}"
+    try:
+        if os.stat(_pdir).st_uid != uid:
+            continue
+        _comm = open(f"{_pdir}/comm", encoding="utf-8", errors="ignore").read().strip()
+        if _comm == "mosh-server":
+            os.kill(_spid, 15)
+    except OSError:
+        pass
 
 # Collect IDE lockfile ports (~/.claude/ide/<port>.lock)
 ide_ports = set()
@@ -553,11 +570,136 @@ def filter_allowed_ports(raw_ports: list[int], protected: set[int] | None = None
     return {int(p) for p in raw_ports if isinstance(p, int) and 1024 <= p <= 65535 and p not in blocked}
 
 
+_CONSEC_PROBE_TIMEOUTS = 0
+
+
+def _resolve_control_path() -> Path | None:
+    try:
+        out = subprocess.check_output(
+            ["ssh", "-G", SSH_ALIAS],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        for ln in out.splitlines():
+            parts = ln.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "controlpath":
+                raw = parts[1].strip()
+                if raw and raw.lower() != "none":
+                    return Path(os.path.expanduser(raw))
+    except Exception:
+        pass
+    return None
+
+
+def _evict_dead_control_master() -> None:
+    """Clear zombie SSH ControlMaster socket for SSH_ALIAS with flock + 3s freshness guard."""
+    import fcntl
+
+    FRONTIER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = FRONTIER_DIR / "reconnect.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        cm = _resolve_control_path()
+        if cm is not None and cm.exists():
+            try:
+                if (time.time() - cm.stat().st_mtime) < 3.0:
+                    return
+            except OSError:
+                pass
+        try:
+            subprocess.run(
+                ["ssh", "-O", "exit", SSH_ALIAS],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+        except Exception:
+            pass
+        try:
+            chk = subprocess.run(
+                ["ssh", "-O", "check", SSH_ALIAS],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+            if chk.returncode == 0:
+                return
+        except Exception:
+            pass
+        if cm is not None:
+            try:
+                if cm.exists() or cm.is_symlink():
+                    cm.unlink()
+            except OSError:
+                pass
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _collect_dead_mosh_tombstones() -> list[tuple[Path, str]]:
+    """Return (tombstone_path, mosh_spid) for .mosh tombstones whose local terminal client PID is dead."""
+    cdir = FRONTIER_DIR / "clients"
+    if not cdir.is_dir():
+        return []
+    dead: list[tuple[Path, str]] = []
+    try:
+        for p in cdir.glob("*.mosh"):
+            stem = p.stem
+            if not stem.isdigit():
+                continue
+            local_pid = int(stem)
+            if local_pid <= 1:
+                continue
+            alive = True
+            try:
+                os.kill(local_pid, 0)
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True
+            except OSError:
+                alive = True
+            if alive:
+                continue
+            try:
+                spid = p.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                continue
+            if spid.isdigit() and int(spid) > 1:
+                dead.append((p, spid))
+            else:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return dead
+
+
 def run_remote_probe() -> tuple[bool, int | None, dict]:
+    global _CONSEC_PROBE_TIMEOUTS
+    tombstones = _collect_dead_mosh_tombstones()[:32]
+    remote_cmd = "python3 -"
+    if tombstones:
+        spids = sorted({sp for _, sp in tombstones})
+        remote_cmd = "python3 - " + " ".join(spids)
     t0 = time.perf_counter()
     try:
         r = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SSH_ALIAS, "python3 -"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SSH_ALIAS, remote_cmd],
             input=REMOTE_PROBE_PY,
             capture_output=True,
             text=True,
@@ -565,8 +707,23 @@ def run_remote_probe() -> tuple[bool, int | None, dict]:
         )
         rtt_ms = int((time.perf_counter() - t0) * 1000)
         if r.returncode != 0 or not r.stdout.strip():
+            if r.returncode == 255:
+                _CONSEC_PROBE_TIMEOUTS = 0
+                _evict_dead_control_master()
             return False, None, {}
+        _CONSEC_PROBE_TIMEOUTS = 0
+        for tp, _ in tombstones:
+            try:
+                tp.unlink()
+            except OSError:
+                pass
         return True, rtt_ms, json.loads(r.stdout.strip())
+    except subprocess.TimeoutExpired:
+        _CONSEC_PROBE_TIMEOUTS += 1
+        if _CONSEC_PROBE_TIMEOUTS >= 2:
+            _CONSEC_PROBE_TIMEOUTS = 0
+            _evict_dead_control_master()
+        return False, None, {}
     except Exception:
         return False, None, {}
 
