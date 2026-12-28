@@ -4,7 +4,7 @@
 
 **Run Claude Code on a Linux server as if it were local.**
 
-One command sets up the server, tunnels, menu bar app and isolated sign-in browser. Sessions stay alive on one static IPv4 while your computer keeps native clipboard, screenshots, file drag-and-drop, `open`, `code .`, `localhost` ports and desktop control.
+One command sets up your Linux server, roaming SSH tunnels, macOS menu bar app and headless sign-in browser. Long sessions stay alive 24/7 on your server while your computer keeps native folder switching, clipboard, screenshots, file drag-and-drop, `open`, `code .`, `localhost` ports and background desktop control.
 
 [![CI](https://github.com/sterneblut/frontier/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sterneblut/frontier/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-555?labelColor=333)](LICENSE)
@@ -16,12 +16,12 @@ One command sets up the server, tunnels, menu bar app and isolated sign-in brows
 </div>
 
 <p align="center">
-  <img src="docs/demo.gif" alt="Frontier demo: one-command setup, server-IP Claude login, and native remote Claude Code on macOS" width="820">
+  <img src="docs/demo.gif" alt="Frontier demo: one-command setup, server OAuth sign-in, native folder switching, and remote Claude Code on macOS" width="820">
 </p>
 
-You move Claude Code to a Linux server so every request to Anthropic leaves from one static IPv4 and long runs survive closing the lid. Plain SSH breaks the feel right away: terminals freeze after Wi-Fi switches, screenshots do not paste, `open report.pdf` fails, `localhost:3000` stays stuck on the server, and signing into `claude.ai` from your main browser mixes a second IP into the account.
+You move Claude Code to a Linux server so long runs, heavy builds, browsers and multi-project sessions keep running after you close your laptop lid. Plain SSH breaks the feel right away: terminals hang on Wi-Fi or VPN switches, screenshots do not paste, `open report.pdf` fails, `localhost:3000` stays stuck on the server, and opening specific server folders takes manual `cd` gymnastics.
 
-Frontier wires the server and your computer together using the official native Claude Code binary and standard SSH, Mosh, `tmux`, `rsync` and `nftables`.
+Frontier wires your Linux server and your computer together using the official native Claude Code binary and standard SSH, `tmux`, `rsync` and `nftables`.
 
 ## Quick start
 
@@ -35,11 +35,11 @@ curl -fsSL https://raw.githubusercontent.com/sterneblut/frontier/main/bin/instal
 
 That single command handles everything automatically:
 1. Installs Frontier into `~/.frontier/app` and wires your shell (`~/.zshrc` / `~/.bashrc`) without replacing `/usr/bin/cc` or `~/.local/bin/claude`.
-2. Installs `mosh` via Homebrew if missing on macOS and copies your SSH key to the server if needed.
-3. Detects the server's architecture, country and timezone, hardens the Linux server (IPv4 only, IPv6 dropped, DNS-over-TLS, `nftables`, unprivileged `claude` user, root-locked fail-closed guards), and installs `Frontier.app` and local background tunnels.
-4. Opens the isolated server-IP browser so you sign in to Claude and lands straight in a live Claude Code session.
+2. Copies your SSH key to the server if needed and configures fast Happy-Eyeballs dual-port SSH (`:22` / `:443`).
+3. Detects the server's architecture and environment, hardens the Linux server (firewall, DNS-over-TLS, unprivileged `claude` user, root-locked managed guards, Playwright/LibreOffice/DuckDB toolchain), and installs `Frontier.app` and local background tunnels.
+4. Opens the dedicated sign-in browser for headless server OAuth and lands straight in a live Claude Code session.
 
-Open any new terminal tab and type `claude` (or `cc`). Pass `FRONTIER_LOCAL=1 claude` whenever you explicitly want the local binary, or toggle wrapping with `frontier wrap off`.
+Open any new terminal tab and type `claude` (or `cc`), or pick any server project via `frontier open` or **Open Folder** in the menu bar. Pass `FRONTIER_LOCAL=1 claude` whenever you explicitly want the local binary, or toggle wrapping with `frontier wrap off`.
 
 ### Or as a Claude Code plugin
 
@@ -60,56 +60,54 @@ cd frontier
 
 ## What you get
 
-- **One static IP for Anthropic.** Outbound Anthropic traffic leaves strictly from your server's IPv4 address. Before `claude` starts and before every tool call, `cc-hygiene` checks the egress IP, IPv6 lock, DNS, timezone, environment and settings file, blocking execution if anything drifted.
-- **Isolated sign-in browser.** `frontier login` and `frontier browser` open a separate Chromium profile routed through the server's SSH tunnel (with QUIC and non-proxied WebRTC UDP disabled). If the tunnel drops, the browser refuses to open. Your everyday browser and VPN stay untouched.
-- **Type `claude` as usual.** Interactive sessions run over auto-Mosh UDP with automatic TCP SSH fallback, survive sleep and Wi-Fi switches, and reattach the exact live session with zero duplicates. Flags and stdin pipes (`git diff | claude -p "review"`) work transparently, and server workspaces under `/home/claude` stay independent of your local folders so server cleanups never touch local files.
+- **Zero-banner roaming sessions.** Interactive tabs run over an in-PTY roaming TCP SSH supervisor (`tmux` + dual-port Happy-Eyeballs `:22`/`:443` dialer). Sleep, Wi-Fi ↔ hotspot switches and VPN rotations reattach silently in place while buffering keystrokes — with zero frozen banners and zero duplicate sessions. Flags and stdin pipes (`git diff | claude -p "review"`) work transparently.
+- **Native folder & session switching.** Live sessions appear right at the top of `Frontier.app` for 1-click reattach. **Open Folder ▸** lists server projects under `/home/claude/projects`, opens a native macOS folder browser for any directory on the server (with `+ New Folder…`), or uploads a one-way copy of a local Mac folder and opens Claude straight inside it. Server workspaces stay independent of local folders so server cleanups never touch local files.
+- **Headless server sign-in browser.** `frontier login`, `frontier switch` and `frontier browser` open a dedicated Chromium profile tunneled cleanly to the server over SSH so headless OAuth works without touching your personal browser cookies or profile.
 - **Clipboard, screenshots and one-way file transfer.** `Cmd+V` / `Ctrl+V` pastes screenshots on demand in `Terminal.app`, Ghostty, iTerm2, WezTerm, Kitty, Alacritty and Warp. Drag 1–20 files or folders from Finder straight into the terminal or onto the menu bar icon to upload one-way and rewrite paths automatically. Server `pbcopy` and `tmux` copy back to your clipboard even in `Terminal.app`.
 - **`open`, `to-mac`, `code .` and `localhost` work locally.** `open report.pdf` previews safe files and URLs locally; `to-mac <file_or_dir>` (or `open -R`) saves any file or folder of any size straight into `~/Downloads` and reveals it in Finder; `code src/app.ts:42` and `cursor .` open locally over Remote-SSH. User dev ports appear on `localhost:<port>` automatically, with a QR code for your phone over local Wi-Fi.
-- **Background desktop control (Computer Use).** Connects to your local `cua-driver` in background mode without stealing cursor or focus (blocking `Claude.app`, `claude.ai`, password managers and local terminals) and keeps a persistent virtual desktop on the server when your laptop is closed.
-- **Quiet macOS menu bar app.** `Frontier.app` sits as a clean icon showing server country and latency, with `New Terminal`, `claude.ai`, live `localhost:<port>` links when a dev server is running, and `Turn Off` (drop files or folders onto the icon to upload; hold `Option` for IP, sessions, Computer Use and reconnect).
-- **Safe updates, rollback and server moves.** `frontier update` deploys CI-verified commits atomically, `frontier rollback` reverts cleanly, and `frontier migrate <new-ip>` backs up transcripts with `age`, signs out on the old host and rebuilds on the new server.
+- **Background desktop control (Computer Use).** Connects to your local `cua-driver` in background mode without stealing cursor or focus (blocking password managers, Keychain, local terminals and restricted sessions) and keeps a persistent `2560x1440` virtual desktop on the server when your laptop is closed.
+- **Quiet macOS menu bar app.** `Frontier.app` sits as a clean icon showing server region, latency, active account, 1-click live sessions, **New Terminal**, **Open Folder ▸**, `claude.ai`, live `localhost:<port>` links, **Switch Account…**, and **Turn Off Frontier** (reopen anytime via Spotlight `⌘Space → Frontier`; drop files or folders onto the icon to upload; hold `Option` for diagnostics and Sign Out).
+- **Safe updates, rollback and server moves.** `frontier update` deploys CI-verified commits atomically while preserving your Claude settings and plugins, `frontier rollback` reverts cleanly, and `frontier migrate <new-ip>` backs up transcripts with `age` and rebuilds on a new host.
 
 ## How it works
 
 ```mermaid
 flowchart LR
     subgraph laptop ["Your computer (macOS / Linux)"]
-        cli["claude · frontier CLI<br>Terminal / Ghostty / iTerm2"]
-        app["Frontier.app (macOS)<br>menu bar, QR, Cmd+V"]
+        cli["claude · frontier open<br>Terminal / Ghostty / iTerm2"]
+        app["Frontier.app (macOS)<br>menu bar, folders, QR, Cmd+V"]
         bridge["Local bridges (0600)<br>mac-bridge + cua-bridge"]
-        browser["Isolated browser<br>SSH SOCKS5 :10880"]
+        browser["Dedicated sign-in browser<br>SSH tunnel"]
     end
 
-    subgraph vps ["Your Linux server (IPv4 only)"]
-        hyg["cc-hygiene (root)<br>pre-flight + PreToolUse guard"]
+    subgraph vps ["Your Linux server"]
+        guard["Root-locked guards<br>firewall + managed hooks"]
         cc["Official Claude Code<br>tmux + hooks + CUA MCP"]
         tools["Playwright · LibreOffice<br>Xvfb :99 Openbox · DuckDB"]
     end
 
-    anthropic(["Anthropic<br>single static IPv4"])
-
-    cli <-->|"Mosh / SSH"| cc
+    cli <-->|"Roaming SSH :22/:443"| cc
     cc <-->|"open · to-mac · code · pbcopy · CUA"| bridge
-    browser -->|"SOCKS5 tunnel"| vps
-    hyg --> cc
-    cc --> anthropic
+    browser -->|"SSH tunnel"| vps
+    guard --> cc
 ```
 
 - **Separated accounts.** Server setup runs under your admin account (`ubuntu` by default). Claude Code runs as an unprivileged `claude` user with no `sudo`.
-- **Locked settings.** Mandatory fail-closed guards live in root-owned `/etc/claude-code/managed-settings.json` (`cc-prompt-guard.py` and `cc-tool-guard.py`), `/home/claude/.claude/settings.json` is owned by `root:claude` and locked immutable, `cc-hygiene` verifies both hashes before every launch, and the server wrapper blocks `--restricted`, `--bare` and custom `--settings` overrides.
-- **Controlled client bridge.** The reverse socket lets the server preview safe documents, deliver files/folders to `~/Downloads` (with exec bits stripped and macOS quarantine applied), open URLs, launch VS Code/Cursor and copy text to your clipboard. Executables, `.html` and `.svg` are refused; Anthropic domains always open in the isolated SOCKS5 browser; out-of-project uploads require an explicit click on a confirmation dialog with Cancel as the default button.
-- **Personal values stay out of Git.** Server IP, country, timezone and protected ports live in `~/.frontier/target.env` and `/home/claude/.gitconfig.local`.
+- **Root-locked guards & firewall.** Mandatory hooks live in root-owned `/etc/claude-code/managed-settings.json` (`cc-prompt-guard.py` and `cc-tool-guard.py`), `/home/claude/.claude/settings.json` is owned by `root:claude` and locked immutable, `nftables` enforces clean networking and blocks cloud metadata (`169.254.0.0/16`), and the server wrapper verifies settings and environment integrity before every launch.
+- **Controlled client bridge.** The reverse socket lets the server preview safe documents, deliver files/folders to `~/Downloads` (with exec bits stripped and macOS quarantine applied), open URLs, launch VS Code/Cursor and copy text to your clipboard. Executables, `.html` and `.svg` are refused; out-of-project uploads require an explicit click on a confirmation dialog with Cancel as the default button.
+- **Personal values stay out of Git.** Server IP, region, timezone and protected ports live in `~/.frontier/target.env` and `/home/claude/.gitconfig.local`.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `frontier connect [ip]` | Automatic setup for a new server and this computer (`--no-login` to skip sign-in) |
-| `claude` / `cc` / `frontier shell` | Run Claude Code on the server (`--mosh`, `--ssh`, `--shell`, all native flags & pipes) |
+| `claude` / `cc` / `frontier shell` | Run Claude Code on the server (`--dir <path>`, `--new`, `--shell`, all native flags & pipes) |
+| `frontier open [folder]` | Pick or open a server folder interactively, or upload a local folder (`--import <dir>`) |
 | `frontier on` / `off` | Start or pause local services (server sessions keep running) |
-| `frontier login` | Sign in to Claude Code through the isolated server browser |
-| `frontier browser [url]` | Open `claude.ai` or billing through the server IP |
-| `frontier status [--json]` | Show latency, egress check, Computer Use, mirrored ports and open windows |
+| `frontier login` / `switch` / `logout` | Sign in, switch accounts (clearing sign-in browser cookies), or sign out cleanly |
+| `frontier browser [url]` | Open `claude.ai` or billing in the dedicated sign-in browser |
+| `frontier status [--json]` | Show latency, server status, Computer Use, mirrored ports and open windows |
 | `frontier push [--dest <dir>] <path...>` | Upload files or folders one-way to the server |
 | `frontier pull [-R] <remote> [dest]` | Download any file or folder from the server (`to-mac` works from the server) |
 | `frontier preview <port>` | Share a server dev port on local Wi-Fi with a QR code |
@@ -124,8 +122,7 @@ Additional commands (`frontier reconnect`, `frontier hygiene`, `frontier ssh-key
 ## Security
 
 - Uses only the official native Claude Code binary — no third-party OAuth proxies, browser spoofing or CAPTCHA automation.
-- The `claude` user cannot edit `cc-hygiene`, firewall rules or `settings.json`, bypass `PreToolUse` / `UserPromptSubmit` guards, or reach cloud metadata (`169.254.0.0/16`).
-- Local `.claude.json` device IDs are hashed with a random salt during setup so accidental cloning onto the server is blocked.
+- The `claude` user cannot edit firewall rules, managed hooks or `settings.json`, bypass `PreToolUse` / `UserPromptSubmit` guards, or reach cloud metadata (`169.254.0.0/16`).
 - The server cannot silently read files from your computer: out-of-project uploads are limited to user folders, exclude dotfiles and symlinks, and always require clicking Share in a local dialog whose default button is Cancel.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).

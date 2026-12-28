@@ -24,8 +24,8 @@ Live checks against a running server are in `tests/verify_live_vps.sh` (`frontie
 
 - `.claude-plugin/` and `skills/`: Claude Code plugin manifest and `/frontier:connect`, `/frontier:off` skills.
 - `bin/frontier` and `bin/install.sh`: unified user CLI and one-command installer.
-- `iac/`: server provisioning (`bootstrap-vps.sh`), egress guard (`cc-hygiene.sh`), CI-gated atomic deploy/rollback, encrypted backup, migration and config templates in `iac/configs/`.
-- `mac/`: macOS client setup (`setup-mac.sh`), shell entry (`bin/frontier-shell` and `shell/init.{zsh,bash}` — keeping `/usr/bin/cc` untouched), isolated SOCKS5 browser (`cc-auth-browser`), reverse bridges (`cc-mac-bridge.py`, `cc-cua-bridge.py`), port forwarder (`cc-port-watcher.py`), and Swift sources for `Frontier.app` and `cc-pasteboard`.
+- `iac/`: server provisioning (`bootstrap-vps.sh`), preflight guard (`cc-hygiene.sh`), CI-gated atomic deploy/rollback, encrypted backup, migration and config templates in `iac/configs/`.
+- `mac/`: macOS client setup (`setup-mac.sh`), shell entry (`bin/frontier-shell` and `shell/init.{zsh,bash}` — keeping `/usr/bin/cc` untouched), dedicated SSH-tunneled sign-in browser (`cc-auth-browser`), reverse bridges (`cc-mac-bridge.py`, `cc-cua-bridge.py`), port forwarder (`cc-port-watcher.py`), and Swift sources for `Frontier.app` and `cc-pasteboard`.
 - `linux/`: Linux workstation client setup (`setup-linux-client.sh`).
 - `vps/bin/`: server-side `open`/`xdg-open`/`to-mac`, `code`/`cursor`, `pbcopy`/`pbpaste`, `cc-cua-mcp`, `cc-notify`, `cc-prompt-guard.py`, `cc-tool-guard.py`, visual inspection and E2E audit wrappers.
 - `tests/`: unit, security, hygiene and live verification suites.

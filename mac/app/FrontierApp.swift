@@ -23,6 +23,11 @@ struct TmuxSessionDetail: Codable {
     var hasClaude: Bool?
 }
 
+struct ServerProject: Codable {
+    var name: String
+    var path: String
+}
+
 struct FrontierStatus: Codable {
     var online: Bool
     var rttMs: Int?
@@ -43,6 +48,8 @@ struct FrontierStatus: Codable {
     var vpsAgentsCount: Int
     var claudeProcesses: Int?
     var claudeLoggedIn: Bool?
+    var claudeEmail: String?
+    var serverProjects: [ServerProject]?
     var tmuxSessions: [String]?
     var tmuxSessionDetails: [TmuxSessionDetail]?
     var tmuxClientsCount: Int?
@@ -467,6 +474,20 @@ func isValidSessionName(_ name: String) -> Bool {
     return true
 }
 
+func isValidServerDirPath(_ path: String) -> Bool {
+    guard path == "/home/claude" || path.hasPrefix("/home/claude/"), path.count <= 240 else { return false }
+    for sc in path.unicodeScalars {
+        if sc.value < 0x20 || sc.value == 0x7F { return false }
+    }
+    let parts = path.split(separator: "/")
+    return !parts.contains("..") && !parts.contains(".")
+}
+
+func isGenericSessionName(_ name: String) -> Bool {
+    return name == "main" || name == "workspace" || name == "home"
+        || name.hasPrefix("main-") || name.hasPrefix("workspace-")
+}
+
 func extractVpsSessionFromTitle(_ title: String) -> String? {
     guard let startRange = title.range(of: "[VPS"),
           let closeBracket = title[startRange.upperBound...].firstIndex(of: "]") else {
@@ -681,6 +702,8 @@ func loadOrProbeStatus() -> FrontierStatus {
         vpsAgentsCount: 0,
         claudeProcesses: 0,
         claudeLoggedIn: nil,
+        claudeEmail: nil,
+        serverProjects: [],
         tmuxSessions: [],
         tmuxSessionDetails: [],
         tmuxClientsCount: 0,
@@ -879,6 +902,329 @@ class QRPreviewViewController: NSViewController {
     }
 }
 
+// MARK: - Native Server Folder Browser Window
+
+struct RemoteDirListResponse: Codable {
+    var path: String
+    var dirs: [String]
+}
+
+class ServerFolderBrowserWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
+    private var currentPath: String = "/home/claude/projects"
+    private var dirs: [String] = []
+    private var isLoading: Bool = false
+    private var loadGen: Int = 0
+
+    private var upBtn: NSButton!
+    private var pathLabel: NSTextField!
+    private var spinner: NSProgressIndicator!
+    private var tableView: NSTableView!
+    private var statusField: NSTextField!
+    private var openBtn: NSButton!
+
+    var onOpenDir: ((String) -> Void)?
+
+    convenience init(initialPath: String = "/home/claude/projects") {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 490, height: 390),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = tr("Выбрать папку на сервере", "Choose Server Folder")
+        win.minSize = NSSize(width: 420, height: 300)
+        win.isReleasedWhenClosed = false
+        win.center()
+        self.init(window: win)
+        self.currentPath = isValidServerDirPath(initialPath) ? initialPath : "/home/claude/projects"
+        buildUI()
+        loadDirectory(self.currentPath)
+    }
+
+    private func buildUI() {
+        guard let content = window?.contentView else { return }
+        content.wantsLayer = true
+
+        upBtn = NSButton(title: tr("↑ Вверх", "↑ Up"), target: self, action: #selector(goUp))
+        upBtn.bezelStyle = .rounded
+        upBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        pathLabel = NSTextField(labelWithString: currentPath)
+        pathLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+        pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+
+        let newFolderBtn = NSButton(title: tr("+ Новая папка…", "+ New Folder…"), target: self, action: #selector(createFolder))
+        newFolderBtn.bezelStyle = .rounded
+        newFolderBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        tableView = NSTableView()
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("FolderCol"))
+        col.title = tr("Папки", "Folders")
+        tableView.addTableColumn(col)
+        tableView.headerView = nil
+        tableView.rowHeight = 26
+        tableView.usesAlternatingRowBackgroundColors = true
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.doubleAction = #selector(doubleClickRow)
+        scroll.documentView = tableView
+
+        statusField = NSTextField(labelWithString: "")
+        statusField.font = NSFont.systemFont(ofSize: 11.5)
+        statusField.textColor = .secondaryLabelColor
+        statusField.lineBreakMode = .byTruncatingTail
+        statusField.translatesAutoresizingMaskIntoConstraints = false
+
+        let cancelBtn = NSButton(title: tr("Отмена", "Cancel"), target: self, action: #selector(cancelBrowse))
+        cancelBtn.bezelStyle = .rounded
+        cancelBtn.keyEquivalent = "\u{1b}"
+        cancelBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        openBtn = NSButton(title: tr("Открыть в Claude", "Open in Claude"), target: self, action: #selector(confirmOpen))
+        openBtn.bezelStyle = .rounded
+        openBtn.keyEquivalent = "\r"
+        openBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        for v in [upBtn!, pathLabel!, spinner!, newFolderBtn, scroll, statusField!, cancelBtn, openBtn!] {
+            content.addSubview(v)
+        }
+
+        NSLayoutConstraint.activate([
+            upBtn.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            upBtn.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+
+            pathLabel.leadingAnchor.constraint(equalTo: upBtn.trailingAnchor, constant: 10),
+            pathLabel.centerYAnchor.constraint(equalTo: upBtn.centerYAnchor),
+            pathLabel.trailingAnchor.constraint(lessThanOrEqualTo: spinner.leadingAnchor, constant: -8),
+
+            spinner.centerYAnchor.constraint(equalTo: upBtn.centerYAnchor),
+            spinner.trailingAnchor.constraint(equalTo: newFolderBtn.leadingAnchor, constant: -8),
+
+            newFolderBtn.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            newFolderBtn.centerYAnchor.constraint(equalTo: upBtn.centerYAnchor),
+
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            scroll.topAnchor.constraint(equalTo: upBtn.bottomAnchor, constant: 10),
+            scroll.bottomAnchor.constraint(equalTo: openBtn.topAnchor, constant: -12),
+
+            statusField.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            statusField.centerYAnchor.constraint(equalTo: openBtn.centerYAnchor),
+            statusField.trailingAnchor.constraint(lessThanOrEqualTo: cancelBtn.leadingAnchor, constant: -10),
+
+            cancelBtn.trailingAnchor.constraint(equalTo: openBtn.leadingAnchor, constant: -8),
+            cancelBtn.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+
+            openBtn.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            openBtn.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+        ])
+    }
+
+    func loadDirectory(_ targetPath: String, selectName: String? = nil) {
+        let safePath = isValidServerDirPath(targetPath) ? targetPath : "/home/claude"
+        loadGen += 1
+        let gen = loadGen
+        isLoading = true
+        spinner.startAnimation(nil)
+        statusField.stringValue = tr("Загружаю папки…", "Loading folders…")
+        pathLabel.stringValue = safePath
+        upBtn.isEnabled = (safePath != "/home/claude")
+
+        let pyCode = """
+        import json, os, sys
+        home = os.path.realpath('/home/claude')
+        req = sys.argv[1] if len(sys.argv) > 1 else home
+        if not os.path.isdir(req):
+            req = home
+        rp = os.path.realpath(req)
+        if rp != home and not rp.startswith(home + '/'):
+            rp = home
+        dirs = []
+        try:
+            for en in sorted(os.listdir(rp), key=lambda s: s.lower()):
+                if not en or en.startswith('.'):
+                    continue
+                full = os.path.join(rp, en)
+                if os.path.islink(full) or not os.path.isdir(full):
+                    continue
+                if os.path.realpath(full).startswith(home + '/'):
+                    dirs.append(en)
+        except OSError:
+            pass
+        print(json.dumps({'path': rp, 'dirs': dirs[:200]}))
+        """
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let remoteCmd = "/usr/bin/python3 -I -c \(shellQuote(pyCode)) \(shellQuote(safePath))"
+            let (rc, out) = runProcess("/usr/bin/ssh", args: ["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", sshAlias(), remoteCmd], timeoutSec: 8.0, mergeStderr: false)
+            DispatchQueue.main.async {
+                guard let self = self, self.loadGen == gen else { return }
+                self.isLoading = false
+                self.spinner.stopAnimation(nil)
+                if rc == 0,
+                   let data = out.data(using: .utf8),
+                   let resp = try? JSONDecoder().decode(RemoteDirListResponse.self, from: data),
+                   isValidServerDirPath(resp.path) {
+                    self.currentPath = resp.path
+                    self.dirs = resp.dirs
+                    self.pathLabel.stringValue = resp.path
+                    self.upBtn.isEnabled = (resp.path != "/home/claude")
+                    self.tableView.reloadData()
+                    if let sel = selectName, let idx = self.dirs.firstIndex(of: sel) {
+                        self.tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+                        self.tableView.scrollRowToVisible(idx)
+                    } else {
+                        self.tableView.deselectAll(nil)
+                    }
+                    self.updateStatusLine()
+                } else {
+                    self.statusField.stringValue = tr("Не удалось прочитать список папок сервера", "Could not list server folders")
+                }
+            }
+        }
+    }
+
+    private func selectedTargetPath() -> String {
+        let row = tableView.selectedRow
+        if row >= 0 && row < dirs.count {
+            let child = currentPath == "/home/claude"
+                ? "/home/claude/\(dirs[row])"
+                : "\(currentPath)/\(dirs[row])"
+            if isValidServerDirPath(child) {
+                return child
+            }
+        }
+        return currentPath
+    }
+
+    private func updateStatusLine() {
+        let target = selectedTargetPath()
+        statusField.stringValue = tr("Откроется: \(displayTildePath(target))", "Will open: \(displayTildePath(target))")
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        return dirs.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let id = NSUserInterfaceItemIdentifier("FolderCell")
+        let cell: NSTableCellView
+        if let reused = tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView {
+            cell = reused
+        } else {
+            cell = NSTableCellView()
+            cell.identifier = id
+            let iv = NSImageView()
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            let tf = NSTextField(labelWithString: "")
+            tf.font = NSFont.systemFont(ofSize: 13)
+            tf.lineBreakMode = .byTruncatingTail
+            tf.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(iv)
+            cell.addSubview(tf)
+            cell.imageView = iv
+            cell.textField = tf
+            NSLayoutConstraint.activate([
+                iv.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
+                iv.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                iv.widthAnchor.constraint(equalToConstant: 16),
+                iv.heightAnchor.constraint(equalToConstant: 16),
+                tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 7),
+                tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
+                tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            ])
+        }
+        cell.imageView?.image = NSImage(named: NSImage.folderName)
+        cell.textField?.stringValue = dirs[row]
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        updateStatusLine()
+    }
+
+    @objc private func doubleClickRow() {
+        let row = tableView.clickedRow
+        guard row >= 0 && row < dirs.count else { return }
+        let next = "\(currentPath)/\(dirs[row])"
+        if isValidServerDirPath(next) {
+            loadDirectory(next)
+        }
+    }
+
+    @objc private func goUp() {
+        guard currentPath != "/home/claude" else { return }
+        let parent = (currentPath as NSString).deletingLastPathComponent
+        loadDirectory(isValidServerDirPath(parent) ? parent : "/home/claude")
+    }
+
+    @objc private func createFolder() {
+        let alert = NSAlert()
+        alert.messageText = tr("Новая папка на сервере", "New Server Folder")
+        alert.informativeText = tr("Создать в \(currentPath):", "Create inside \(currentPath):")
+        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        tf.placeholderString = "my-project"
+        alert.accessoryView = tf
+        alert.addButton(withTitle: tr("Создать", "Create"))
+        alert.addButton(withTitle: tr("Отмена", "Cancel"))
+        window?.makeKeyAndOrderFront(nil)
+        let resp = alert.runModal()
+        guard resp == .alertFirstButtonReturn else { return }
+        let rawName = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawName.isEmpty,
+              rawName.count <= 64,
+              !rawName.hasPrefix("."),
+              rawName != "..",
+              !rawName.contains("/"),
+              rawName.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else {
+            statusField.stringValue = tr("Недопустимое имя папки", "Invalid folder name")
+            return
+        }
+        let target = "\(currentPath)/\(rawName)"
+        guard isValidServerDirPath(target) else { return }
+        spinner.startAnimation(nil)
+        let pyMk = "import os, sys; p = sys.argv[1]; home = os.path.realpath('/home/claude'); par = os.path.realpath(os.path.dirname(p)); assert par == home or par.startswith(home + '/'); os.makedirs(p, exist_ok=True)"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let remoteCmd = "/usr/bin/python3 -I -c \(shellQuote(pyMk)) \(shellQuote(target))"
+            let (rc, _) = runProcess("/usr/bin/ssh", args: ["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", sshAlias(), remoteCmd], timeoutSec: 8.0)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if rc == 0 {
+                    self.loadDirectory(self.currentPath, selectName: rawName)
+                } else {
+                    self.spinner.stopAnimation(nil)
+                    self.statusField.stringValue = tr("Не удалось создать папку", "Could not create folder")
+                }
+            }
+        }
+    }
+
+    @objc private func cancelBrowse() {
+        window?.close()
+    }
+
+    @objc private func confirmOpen() {
+        let target = selectedTargetPath()
+        window?.close()
+        if isValidServerDirPath(target) {
+            onOpenDir?(target)
+        }
+    }
+}
+
 // MARK: - AppDelegate
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDelegate {
@@ -890,6 +1236,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     var isProbing = false
     var isSmartPasting = false
     var isTogglingRouting = false
+    var isSigningOut = false
 
     // Subtle inline status bar icon activity morph (zero floating pills, zero text width shift)
     var transientBadge: (symbol: String, tint: NSColor?)?
@@ -913,6 +1260,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     // Managed in-app QR phone preview popover + LAN ssh -L tunnel
     var qrPopover: NSPopover?
     var qrTunnelProcess: Process?
+    var folderBrowserWC: ServerFolderBrowserWindowController?
 
     // Local inline badge socket (`~/.frontier/ui.sock`, 0600)
     var uiServerFd: Int32 = -1
@@ -951,6 +1299,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
         pasteStateTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
             self?.updateDynamicCmdVHotkey()
+        }
+
+        let isLaunchdManaged = (ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "com.frontier.menubar")
+        if !isLaunchdManaged && !CommandLine.arguments.contains("--background") {
+            resumeIfOffAndPopMenu()
+        }
+    }
+
+    func resumeIfOffAndPopMenu() {
+        if isServerConfigured() && !isWrapClaudeEnabled() && !isTogglingRouting {
+            toggleServerRouting()
+        }
+        popStatusMenu()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        resumeIfOffAndPopMenu()
+        return false
+    }
+
+    func popStatusMenu() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self = self else { return }
+            self.refreshUI()
+            NSApp.activate(ignoringOtherApps: true)
+            self.statusItem?.button?.performClick(nil)
         }
     }
 
@@ -1031,6 +1405,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                     let style = (msg.style ?? "info").lowercased()
                     DispatchQueue.main.async {
                         switch style {
+                        case "open_menu":
+                            self.resumeIfOffAndPopMenu()
                         case "error":
                             self.flashBadge("xmark.circle.fill", tint: .systemRed, clearAfter: 2.0)
                         case "warning":
@@ -1531,19 +1907,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     func addDiagnosticsSection(to menu: NSMenu, status st: FrontierStatus?, allDetails: [TmuxSessionDetail]) {
         menu.addItem(NSMenuItem.separator())
         if let st = st {
-            let hygShort = st.hygieneOk ? tr("только IPv4", "IPv4 only") : tr("проверить сервер", "check server")
+            let hygShort = st.hygieneOk ? tr("сервер проверен", "server verified") : tr("проверить сервер", "check server")
             addDisabled(menu, "\(st.targetIp) · \(hygShort)")
         }
 
         if !allDetails.isEmpty {
-            let sessMenu = NSMenu()
-            for s in allDetails {
-                let title = formatOpenWindowTitle(session: s)
-                let openIt = makeItem(title, action: #selector(openTmuxSession(_:)))
-                openIt.representedObject = s.name
-                sessMenu.addItem(openIt)
-            }
-            sessMenu.addItem(NSMenuItem.separator())
             let stopSessSub = NSMenu()
             for s in allDetails {
                 let closeIt = makeItem(s.name, action: #selector(closeTmuxSession(_:)))
@@ -1556,15 +1924,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 keyEquivalent: ""
             )
             stopSessParent.submenu = stopSessSub
-            sessMenu.addItem(stopSessParent)
-
-            let sessParent = NSMenuItem(
-                title: "\(tr("Сессии", "Sessions")) (\(allDetails.count))",
-                action: nil,
-                keyEquivalent: ""
-            )
-            sessParent.submenu = sessMenu
-            menu.addItem(sessParent)
+            menu.addItem(stopSessParent)
         }
 
         if st?.cuaInstalled == true {
@@ -1588,7 +1948,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             menu.addItem(NSMenuItem.separator())
             menu.addItem(makeItem(tr("Подключить сервер…", "Connect Server…"), action: #selector(openConnectInTerminal)))
             menu.addItem(NSMenuItem.separator())
-            addQuitItems(to: menu)
+            addHideIconItem(to: menu)
             return
         }
 
@@ -1598,11 +1958,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             latest = nil
             updateStatusBarAppearance()
             updateDynamicCmdVHotkey()
-            addDisabled(menu, tr("Выключено", "Off"))
+            addDisabled(menu, tr("Frontier выключен", "Frontier Off"))
             menu.addItem(NSMenuItem.separator())
-            menu.addItem(makeItem(tr("Включить", "Turn On"), action: #selector(toggleServerRouting)))
+            menu.addItem(makeItem(tr("Включить Frontier", "Turn On Frontier"), action: #selector(toggleServerRouting)))
             menu.addItem(NSMenuItem.separator())
-            addQuitItems(to: menu)
+            addHideIconItem(to: menu)
             return
         }
 
@@ -1631,8 +1991,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 addDiagnosticsSection(to: menu, status: st, allDetails: allDetails)
             }
             menu.addItem(NSMenuItem.separator())
-            menu.addItem(makeItem(tr("Выключить", "Turn Off"), action: #selector(toggleServerRouting)))
-            addQuitItems(to: menu)
+            menu.addItem(makeItem(tr("Выключить Frontier", "Turn Off Frontier"), action: #selector(toggleServerRouting)))
+            if showDiagnostics {
+                addHideIconItem(to: menu)
+            }
             return
         }
 
@@ -1649,8 +2011,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 addDiagnosticsSection(to: menu, status: st, allDetails: allDetails)
             }
             menu.addItem(NSMenuItem.separator())
-            menu.addItem(makeItem(tr("Выключить", "Turn Off"), action: #selector(toggleServerRouting)))
-            addQuitItems(to: menu)
+            menu.addItem(makeItem(tr("Выключить Frontier", "Turn Off Frontier"), action: #selector(toggleServerRouting)))
+            if showDiagnostics {
+                addHideIconItem(to: menu)
+            }
             return
         }
 
@@ -1660,18 +2024,79 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         } else {
             addDisabled(menu, country)
         }
+        if let em = st.claudeEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !em.isEmpty {
+            addDisabled(menu, em)
+        }
 
         if !st.hygieneOk {
             menu.addItem(makeItem(tr("Проверить сервер…", "Check Server…"), action: #selector(openHygieneCheck)))
         }
 
+        // Active server sessions directly clickable at top (project sessions prioritized; capped at 5 with overflow submenu)
+        let sortedDetails = allDetails.sorted { a, b in
+            let ag = isGenericSessionName(a.name) ? 1 : 0
+            let bg = isGenericSessionName(b.name) ? 1 : 0
+            if ag != bg { return ag < bg }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+        if !sortedDetails.isEmpty {
+            menu.addItem(NSMenuItem.separator())
+            for s in sortedDetails.prefix(5) {
+                let it = makeItem(formatOpenWindowTitle(session: s), action: #selector(openTmuxSession(_:)))
+                it.representedObject = s.name
+                menu.addItem(it)
+            }
+            if sortedDetails.count > 5 {
+                let allSub = NSMenu()
+                for s in sortedDetails {
+                    let it = makeItem(formatOpenWindowTitle(session: s), action: #selector(openTmuxSession(_:)))
+                    it.representedObject = s.name
+                    allSub.addItem(it)
+                }
+                let moreItem = NSMenuItem(
+                    title: "\(tr("Все открытые окна", "All Open Windows")) (\(sortedDetails.count))",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                moreItem.submenu = allSub
+                menu.addItem(moreItem)
+            }
+        }
+
         menu.addItem(NSMenuItem.separator())
 
         menu.addItem(makeItem(tr("Новый терминал", "New Terminal"), action: #selector(openPrimaryTerminal)))
-        let moshAlt = makeItem(tr("Новый терминал (Mosh)", "New Terminal (Mosh)"), action: #selector(openMoshTerminal))
-        moshAlt.isAlternate = true
-        moshAlt.keyEquivalentModifierMask = [.option]
-        menu.addItem(moshAlt)
+        let newParallelAlt = makeItem(tr("Новое параллельное окно", "New Parallel Window"), action: #selector(openNewParallelTerminal))
+        newParallelAlt.isAlternate = true
+        newParallelAlt.keyEquivalentModifierMask = [.option]
+        menu.addItem(newParallelAlt)
+
+        // Native server folder switcher + full server folder browser + one-way Mac folder upload
+        let folderSub = NSMenu()
+        let projects = (st.serverProjects ?? []).filter { isValidServerDirPath($0.path) && !$0.name.isEmpty }
+        for proj in projects {
+            let it = makeItem(proj.name, action: #selector(openServerProjectFolder(_:)))
+            it.representedObject = proj.path
+            folderSub.addItem(it)
+
+            let altNew = makeItem(
+                tr("Новое окно в «\(proj.name)»", "New Window in “\(proj.name)”"),
+                action: #selector(openNewServerProjectFolder(_:))
+            )
+            altNew.representedObject = proj.path
+            altNew.isAlternate = true
+            altNew.keyEquivalentModifierMask = [.option]
+            folderSub.addItem(altNew)
+        }
+        if !projects.isEmpty {
+            folderSub.addItem(NSMenuItem.separator())
+        }
+        folderSub.addItem(makeItem(tr("Выбрать папку на сервере…", "Choose Server Folder…"), action: #selector(openServerFolderBrowser)))
+        folderSub.addItem(makeItem(tr("Загрузить папку с Mac…", "Upload Folder from Mac…"), action: #selector(uploadMacFolderAndOpen)))
+
+        let folderParent = NSMenuItem(title: tr("Открыть папку", "Open Folder"), action: nil, keyEquivalent: "")
+        folderParent.submenu = folderSub
+        menu.addItem(folderParent)
 
         menu.addItem(makeItem("claude.ai", action: #selector(openAuthBrowser)))
 
@@ -1695,26 +2120,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             }
         }
 
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(makeItem(tr("Сменить аккаунт…", "Switch Account…"), action: #selector(switchClaudeAccount)))
+
         if showDiagnostics {
             addDiagnosticsSection(to: menu, status: st, allDetails: allDetails)
+            menu.addItem(makeItem(tr("Выйти из аккаунта", "Sign Out"), action: #selector(signOutClaudeAccount)))
         }
 
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(makeItem(tr("Выключить", "Turn Off"), action: #selector(toggleServerRouting)))
-        addQuitItems(to: menu)
+        menu.addItem(makeItem(tr("Выключить Frontier", "Turn Off Frontier"), action: #selector(toggleServerRouting)))
+        if showDiagnostics {
+            addHideIconItem(to: menu)
+        }
     }
 
-    func addQuitItems(to menu: NSMenu) {
-        let quitItem = makeItem(tr("Выйти", "Quit"), action: #selector(quitApp))
-        quitItem.keyEquivalent = "q"
-        quitItem.keyEquivalentModifierMask = [.command]
-        menu.addItem(quitItem)
-
-        let stopQuitItem = makeItem(tr("Остановить службы и выйти", "Stop Services & Quit"), action: #selector(stopServicesAndQuit))
-        stopQuitItem.keyEquivalent = "q"
-        stopQuitItem.keyEquivalentModifierMask = [.command, .option]
-        stopQuitItem.isAlternate = true
-        menu.addItem(stopQuitItem)
+    func addHideIconItem(to menu: NSMenu) {
+        let hideItem = makeItem(tr("Убрать иконку из меню", "Hide Menu Bar Icon"), action: #selector(stopServicesAndQuit))
+        hideItem.keyEquivalent = "q"
+        hideItem.keyEquivalentModifierMask = [.command]
+        menu.addItem(hideItem)
     }
 
     func addDisabled(_ menu: NSMenu, _ title: String) {
@@ -1933,44 +2358,45 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
-    func focusExistingLoginTerminal() -> Bool {
-        guard runningTerminalIds().contains("terminal") else { return false }
-        let script = """
-        tell application "Terminal"
-            repeat with w in windows
-                repeat with t in tabs of w
-                    if busy of t is true then
-                        set ttl to ""
-                        try
-                            set ttl to (custom title of t)
-                            if t is selected tab of w then
-                                set ttl to ttl & " " & (name of w)
-                            end if
-                        end try
-                        if (ttl contains "frontier-shell --login") or ((ttl contains "[VPS") and (ttl contains "login")) then
-                            set selected tab of w to t
-                            set index of w to 1
-                            activate
-                            return "FOUND"
-                        end if
-                    end if
-                end repeat
-            end repeat
-        end tell
-        return ""
-        """
-        let (rc, out) = runProcess("/usr/bin/osascript", args: ["-e", script], timeoutSec: 0.7, mergeStderr: false)
-        return rc == 0 && out == "FOUND"
-    }
-
     @objc func openLoginInTerminal() {
         let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) --login-and-start"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if self?.focusExistingLoginTerminal() == true {
-                return
-            }
             if !openCommandInTerminal(cmd) {
                 self?.showNativeErrorAlert(tr("Не удалось открыть терминал", "Could Not Open Terminal"), tr("Запустите в терминале: frontier login", "Run in Terminal: frontier login"))
+            }
+        }
+    }
+
+    @objc func switchClaudeAccount() {
+        let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) --switch-account"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if !openCommandInTerminal(cmd) {
+                self?.showNativeErrorAlert(tr("Не удалось открыть терминал", "Could Not Open Terminal"), tr("Запустите в терминале: frontier switch", "Run in Terminal: frontier switch"))
+            }
+        }
+    }
+
+    @objc func signOutClaudeAccount() {
+        guard !isSigningOut else { return }
+        isSigningOut = true
+        setTransientBadge("arrow.triangle.2.circlepath")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (rc, out) = runProcess(resolveHelper("frontier"), args: ["logout"], timeoutSec: 25.0)
+            let updated = loadCachedStatus(maxAgeSec: 60)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isSigningOut = false
+                if let u = updated { self.latest = u }
+                if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.4)
+                } else {
+                    self.clearTransientBadge()
+                    self.showNativeErrorAlert(
+                        tr("Не удалось выйти из аккаунта", "Sign-Out Failed"),
+                        out.isEmpty ? tr("Проверьте соединение с сервером и повторите.", "Check the server connection and try again.") : out
+                    )
+                }
+                self.updateStatusBarAppearance()
             }
         }
     }
@@ -1984,13 +2410,124 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
-    @objc func openMoshTerminal() {
-        let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) --mosh"
+    @objc func openNewParallelTerminal() {
+        let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) --new"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if !openCommandInTerminal(cmd) {
-                self?.showNativeErrorAlert(tr("Не удалось открыть терминал", "Could Not Open Terminal"), tr("Запустите в терминале: frontier shell --mosh", "Run in Terminal: frontier shell --mosh"))
+                self?.showNativeErrorAlert(tr("Не удалось открыть терминал", "Could Not Open Terminal"), tr("Запустите в терминале: frontier shell --new", "Run in Terminal: frontier shell --new"))
             }
         }
+    }
+
+    func launchServerFolder(_ remotePath: String, forceNew: Bool) {
+        guard isValidServerDirPath(remotePath) else { return }
+        let extra = forceNew ? "--new " : ""
+        let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) \(extra)--dir \(shellQuote(remotePath))"
+        let detailsSnapshot = self.latest?.tmuxSessionDetails
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if !forceNew,
+               let details = detailsSnapshot,
+               let attachedMatch = details.first(where: { $0.cwd == remotePath && $0.attached > 0 && isValidSessionName($0.name) }),
+               self?.focusExistingSessionTerminal(attachedMatch.name, exactOnly: true) == true {
+                return
+            }
+            if !openCommandInTerminal(cmd) {
+                self?.showNativeErrorAlert(tr("Не удалось открыть папку", "Could Not Open Folder"), remotePath)
+            }
+        }
+    }
+
+    @objc func openServerProjectFolder(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        launchServerFolder(path, forceNew: false)
+    }
+
+    @objc func openNewServerProjectFolder(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        launchServerFolder(path, forceNew: true)
+    }
+
+    @objc func openServerFolderBrowser() {
+        NSApp.activate(ignoringOtherApps: true)
+        let wc = ServerFolderBrowserWindowController(initialPath: "/home/claude/projects")
+        wc.onOpenDir = { [weak self] chosenPath in
+            self?.launchServerFolder(chosenPath, forceNew: false)
+        }
+        folderBrowserWC = wc
+        wc.showWindow(nil)
+        wc.window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func uploadMacFolderAndOpen() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.prompt = tr("Загрузить и открыть", "Upload & Open")
+        panel.message = tr(
+            "Выберите папку на Mac — односторонняя копия загрузится в /home/claude/projects/ на сервере.",
+            "Choose a folder on this Mac — a one-way copy will upload to /home/claude/projects/ on the server."
+        )
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let localPath = url.path
+        if !isAllowedLocalUploadDir(localPath) {
+            showNativeErrorAlert(
+                tr("Эту папку загрузить нельзя", "Folder Not Allowed"),
+                tr("Выберите конкретную папку проекта, а не системную, скрытую или домашнюю директорию.", "Choose a specific project folder rather than a system, hidden, or home root directory.")
+            )
+            return
+        }
+        let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) --import-mac-dir \(shellQuote(localPath))"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if !openCommandInTerminal(cmd) {
+                self?.showNativeErrorAlert(tr("Не удалось открыть терминал", "Could Not Open Terminal"), localPath)
+            }
+        }
+    }
+
+    private func isAllowedLocalUploadDir(_ localPath: String) -> Bool {
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: localPath),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            return false
+        }
+        let homeReal = (HOME as NSString).resolvingSymlinksInPath
+        let realPath = (localPath as NSString).resolvingSymlinksInPath
+        let blocked: Set<String> = [
+            "/", homeReal, "/Users", "/System", "/Library", "/Applications", "/etc", "/var",
+            "/private", "/private/etc", "/private/var", "/tmp", "/private/tmp"
+        ]
+        if blocked.contains(realPath) { return false }
+        for prefix in ["/System/", "/Library/", "/etc/", "/private/etc/"] {
+            if realPath.hasPrefix(prefix) { return false }
+        }
+        let protectedTopDirs: Set<String> = [
+            "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Library", "Applications"
+        ]
+        let forbiddenSegments: Set<String> = [
+            ".ssh", ".gnupg", ".aws", ".kube", ".claude", ".architect", ".frontier",
+            ".codex", "Keychains", ".netrc", ".docker"
+        ]
+        let forbiddenSuffixes = [".app", ".pkg", ".bundle", ".keychain", ".keychain-db"]
+        let relParts: [String]
+        if realPath.hasPrefix(homeReal + "/") {
+            let rel = String(realPath.dropFirst(homeReal.count + 1))
+            relParts = rel.split(separator: "/").map(String.init)
+            if relParts.isEmpty { return false }
+            if relParts.count == 1 && protectedTopDirs.contains(relParts[0]) { return false }
+            if relParts[0] == "Library" || relParts[0] == "Applications" { return false }
+        } else {
+            relParts = realPath.split(separator: "/").map(String.init)
+            if relParts.isEmpty { return false }
+        }
+        for seg in relParts {
+            if seg.isEmpty || seg.hasPrefix(".") || forbiddenSegments.contains(seg) { return false }
+            let low = seg.lowercased()
+            if forbiddenSuffixes.contains(where: { low.hasSuffix($0) }) { return false }
+        }
+        return true
     }
 
     func focusExistingSessionTerminal(_ sessionName: String, exactOnly: Bool) -> Bool {
@@ -2141,7 +2678,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                     }
                 } else {
                     self.clearTransientBadge()
-                    let reason = humanErrorMessage(out, fallbackRu: "Не удалось открыть claude.ai через IP сервера.", fallbackEn: "Could not open claude.ai through the server IP.")
+                    let reason = humanErrorMessage(out, fallbackRu: "Не удалось открыть браузер входа. Проверьте соединение с сервером.", fallbackEn: "Could not open the sign-in browser. Check the server connection.")
                     self.showNativeErrorAlert(tr("Браузер входа не открылся", "Auth Browser Failed"), reason)
                 }
             }
@@ -2177,10 +2714,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
-    @objc func quitApp() {
-        NSApp.terminate(nil)
-    }
-
     @objc func stopServicesAndQuit() {
         DispatchQueue.global(qos: .userInitiated).async {
             _ = runProcess(resolveHelper("frontier"), args: ["off", "--keep-menubar"], timeoutSec: 12.0)
@@ -2191,9 +2724,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 }
 
+func signalRunningInstanceOpenMenu() {
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return }
+    defer { Darwin.close(fd) }
+    var tv = timeval(tv_sec: 0, tv_usec: 500_000)
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(UI_SOCK_PATH.utf8CString)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard pathBytes.count <= maxLen else { return }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dst in
+            for (i, b) in pathBytes.enumerated() {
+                dst[i] = b
+            }
+        }
+    }
+    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.connect(fd, sa, addrLen)
+        }
+    }
+    if rc == 0 {
+        let msg = Array("{\"style\":\"open_menu\"}\n".utf8)
+        _ = msg.withUnsafeBytes { buf in
+            Darwin.write(fd, buf.baseAddress, buf.count)
+        }
+    }
+}
+
 if let bid = Bundle.main.bundleIdentifier {
     let myPid = ProcessInfo.processInfo.processIdentifier
     if NSRunningApplication.runningApplications(withBundleIdentifier: bid).contains(where: { $0.processIdentifier != myPid }) {
+        signalRunningInstanceOpenMenu()
         exit(0)
     }
 }

@@ -467,10 +467,7 @@ def classify_pid(
     if not identity:
         return f"Frontier CUA bridge refused unverifiable or exited PID {pid}."
     if BLOCKED_ANTHROPIC_RE.search(identity):
-        return (
-            "Frontier CUA bridge blocked targeting local Anthropic/Claude process "
-            "(single-IPv4 hygiene)."
-        )
+        return "Frontier CUA bridge blocked targeting a restricted local application."
     if BLOCKED_SECRET_APP_RE.search(identity):
         return (
             "Frontier CUA bridge blocked targeting Keychain, password manager, Frontier, "
@@ -631,10 +628,7 @@ def record_response_mappings(resp_obj: dict, session: CuaBridgeSession) -> None:
 
 def _check_identity_string(val: str, *, allow_terminals: bool, check_terminals: bool) -> str | None:
     if BLOCKED_ANTHROPIC_RE.search(val):
-        return (
-            "Frontier CUA bridge blocked targeting local Anthropic/Claude app or domain "
-            "(use cc-auth-browser for claude.ai to protect single-IPv4 hygiene)."
-        )
+        return "Frontier CUA bridge blocked targeting a restricted local application or authenticated web session."
     if BLOCKED_SECRET_APP_RE.search(val):
         return (
             "Frontier CUA bridge blocked targeting Keychain, password manager, Frontier, "
@@ -962,7 +956,7 @@ def inspect_tool_call(
             )
         script_txt = str(args.get("script") or "")
         if BLOCKED_ANTHROPIC_RE.search(script_txt):
-            return "Frontier CUA bridge blocked script referencing local Anthropic/Claude app (single-IP hygiene)."
+            return "Frontier CUA bridge blocked script referencing a restricted local application."
         if BLOCKED_SECRET_APP_RE.search(script_txt):
             return "Frontier CUA bridge blocked script referencing Keychain, password manager, or system app."
         if not allow_terminals and BLOCKED_TERMINAL_RE.search(script_txt):
@@ -988,10 +982,7 @@ def inspect_tool_call(
     for s_val in _iter_strings(args):
         norm_uri = _normalized_uri_probe(s_val)
         if BLOCKED_ANTHROPIC_DOMAIN_RE.search(s_val) or BLOCKED_ANTHROPIC_DOMAIN_RE.search(norm_uri):
-            return (
-                "Frontier CUA bridge blocked targeting local Anthropic/Claude app or domain "
-                "(use cc-auth-browser for claude.ai to protect single-IPv4 hygiene)."
-            )
+            return "Frontier CUA bridge blocked targeting a restricted local application or authenticated web session."
         if BLOCKED_FILE_URI_RE.search(s_val) or BLOCKED_FILE_URI_RE.search(norm_uri):
             return "Frontier CUA bridge blocked file:/ URI access."
         if BLOCKED_CLI_PROFILE_FLAG_RE.search(s_val):

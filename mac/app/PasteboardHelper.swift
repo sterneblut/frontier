@@ -129,12 +129,10 @@ let pb = NSPasteboard.general
 switch mode {
 case "activate-pid":
     if let pid = Int32(outPath), pid > 0, let targetApp = NSRunningApplication(processIdentifier: pid) {
-        let ok: Bool
-        if #available(macOS 14.0, *) {
-            ok = targetApp.activate(options: [.activateAllWindows])
-        } else {
-            ok = targetApp.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-        }
+        // Include NSApplicationActivateIgnoringOtherApps (1 << 1) on macOS 14+ too so
+        // background LaunchAgent callers reliably raise the isolated auth browser window.
+        let opts = NSApplication.ActivationOptions(rawValue: (1 << 0) | (1 << 1))
+        let ok = targetApp.activate(options: opts)
         exit(ok ? 0 : 1)
     }
     exit(1)

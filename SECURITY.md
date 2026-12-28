@@ -6,12 +6,12 @@ Report vulnerabilities privately through GitHub: **Security → Report a vulnera
 
 ## What counts
 
-- Claude Code runs on the server when `cc-hygiene` should block it (egress IP mismatch, active IPv6, non-pinned/plaintext DNS, proxy or locale-override environment variables, modified `settings.json` or `/etc/claude-code/managed-settings.json`, or cloned client `.claude.json` device IDs).
+- Claude Code runs on the server when server preflight checks (`cc-hygiene`) should block it (network/firewall drift, plaintext DNS, proxy or unexpected environment overrides, or modified `settings.json` / `/etc/claude-code/managed-settings.json`).
 - The unprivileged `claude` user can alter `cc-hygiene`, firewall rules, SSH config, `/etc/claude-code/managed-settings.json` or `settings.json`, bypass `PreToolUse` (`cc-tool-guard.py`) or `UserPromptSubmit` (`cc-prompt-guard.py`), or reach cloud metadata (`169.254.0.0/16`).
-- The Computer Use bridge (`cc-cua-bridge.py`) or `cc-tool-guard.py` (`mcp__cua*`) allows remote Claude to interact with `Claude.app` / `claude.ai`, password managers / Keychain, foreground focus actions, or local terminals without explicit opt-in, or keeps forwarding when `FRONTIER_CUA_ENABLED=0`.
-- The port forwarder (`cc-port-watcher.py`) mirrors internal Claude Code OAuth/IDE sockets or non-user daemon listeners onto the client or exposes them over LAN QR previews.
-- The client bridge reads files silently, probes file existence outside allowed user folders, accepts an out-of-project upload without explicit user confirmation (or after a TOCTOU swap), opens executable/script/HTML files, forwards a protected local port or RFC1918/private address, passes unsafe arguments to VS Code/Cursor, or opens an Anthropic URL outside the isolated SOCKS5 browser.
-- The isolated browser falls back to a direct connection when the SOCKS5 tunnel is down or the egress IP mismatches.
+- The Computer Use bridge (`cc-cua-bridge.py`) or `cc-tool-guard.py` (`mcp__cua*`) allows remote Claude to interact with password managers / Keychain, restricted applications or authenticated web sessions, foreground focus actions, or local terminals without explicit opt-in, or keeps forwarding when `FRONTIER_CUA_ENABLED=0`.
+- The port forwarder (`cc-port-watcher.py`) mirrors internal IDE/daemon sockets onto the client or exposes them over LAN QR previews.
+- The client bridge reads files silently, probes file existence outside allowed user folders, accepts an out-of-project upload without explicit user confirmation (or after a TOCTOU swap), opens executable/script/HTML files, forwards a protected local port or RFC1918/private address, or passes unsafe arguments to VS Code/Cursor.
+- The dedicated sign-in browser falls back to a direct connection when the SSH tunnel is down.
 
 ## Supported versions
 

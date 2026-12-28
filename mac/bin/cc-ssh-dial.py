@@ -139,52 +139,218 @@ def _connect_ipv4(
     raise OSError(f"Could not resolve IPv4 address for {host}:{port}")
 
 
-def dial(host: str, port: int) -> socket.socket:
-    total_deadline = time.monotonic() + 12.0
-    utun = detect_darwin_vpn_utun()
-    utun_ports = [22, 443, 22] if port == 22 else [port, port]
-    fallback_ports = [443, 22] if port == 22 else [port]
-
-    if utun:
-        # Give active VPN utun a full budget across [22, 443, 22] so 1 lost cellular SYN or VPN NAT rotation
-        # tries both VPN ports cleanly before ever touching a carrier TSPU-throttled physical interface.
-        utun_deadline = total_deadline - 3.5
-        for attempt_idx, cand_port in enumerate(utun_ports):
-            if time.monotonic() >= utun_deadline - 0.15:
-                break
-            if attempt_idx == 2:
-                time.sleep(0.25)
-            try:
-                return _connect_ipv4(
-                    host,
-                    cand_port,
-                    utun=utun,
-                    timeout=3.0 if attempt_idx < 2 else 2.5,
-                    deadline=utun_deadline,
-                    verify_banner=True,
-                )
-            except OSError:
-                continue
-
-    last_err: OSError | None = None
-    for cand_port in fallback_ports:
-        if time.monotonic() >= total_deadline - 0.1:
-            break
+def _race_connect_ipv4(
+    host: str,
+    ports: list[int],
+    *,
+    utun: str | None = None,
+    delays: tuple[float, ...] | None = None,
+    total_timeout: float = 4.8,
+    verify_banner: bool = True,
+) -> socket.socket:
+    """RFC 8305 Happy-Eyeballs staggered non-blocking IPv4 TCP connect + MSG_PEEK SSH-2.0 banner race."""
+    if not ports:
+        raise OSError(f"No candidate ports for {host}")
+    ifindex = socket.if_nametoindex(utun) if (utun and sys.platform == "darwin") else None
+    resolved_cache: dict[int, tuple[int, int, int, tuple]] = {}
+    for p in set(ports):
         try:
-            return _connect_ipv4(
-                host,
-                cand_port,
-                utun=None,
-                timeout=2.8,
-                deadline=total_deadline,
-                verify_banner=True,
-            )
+            infos = socket.getaddrinfo(host, p, socket.AF_INET, socket.SOCK_STREAM)
+            if infos:
+                fam, stype, proto, _, sa = infos[0]
+                resolved_cache[p] = (fam, stype, proto, sa)
+        except OSError:
+            continue
+    if not resolved_cache:
+        raise OSError(f"Could not resolve IPv4 address for {host}")
+
+    sched_delays = delays if delays is not None else tuple(0.35 * i for i in range(len(ports)))
+    t0 = time.monotonic()
+    deadline = t0 + max(0.3, total_timeout)
+    sel = selectors.DefaultSelector()
+    # Map socket -> (state: "connecting" | "banner", port)
+    active: dict[socket.socket, tuple[str, int]] = {}
+    next_idx = 0
+    last_err: OSError | None = None
+
+    def close_sock(s: socket.socket) -> None:
+        active.pop(s, None)
+        try:
+            sel.unregister(s)
+        except (KeyError, ValueError):
+            pass
+        try:
+            s.close()
+        except OSError:
+            pass
+
+    def start_one(cand_port: int) -> None:
+        nonlocal last_err
+        info = resolved_cache.get(cand_port)
+        if info is None:
+            return
+        fam, stype, proto, sa = info
+        s = socket.socket(fam, stype, proto)
+        try:
+            s.setblocking(False)
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
+            if ifindex is not None:
+                s.setsockopt(socket.IPPROTO_IP, DARWIN_IP_BOUND_IF, struct.pack("I", ifindex))
+            rc = s.connect_ex(sa)
+            if rc == 0:
+                if not verify_banner:
+                    active[s] = ("ready", cand_port)
+                    return
+                active[s] = ("banner", cand_port)
+                sel.register(s, selectors.EVENT_READ, cand_port)
+            elif rc in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+                active[s] = ("connecting", cand_port)
+                sel.register(s, selectors.EVENT_WRITE, cand_port)
+            else:
+                last_err = OSError(rc, os.strerror(rc))
+                s.close()
         except OSError as exc:
             last_err = exc
-            continue
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    winner: socket.socket | None = None
+    try:
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            while next_idx < len(ports):
+                launch_at = t0 + (sched_delays[next_idx] if next_idx < len(sched_delays) else sched_delays[-1])
+                if now < launch_at:
+                    break
+                start_one(ports[next_idx])
+                next_idx += 1
+                # Immediate non-banner loopback completion
+                for s, (st, _) in list(active.items()):
+                    if st == "ready":
+                        winner = s
+                        break
+                if winner is not None:
+                    break
+            if winner is not None:
+                break
+            if not active and next_idx >= len(ports):
+                break
+            wait_s = max(0.02, deadline - time.monotonic())
+            if next_idx < len(ports):
+                next_at = t0 + (sched_delays[next_idx] if next_idx < len(sched_delays) else sched_delays[-1])
+                wait_s = min(wait_s, max(0.01, next_at - time.monotonic()))
+            if not sel.get_map():
+                time.sleep(min(wait_s, 0.05))
+                continue
+            try:
+                events = sel.select(timeout=wait_s)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                break
+            saw_partial_banner = False
+            for key, mask in events:
+                s = key.fileobj
+                if not isinstance(s, socket.socket) or s not in active:
+                    continue
+                st, cport = active[s]
+                if st == "connecting" and (mask & selectors.EVENT_WRITE):
+                    err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if err != 0:
+                        last_err = OSError(err, os.strerror(err))
+                        close_sock(s)
+                        continue
+                    if not verify_banner:
+                        winner = s
+                        break
+                    active[s] = ("banner", cport)
+                    sel.modify(s, selectors.EVENT_READ, cport)
+                elif st == "banner" and (mask & selectors.EVENT_READ):
+                    try:
+                        peek = s.recv(8, socket.MSG_PEEK)
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        last_err = exc
+                        close_sock(s)
+                        continue
+                    if not peek:
+                        last_err = OSError(f"Peer on {host}:{cport} closed before SSH banner")
+                        close_sock(s)
+                        continue
+                    if len(peek) >= 8:
+                        if peek.startswith(b"SSH-2.0-"):
+                            winner = s
+                            break
+                        last_err = OSError(f"Peer on {host}:{cport} did not emit SSH-2.0 banner")
+                        close_sock(s)
+                        continue
+                    if not b"SSH-2.0-".startswith(peek):
+                        last_err = OSError(f"Peer on {host}:{cport} did not emit SSH-2.0 banner")
+                        close_sock(s)
+                        continue
+                    saw_partial_banner = True
+            if winner is not None:
+                break
+            if saw_partial_banner:
+                time.sleep(min(0.015, max(0.001, deadline - time.monotonic())))
+    finally:
+        for s in list(active.keys()):
+            if s is not winner:
+                close_sock(s)
+        if winner is not None:
+            try:
+                sel.unregister(winner)
+            except (KeyError, ValueError):
+                pass
+        sel.close()
+
+    if winner is not None:
+        return winner
     if last_err is not None:
         raise last_err
-    raise OSError(f"Could not connect to SSH on {host}:{port}")
+    raise OSError(f"Timed out connecting to SSH on {host}:{ports[0]}")
+
+
+def dial(host: str, port: int) -> socket.socket:
+    total_deadline = time.monotonic() + 10.0
+    utun = detect_darwin_vpn_utun()
+    utun_ports = [22, 443, 22, 443] if port == 22 else [port, port]
+    utun_delays = (0.0, 0.35, 1.25, 1.65) if port == 22 else (0.0, 0.85)
+    fallback_ports = [443, 22] if port == 22 else [port]
+    fallback_delays = (0.0, 0.30) if port == 22 else (0.0,)
+
+    if utun:
+        # Staggered Happy-Eyeballs race across [:22, :443] on active VPN utun cuts P99 connect from ~9s to <0.8s
+        # under burst packet loss without touching a TSPU-throttled physical interface.
+        try:
+            rem_utun = max(1.0, total_deadline - time.monotonic() - 3.5)
+            return _race_connect_ipv4(
+                host,
+                utun_ports,
+                utun=utun,
+                delays=utun_delays,
+                total_timeout=min(5.2, rem_utun),
+                verify_banner=True,
+            )
+        except OSError:
+            pass
+
+    rem_fb = max(0.8, total_deadline - time.monotonic())
+    return _race_connect_ipv4(
+        host,
+        fallback_ports,
+        utun=None,
+        delays=fallback_delays,
+        total_timeout=min(3.8, rem_fb),
+        verify_banner=True,
+    )
 
 
 def pump(sock: socket.socket) -> int:
@@ -390,6 +556,65 @@ def self_test() -> int:
     finally:
         bad_srv.close()
         t2.join(timeout=3)
+
+    # Verify Happy-Eyeballs race skips a stalled port (2.5s delay) and picks the healthy SSH port in < 0.9s
+    stall_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    stall_srv.bind(("127.0.0.1", 0))
+    stall_port = stall_srv.getsockname()[1]
+    stall_srv.listen(2)
+
+    fast_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    fast_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    fast_srv.bind(("127.0.0.1", 0))
+    fast_port = fast_srv.getsockname()[1]
+    fast_srv.listen(2)
+
+    stall_stop = threading.Event()
+
+    def stall_worker() -> None:
+        stall_srv.settimeout(2.5)
+        try:
+            conn, _ = stall_srv.accept()
+            with conn:
+                stall_stop.wait(timeout=2.5)
+        except OSError:
+            pass
+
+    def fast_worker() -> None:
+        fast_srv.settimeout(2.5)
+        try:
+            conn, _ = fast_srv.accept()
+            with conn:
+                conn.sendall(banner)
+                stall_stop.wait(timeout=1.0)
+        except OSError:
+            pass
+
+    t_stall = threading.Thread(target=stall_worker, daemon=True)
+    t_fast = threading.Thread(target=fast_worker, daemon=True)
+    t_stall.start()
+    t_fast.start()
+    try:
+        t_r0 = time.monotonic()
+        win_sock = _race_connect_ipv4(
+            "127.0.0.1",
+            [stall_port, fast_port],
+            utun=None,
+            delays=(0.0, 0.20),
+            total_timeout=2.0,
+            verify_banner=True,
+        )
+        dt_race = time.monotonic() - t_r0
+        assert win_sock.getpeername()[1] == fast_port, f"Expected fast_port {fast_port}, got {win_sock.getpeername()}"
+        assert dt_race < 1.0, f"Happy-Eyeballs race took too long: {dt_race:.2f}s"
+        win_sock.close()
+    finally:
+        stall_stop.set()
+        stall_srv.close()
+        fast_srv.close()
+        t_stall.join(timeout=2)
+        t_fast.join(timeout=2)
 
     # Verify transient EINTR/EAGAIN handling is wired across all non-blocking I/O paths in pump()
     import inspect

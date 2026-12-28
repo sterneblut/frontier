@@ -130,12 +130,16 @@ TARGET_ENV="$HOME/.frontier/target.env"
 SSH_ALIAS="${CLI_SSH_ALIAS:-${CC_SSH_ALIAS:-frontier-vps}}"
 
 CF_LOC="${CC_EXPECTED_CF_LOC:-VPS}"
-MODE="${FRONTIER_TRANSPORT:-auto}"
+MODE="${FRONTIER_TRANSPORT:-ssh}"
+[[ "$MODE" == "auto" ]] && MODE="ssh"
 SHELL_ONLY=0
 CLAUDE_PASSTHROUGH=0
 CLAUDE_ARGS=()
 EXPLICIT_SESSION=""
 EXPLICIT_PROJECT=""
+EXPLICIT_DIR=""
+FORCE_NEW_SESSION=0
+IMPORT_MAC_DIR=""
 
 # Normalize modern client TERM values whose terminfo is absent on stock Ubuntu/Debian servers
 REMOTE_TERM="${TERM:-xterm-256color}"
@@ -160,9 +164,14 @@ is_protected_port() {
 }
 
 resolve_project_context() {
-  python3 - "$PWD" "${EXPLICIT_PROJECT:-}" "$HOME" <<'PY'
-import hashlib, os, re, shlex, sys, unicodedata
-raw_cwd, explicit_proj, home_s = sys.argv[1], sys.argv[2].strip(), os.path.realpath(sys.argv[3])
+  python3 - "$PWD" "${EXPLICIT_PROJECT:-}" "$HOME" "${EXPLICIT_DIR:-}" <<'PY'
+import hashlib, os, posixpath, re, shlex, sys, unicodedata
+raw_cwd, explicit_proj, home_s, explicit_dir = (
+    sys.argv[1],
+    sys.argv[2].strip(),
+    os.path.realpath(sys.argv[3]),
+    sys.argv[4].strip(),
+)
 
 CYR_MAP = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
@@ -171,6 +180,11 @@ CYR_MAP = {
     "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
     "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
     "і": "i", "ї": "yi", "є": "ye", "ґ": "g", "ў": "u",
+}
+
+OS_CONTAINERS = {
+    "desktop", "downloads", "documents", "library", "applications",
+    "public", "movies", "music", "pictures", "tmp", "private",
 }
 
 def translit(s: str) -> str:
@@ -189,7 +203,7 @@ def translit(s: str) -> str:
 
 def clean_slug(s: str) -> str:
     if not s:
-        return "main"
+        return "workspace"
     ascii_s = translit(s)
     res = re.sub(r"[^A-Za-z0-9-]+", "-", ascii_s).strip("-")
     res = re.sub(r"-{2,}", "-", res)[:48].strip("-")
@@ -197,11 +211,275 @@ def clean_slug(s: str) -> str:
         return res
     return "proj-" + hashlib.sha1(s.encode("utf-8")).hexdigest()[:8]
 
-cwd = "" if explicit_proj else os.path.realpath(raw_cwd)
-default_name = clean_slug(explicit_proj) if explicit_proj else ("main" if cwd == home_s else clean_slug(os.path.basename(cwd)))
-print(default_name)
-print(shlex.quote("/home/claude"))
+if explicit_dir:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in explicit_dir):
+        sys.stderr.write("Invalid control characters in --dir path\n")
+        sys.exit(2)
+    raw_d = explicit_dir
+    if raw_d == "~":
+        raw_d = "/home/claude"
+    elif raw_d.startswith("~/"):
+        raw_d = "/home/claude/" + raw_d[2:]
+    if raw_d.startswith("/"):
+        norm = posixpath.normpath(raw_d)
+        if norm != "/home/claude" and not norm.startswith("/home/claude/"):
+            sys.stderr.write(f"Server folder must stay inside /home/claude (got: {explicit_dir})\n")
+            sys.exit(2)
+        if norm == "/home/claude":
+            sess = "home"
+            cd_cmd = "cd /home/claude"
+        elif norm.startswith("/home/claude/projects/"):
+            sess = clean_slug(posixpath.basename(norm))
+            nq = shlex.quote(norm)
+            cd_cmd = f"{{ mkdir -p -- {nq} && cd -- {nq}; }}"
+        else:
+            sess = clean_slug(posixpath.basename(norm))
+            nq = shlex.quote(norm)
+            cd_cmd = f"{{ cd -- {nq} 2>/dev/null || {{ mkdir -p /home/claude/projects/workspace && cd /home/claude/projects/workspace; }}; }}"
+        print(sess)
+        print(cd_cmd)
+        sys.exit(0)
+    # Bare project name or relative subpath -> check /home/claude/projects/<rel>, /home/claude/<rel>, else create under projects/
+    rel_norm = posixpath.normpath(raw_d).lstrip("/")
+    if not rel_norm or rel_norm in (".", "..") or rel_norm.startswith("../") or "/../" in f"/{rel_norm}/":
+        sys.stderr.write(f"Invalid server folder name: {explicit_dir}\n")
+        sys.exit(2)
+    sess = clean_slug(posixpath.basename(rel_norm))
+    p1 = shlex.quote(f"/home/claude/projects/{rel_norm}")
+    p2 = shlex.quote(f"/home/claude/{rel_norm}")
+    cd_cmd = f"{{ cd -- {p1} 2>/dev/null || cd -- {p2} 2>/dev/null || {{ mkdir -p -- {p1} && cd -- {p1}; }}; }}"
+    print(sess)
+    print(cd_cmd)
+    sys.exit(0)
+
+if explicit_proj:
+    slug = clean_slug(explicit_proj)
+    p1 = shlex.quote(f"/home/claude/projects/{slug}")
+    p2 = shlex.quote(f"/home/claude/{slug}")
+    print(slug)
+    print(f"{{ cd -- {p1} 2>/dev/null || cd -- {p2} 2>/dev/null || {{ mkdir -p -- {p1} && cd -- {p1}; }}; }}")
+    sys.exit(0)
+
+cwd = os.path.realpath(raw_cwd)
+base = os.path.basename(cwd)
+is_container = (
+    cwd in (home_s, "/", "/tmp", "/private/tmp", "/Users")
+    or (os.path.dirname(cwd) == home_s and base.lower() in OS_CONTAINERS)
+)
+if is_container:
+    print("workspace")
+    print("{ mkdir -p /home/claude/projects/workspace && cd /home/claude/projects/workspace; }")
+else:
+    slug = clean_slug(base)
+    p1 = shlex.quote(f"/home/claude/projects/{slug}")
+    p2 = shlex.quote(f"/home/claude/{slug}")
+    print(slug)
+    print(f"{{ cd -- {p1} 2>/dev/null || cd -- {p2} 2>/dev/null || {{ mkdir -p -- {p1} && cd -- {p1}; }}; }}")
 PY
+}
+
+pick_best_detached_session() {
+  ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" \
+    "tmux list-sessions -F '#{session_activity}|#{session_attached}|#{session_name}|#{@frontier_mode}' 2>/dev/null || true" 2>/dev/null | \
+  python3 -c '
+import re, sys
+cands = []
+for line in sys.stdin:
+    parts = line.strip().split("|")
+    if len(parts) < 3:
+        continue
+    act = int(parts[0]) if parts[0].isdigit() else 0
+    att = int(parts[1]) if parts[1].isdigit() else 1
+    name = parts[2].strip()
+    mode = (parts[3].strip() if len(parts) > 3 else "") or "claude"
+    if att != 0 or mode in ("shell", "login") or name == "frontier-login":
+        continue
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        continue
+    is_generic = 1 if (name in ("main", "workspace", "home") or name.startswith(("main-", "workspace-"))) else 0
+    cands.append((is_generic, -act, name))
+cands.sort()
+if cands:
+    print(cands[0][2])
+' 2>/dev/null || true
+}
+
+import_mac_dir_to_server() {
+  local raw_local="$1"
+  local ui_lang="${CLI_LANG:-${FRONTIER_LANG:-}}"
+  if [[ -z "$ui_lang" ]]; then
+    case "${USER_OS_LANG:-en_US.UTF-8}" in
+      ru*|RU*) ui_lang="ru" ;;
+      *) ui_lang="en" ;;
+    esac
+  fi
+  local is_ru=0
+  [[ "$ui_lang" == ru* || "$ui_lang" == RU* ]] && is_ru=1
+
+  local validated
+  validated="$(python3 - "$raw_local" "$HOME" <<'PY'
+import hashlib, os, re, sys, unicodedata
+from pathlib import Path
+
+raw_p, home_s = sys.argv[1], os.path.realpath(sys.argv[2])
+p = Path(os.path.expanduser(raw_p))
+if p.is_symlink():
+    sys.stderr.write(f"Refusing symlinked directory: {raw_p}\n")
+    sys.exit(2)
+if not p.is_dir():
+    sys.stderr.write(f"Directory not found: {raw_p}\n")
+    sys.exit(2)
+rp = os.path.realpath(str(p))
+blocked = {
+    "/", "/Users", "/System", "/Library", "/Applications", "/etc", "/var",
+    "/private", "/private/etc", "/private/var", "/tmp", "/private/tmp", home_s,
+}
+protected_top_dirs = {
+    "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Library", "Applications",
+}
+forbidden_segments = {
+    ".ssh", ".gnupg", ".aws", ".kube", ".claude", ".architect", ".frontier",
+    ".codex", "Keychains", ".netrc", ".docker",
+}
+if rp in blocked or any(rp.startswith(b + "/") for b in ("/System", "/Library", "/etc", "/private/etc")):
+    sys.stderr.write(f"Refusing system or home root directory: {rp}\n")
+    sys.exit(2)
+try:
+    rel_parts = Path(rp).relative_to(Path(home_s)).parts
+except ValueError:
+    rel_parts = Path(rp).parts[1:]
+if not rel_parts:
+    sys.stderr.write(f"Refusing home root directory: {rp}\n")
+    sys.exit(2)
+if rp.startswith(home_s + "/") and len(rel_parts) == 1 and rel_parts[0] in protected_top_dirs:
+    sys.stderr.write(f"Refusing top-level user directory: {rp}\n")
+    sys.exit(2)
+if rp.startswith(home_s + "/") and rel_parts[0] in ("Library", "Applications"):
+    sys.stderr.write(f"Refusing protected macOS Library/Applications directory: {rp}\n")
+    sys.exit(2)
+if any(seg in forbidden_segments or seg.startswith(".") for seg in rel_parts):
+    sys.stderr.write(f"Refusing hidden or sensitive directory: {rp}\n")
+    sys.exit(2)
+if any(seg.lower().endswith((".app", ".pkg", ".bundle", ".keychain", ".keychain-db")) for seg in rel_parts):
+    sys.stderr.write(f"Refusing application or keychain bundle directory: {rp}\n")
+    sys.exit(2)
+base = os.path.basename(rp)
+if not base or base.startswith("."):
+    sys.stderr.write(f"Refusing hidden directory: {rp}\n")
+    sys.exit(2)
+
+CYR_MAP = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    "і": "i", "ї": "yi", "є": "ye", "ґ": "g", "ў": "u",
+}
+norm_s = unicodedata.normalize("NFKC", base)
+out = []
+for ch in norm_s:
+    low = ch.lower()
+    if low in CYR_MAP:
+        rep = CYR_MAP[low]
+        if ch.isupper() and rep:
+            rep = rep[0].upper() + rep[1:]
+        out.append(rep)
+    else:
+        out.append(ch)
+ascii_s = unicodedata.normalize("NFKD", "".join(out)).encode("ascii", "ignore").decode("ascii")
+slug = re.sub(r"[^A-Za-z0-9-]+", "-", ascii_s).strip("-")
+slug = re.sub(r"-{2,}", "-", slug)[:48].strip("-") or ("proj-" + hashlib.sha1(base.encode("utf-8")).hexdigest()[:8])
+print(rp)
+print(slug)
+PY
+)" || return $?
+
+  local src_real slug remote_dest sync_host sync_host_res rs_rc _att alloc_rc alloc_out
+  src_real="$(printf '%s\n' "$validated" | sed -n '1p')"
+  slug="$(printf '%s\n' "$validated" | sed -n '2p')"
+
+  # Allocate collision-free target under /home/claude/projects/<slug> (never overwrite a non-empty unrelated folder)
+  alloc_rc=0
+  set +e
+  alloc_out="$(ssh -n -o BatchMode=yes -o ConnectTimeout=14 "$SSH_ALIAS" "/usr/bin/python3 -I -c '
+import os, sys
+slug = sys.argv[1]
+root = \"/home/claude/projects\"
+os.makedirs(root, exist_ok=True)
+cand = os.path.join(root, slug)
+if os.path.lexists(cand) and (os.path.islink(cand) or not os.path.isdir(cand) or os.listdir(cand)):
+    n = 2
+    while True:
+        alt = os.path.join(root, f\"{slug}-{n}\")
+        if not os.path.lexists(alt):
+            cand = alt
+            break
+        n += 1
+os.makedirs(cand, exist_ok=True)
+print(cand)
+' $(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$slug")")"
+  alloc_rc=$?
+  if (( alloc_rc == 255 )); then
+    evict_dead_mux
+    alloc_out="$(ssh -n -o BatchMode=yes -o ConnectTimeout=14 "$SSH_ALIAS" "/usr/bin/python3 -I -c '
+import os, sys
+slug = sys.argv[1]
+root = \"/home/claude/projects\"
+os.makedirs(root, exist_ok=True)
+cand = os.path.join(root, slug)
+if os.path.lexists(cand) and (os.path.islink(cand) or not os.path.isdir(cand) or os.listdir(cand)):
+    n = 2
+    while True:
+        alt = os.path.join(root, f\"{slug}-{n}\")
+        if not os.path.lexists(alt):
+            cand = alt
+            break
+        n += 1
+os.makedirs(cand, exist_ok=True)
+print(cand)
+' $(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$slug")")"
+    alloc_rc=$?
+  fi
+  set -e
+  if (( alloc_rc != 0 )) || [[ "$alloc_out" != /home/claude/projects/* ]]; then
+    return "${alloc_rc:-1}"
+  fi
+  remote_dest="$alloc_out"
+
+  if (( is_ru == 1 )); then
+    echo "Копирую папку на сервер: ${src_real} -> ${remote_dest} (односторонняя копия)…"
+  else
+    echo "Copying folder to server: ${src_real} -> ${remote_dest} (one-way copy)..."
+  fi
+
+  sync_host="$SSH_ALIAS"
+  sync_host_res="$(ssh -G frontier-vps-sync </dev/null 2>/dev/null | awk '$1=="hostname"{print $2; exit}' || true)"
+  if [[ -n "$sync_host_res" && "$sync_host_res" != "frontier-vps-sync" ]]; then
+    sync_host="frontier-vps-sync"
+  fi
+
+  rs_rc=0
+  for _att in 1 2 3 4; do
+    set +e
+    rsync -azP --partial --safe-links --no-devices --no-specials \
+      --exclude=.DS_Store --exclude=node_modules --exclude=.venv --exclude=__pycache__ \
+      --exclude=.next --exclude=.turbo --exclude=.pytest_cache --exclude=.mypy_cache \
+      -e "ssh -o BatchMode=yes -o ConnectTimeout=14" \
+      -- "${src_real}/" "${sync_host}:${remote_dest}/"
+    rs_rc=$?
+    set -e
+    if (( rs_rc == 0 )); then
+      break
+    fi
+    if (( rs_rc == 12 || rs_rc == 30 || rs_rc == 255 )) && (( _att < 4 )); then
+      sleep 1
+      continue
+    fi
+    return "$rs_rc"
+  done
+  IMPORT_RESOLVED_REMOTE_DIR="$remote_dest"
+  return 0
 }
 
 pick_tmux_session_from_list() {
@@ -294,6 +572,15 @@ run_interactive_cmd() {
   fi
 }
 
+run_interactive_roaming_ssh() {
+  local pty_wrap=""
+  if [[ -t 0 && -t 1 && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" ]] && pty_wrap="$(resolve_pty_wrapper)"; then
+    python3 "$pty_wrap" --roaming-ssh -- "$@"
+  else
+    "$@"
+  fi
+}
+
 run_interactive_cmd_timeout() {
   local timeout_s="$1"
   shift
@@ -347,6 +634,7 @@ ENTRY="$RDIR/frontier-entry-${TOK}.sh"
 umask 077
 {
   printf "#!/usr/bin/env bash\n"
+  printf "touch -- \"\$0\" 2>/dev/null || true\n"
   printf "unset LD_PRELOAD FRONTIER_BOOT_HYGIENE_OK\n"
   cat
 } > "$ENTRY"
@@ -476,11 +764,12 @@ while IFS="|" read -r _sn _sa _sact _screat _swins _wpanes _smode _scmd _spid _s
 done < <(tmux list-sessions -F "#{session_name}|#{session_attached}|#{session_activity}|#{session_created}|#{session_windows}|#{window_panes}|#{@frontier_mode}|#{pane_current_command}|#{pane_pid}|#{pane_id}" 2>/dev/null || true)'
 
 build_login_remote_scripts() {
-  local extra_login_q="${1:-}" safe_loc="${2:-VPS}"
-  python3 - "$extra_login_q" "$safe_loc" "$REAP_WIZARD_SESSIONS_SH" <<'PY'
-import shlex, sys
+  local extra_login_q="${1:-}" safe_loc="${2:-VPS}" login_run_id="${3:-run-default}"
+  python3 - "$extra_login_q" "$safe_loc" "$REAP_WIZARD_SESSIONS_SH" "$login_run_id" <<'PY'
+import re, shlex, sys
 
 extra_q, safe_loc, reap_sh = sys.argv[1:4]
+run_id = re.sub(r"[^A-Za-z0-9_-]", "", sys.argv[4]) or "run-default"
 auth_cmd = "/usr/local/bin/claude auth login" + (f" {extra_q}" if extra_q else "")
 
 login_inner = f"""export COLORTERM=truecolor DISPLAY=:99 BROWSER=/usr/local/bin/xdg-open
@@ -521,7 +810,8 @@ mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
     _lp_info="$(tmux list-panes -t '=frontier-login' -F '#{{pane_dead}}|#{{pane_pid}}' 2>/dev/null | head -n1)"
     _ldead="${{_lp_info%%|*}}"
     _lpid="${{_lp_info#*|}}"
-    if [ "${{_ldead:-1}}" = "1" ] || [ -z "${{_lpid:-}}" ] || ! pgrep -P "$_lpid" >/dev/null 2>&1; then
+    _lrun="$(tmux show-options -t '=frontier-login' -qv @frontier_login_run 2>/dev/null || true)"
+    if [ "${{_lrun:-}}" != {shlex.quote(run_id)} ] || [ "${{_ldead:-1}}" = "1" ] || [ -z "${{_lpid:-}}" ] || ! pgrep -P "$_lpid" >/dev/null 2>&1; then
       tmux kill-session -t '=frontier-login' 2>/dev/null || true
     fi
   fi
@@ -529,6 +819,7 @@ mkdir -p "$RDIR" && chmod 700 "$RDIR" 2>/dev/null || true
     rm -f "$RDIR/frontier-login.rc"
     tmux new-session -d -s frontier-login bash -lc {login_inner_q} >/dev/null 9>&-
     tmux set-option -t frontier-login -q @frontier_mode login 2>/dev/null || true
+    tmux set-option -t frontier-login -q @frontier_login_run {shlex.quote(run_id)} 2>/dev/null || true
   fi
 )
 printf '\\033]0;[VPS · {safe_loc}] login\\007'
@@ -556,7 +847,32 @@ run_resilient_login() {
   local auth_bin="$HOME/.frontier/bin/cc-auth-browser"
   [[ -x "$auth_bin" ]] || auth_bin="$SCRIPT_DIR/cc-auth-browser"
   [[ -x "$auth_bin" ]] || auth_bin="cc-auth-browser"
-  if ! "$auth_bin" --self-test >/dev/null 2>&1; then
+  local _socks_p="${CC_AUTH_SOCKS_PORT:-10880}"
+  local _up_socks_p="${CC_UPSTREAM_SOCKS_PORT:-$((_socks_p + 1))}"
+  local _fast_tunnel_ok=0
+  if python3 - "$HOME/.frontier/runtime-status.json" "${CC_EXPECTED_IPV4:-}" "$_socks_p" "$_up_socks_p" <<'PY' 2>/dev/null
+import json, socket, sys, time
+st_p, exp_ip, sp, up = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+if not exp_ip:
+    sys.exit(1)
+try:
+    st = json.load(open(st_p, encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+ep = int(st.get("updatedEpoch") or 0)
+if not (st.get("online") and st.get("hygieneOk") and st.get("targetIp") == exp_ip and (time.time() - ep) < 30):
+    sys.exit(1)
+for p in (sp, up):
+    try:
+        with socket.create_connection(("127.0.0.1", p), timeout=0.35):
+            pass
+    except OSError:
+        sys.exit(1)
+PY
+  then
+    _fast_tunnel_ok=1
+  fi
+  if (( _fast_tunnel_ok == 0 )) && ! "$auth_bin" --self-test >/dev/null 2>&1; then
     if (( is_ru == 1 )); then
       echo "Проверяю и восстанавливаю туннель перед открытием браузера входа…" >&2
     else
@@ -573,29 +889,29 @@ run_resilient_login() {
     }
   fi
 
+  # Ensure the reverse mac-bridge.sock is mounted on VPS so `xdg-open` launches Chrome on the first try
+  if ! ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" 'test -S "/run/user/$(id -u)/mac-bridge.sock"' 2>/dev/null; then
+    "$0" --reconnect --force >/dev/null 2>&1 || true
+  fi
+
   local safe_loc="${CF_LOC//[^A-Za-z0-9_-]/}"
   safe_loc="${safe_loc:-VPS}"
+  local login_run_id
+  login_run_id="$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
   local built_scripts remote_login_cmd
-  built_scripts="$(build_login_remote_scripts "$extra_login_q" "$safe_loc")"
+  built_scripts="$(build_login_remote_scripts "$extra_login_q" "$safe_loc" "$login_run_id")"
   remote_login_cmd="$(python3 -c 'import sys; s=sys.stdin.read(); print(s.split("<<<FRONTIER_LOGIN_SCRIPT_SEP>>>\n", 1)[1], end="")' <<< "$built_scripts")"
 
   if (( is_ru == 1 )); then
-    echo "Вход в Claude Code на сервере (браузер откроется через IP сервера)…"
+    echo "Вход в Claude Code на сервере (откроется браузер входа)…"
   else
-    echo "Signing in to Claude Code on server (browser opens via server IP)..."
+    echo "Signing in to Claude Code on server (opening sign-in browser)..."
   fi
 
-  # Attach via Mosh UDP relay when interactive TTY, pty-wrap & mosh-client exist and UDP is not blocked
-  local mosh_done=0 mosh_interrupted=0 mosh_allowed=1
-  if [[ "$MODE" == "ssh" || "${FRONTIER_NO_PTY_WRAP:-0}" == "1" ]] || ! resolve_pty_wrapper >/dev/null; then
-    mosh_allowed=0
-  elif [[ "$MODE" == "auto" && -f "$HOME/.frontier/mosh-udp-blocked.ts" ]]; then
-    local _mblk _mnow
-    _mblk=$(tr -dc '0-9' < "$HOME/.frontier/mosh-udp-blocked.ts" 2>/dev/null || echo "0")
-    _mnow=$(date +%s)
-    if [[ -n "$_mblk" ]] && (( _mnow - _mblk < 300 )); then
-      mosh_allowed=0
-    fi
+  # Attach via Mosh UDP only when explicitly requested (`--mosh`); default is zero-banner roaming TCP SSH
+  local mosh_done=0 mosh_interrupted=0 mosh_allowed=0
+  if [[ "$MODE" == "mosh" && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" ]] && resolve_pty_wrapper >/dev/null; then
+    mosh_allowed=1
   fi
 
   if (( mosh_allowed == 1 )) && [[ -t 0 && -t 1 ]] && command -v mosh-client >/dev/null 2>&1; then
@@ -710,11 +1026,11 @@ env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOS
       l_attempts=$((l_attempts + 1))
       set +e
       if [[ -n "$l_staged" && "$l_tty_alias" != "$SSH_ALIAS" ]]; then
-        env TERM="$REMOTE_TERM" ssh -t "$l_tty_alias" "bash ${l_staged}"
+        run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -t "$l_tty_alias" "bash ${l_staged}"
       elif [[ -n "$l_staged" ]]; then
-        env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "bash ${l_staged}"
+        run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "bash ${l_staged}"
       else
-        env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "$remote_login_cmd"
+        run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "$remote_login_cmd"
       fi
       l_rc=$?
       set -e
@@ -771,12 +1087,129 @@ env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOS
   return "$login_rc"
 }
 
+ensure_menubar_running() {
+  [[ "$(uname -s)" == "Darwin" ]] || return 0
+  [[ -t 0 && -t 1 ]] || return 0
+  local _w_lc
+  _w_lc="$(printf '%s' "${FRONTIER_WRAP_CLAUDE:-1}" | tr '[:upper:]' '[:lower:]')"
+  [[ "$_w_lc" != "0" && "$_w_lc" != "off" && "$_w_lc" != "false" && "$_w_lc" != "no" ]] || return 0
+  local _plist="$HOME/Library/LaunchAgents/com.frontier.menubar.plist"
+  [[ -f "$_plist" ]] || return 0
+  if ! pgrep -qx Frontier >/dev/null 2>&1; then
+    local _dom
+    _dom="gui/$(id -u)"
+    (launchctl kickstart "${_dom}/com.frontier.menubar" >/dev/null 2>&1 \
+      || launchctl bootstrap "${_dom}" "$_plist" >/dev/null 2>&1 \
+      || true) </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+run_clean_logout() {
+  local ui_lang="${CLI_LANG:-${FRONTIER_LANG:-}}"
+  if [[ -z "$ui_lang" ]]; then
+    case "${USER_OS_LANG:-en_US.UTF-8}" in
+      ru*|RU*) ui_lang="ru" ;;
+      *) ui_lang="en" ;;
+    esac
+  fi
+  local is_ru=0
+  [[ "$ui_lang" == ru* || "$ui_lang" == RU* ]] && is_ru=1
+
+  local probe_rc=0
+  set +e
+  ssh -n -o BatchMode=yes -o ConnectTimeout=8 "$SSH_ALIAS" true >/dev/null 2>&1
+  probe_rc=$?
+  if (( probe_rc == 255 )); then
+    evict_dead_mux
+    ssh -n -o BatchMode=yes -o ConnectTimeout=8 "$SSH_ALIAS" true >/dev/null 2>&1
+    probe_rc=$?
+  fi
+  set -e
+  if (( probe_rc != 0 )); then
+    if (( is_ru == 1 )); then
+      echo "Сервер (${CC_EXPECTED_IPV4:-$SSH_ALIAS}) недоступен — выход из аккаунта отменён. Выполните: frontier reconnect" >&2
+    else
+      echo "Server (${CC_EXPECTED_IPV4:-$SSH_ALIAS}) is unreachable — sign-out aborted. Run: frontier reconnect" >&2
+    fi
+    return 77
+  fi
+
+  ssh -o BatchMode=yes -o ConnectTimeout=14 "$SSH_ALIAS" 'bash -s' <<'REMOTE_LOGOUT'
+set -euo pipefail
+tmux kill-session -t "=frontier-login" 2>/dev/null || true
+if command -v timeout >/dev/null 2>&1; then
+  env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY HOME=/home/claude timeout 15 /usr/local/bin/claude auth logout </dev/null >/dev/null 2>&1 || true
+else
+  env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY HOME=/home/claude /usr/local/bin/claude auth logout </dev/null >/dev/null 2>&1 || true
+fi
+rm -f /home/claude/.claude/.credentials.json /home/claude/.claude/mcp-needs-auth-cache.json
+/usr/bin/python3 -I - <<'PY'
+import json, os, tempfile
+from pathlib import Path
+
+p = Path.home() / ".claude.json"
+if p.is_file() and not p.is_symlink():
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        d = None
+    if isinstance(d, dict):
+        stale_keys = (
+            "oauthAccount",
+            "modelAccessCache",
+            "orgModelDefaultCache",
+            "passesEligibilityCache",
+            "groveConfigCache",
+            "additionalModelOptionsCache",
+            "additionalModelCostsCache",
+            "cachedArtifactRoster",
+            "cachedExtraUsageDisabledReason",
+            "autoCompactWindowsCache",
+            "clientDataCacheSlots",
+            "autoDefaultNoticeOnAccount",
+            "privacyCheckupCache",
+        )
+        changed = False
+        for k in stale_keys:
+            if k in d:
+                d.pop(k, None)
+                changed = True
+        if changed:
+            fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".claude.json.")
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(d, f, indent=2, ensure_ascii=False)
+                    f.write("\n")
+                os.replace(tmp, p)
+            except Exception:
+                os.unlink(tmp)
+                raise
+PY
+REMOTE_LOGOUT
+
+  local auth_bin="$HOME/.frontier/bin/cc-auth-browser"
+  [[ -x "$auth_bin" ]] || auth_bin="$SCRIPT_DIR/cc-auth-browser"
+  [[ -x "$auth_bin" ]] || auth_bin="$HOME/.local/bin/cc-auth-browser"
+  if [[ -x "$auth_bin" ]]; then
+    "$auth_bin" --reset-session >/dev/null
+  fi
+
+  local watcher_py="$HOME/.frontier/bin/cc-port-watcher.py"
+  [[ -r "$watcher_py" ]] || watcher_py="$HOME/.local/bin/cc-port-watcher.py"
+  [[ -r "$watcher_py" ]] || watcher_py="$SCRIPT_DIR/cc-port-watcher.py"
+  if [[ -r "$watcher_py" ]]; then
+    python3 "$watcher_py" --once >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
 case "${1:-}" in
   -h|--help)
     cat <<'HELP'
-Usage: frontier-shell [--mosh|--ssh] [--shell] [--project <name>] [--dry-run] [session]
+Usage: frontier-shell [--mosh|--ssh] [--shell] [--dir <path>] [--project <name>] [--new] [--import-mac-dir <local_dir>] [--dry-run] [session]
        frontier-shell --claude [claude args...]
-       frontier-shell --status [--json] | --hygiene | --login | --login-and-start | --reconnect [--force] | --iphone-preview <port>
+       frontier-shell --status [--json] | --hygiene | --login | --login-and-start | --logout | --switch-account | --reconnect [--force] | --iphone-preview <port>
 HELP
     exit 0
     ;;
@@ -1041,36 +1474,75 @@ load1 = f"{st['load1']}" if st.get("load1") is not None else "—"
 age_s = max(0, int(time.time()) - int(st.get("updatedEpoch") or time.time()))
 age_str = f"{st.get('updatedAt') or '--:--:--'} ({age_s}s)"
 
-def localize_egress(st_obj: dict) -> str:
-    if not is_ru:
-        return st_obj.get("hygieneSummary") or "—"
+def localize_network(st_obj: dict) -> str:
     if not st_obj.get("online"):
-        return "нет связи с сервером"
+        return t("нет связи с сервером", "server offline")
     if st_obj.get("hygieneOk"):
-        return f"единый IPv4 подтверждён ({ip} · {loc} · IPv6 выкл.)"
-    return f"проверьте настройки сервера ({st_obj.get('hygieneSummary') or '—'})"
+        return t(f"проверена ({ip} · {loc})", f"verified ({ip} · {loc})")
+    return t(f"проверьте настройки сервера ({st_obj.get('hygieneSummary') or '—'})", f"check server ({st_obj.get('hygieneSummary') or '—'})")
 
 rows = [
     (t("Сервер", "Server"), f"{ip} ({loc}) — {state}"),
-    (t("Выход", "Egress"), localize_egress(st)),
+    (t("Сеть", "Network"), localize_network(st)),
     (t("Порты", "Ports"), ports_str),
     (t("Окна", "Sessions"), f"{sess_str}{claude_part}"),
     (t("Ресурсы", "Resources"), f"{disk} · {t('нагрузка', 'load')} {load1} · {age_str}"),
 ]
+if online:
+    logged_in = st.get("claudeLoggedIn")
+    email = str(st.get("claudeEmail") or "").strip()
+    if logged_in is False:
+        rows.insert(1, (t("Аккаунт", "Account"), t("нужен вход (frontier login)", "sign-in required (frontier login)")))
+    elif logged_in is True:
+        rows.insert(1, (t("Аккаунт", "Account"), email or t("авторизован", "signed in")))
 if not st.get("cuaBridgeEnabled", True):
     rows.insert(2, (t("Computer Use", "Computer Use"), t("мост к этому компьютеру на паузе (frontier cua on)", "local desktop bridge paused (frontier cua on)")))
-if st.get("localClaudeAppRunning"):
-    rows.insert(2, (t("Claude.app", "Claude.app"), t("запущен локально на этом компьютере", "running locally on this computer")))
 for label, val in rows:
     print(f"{label:<14} : {val}")
 PY
     exit 0
     ;;
   --login)
+    ensure_menubar_running
     run_resilient_login ""
     exit $?
     ;;
+  --logout)
+    run_clean_logout || exit $?
+    if [[ "${CLI_LANG:-${FRONTIER_LANG:-$USER_OS_LANG}}" == ru* || "${CLI_LANG:-${FRONTIER_LANG:-$USER_OS_LANG}}" == RU* ]]; then
+      echo "Выход из аккаунта Claude выполнен, куки изолированного браузера очищены. Для входа в другой аккаунт: frontier login"
+    else
+      echo "Signed out of Claude and cleared isolated browser session. Run 'frontier login' to sign in to another account."
+    fi
+    exit 0
+    ;;
+  --switch-account)
+    ensure_menubar_running
+    _sw_is_ru=0
+    [[ "${CLI_LANG:-${FRONTIER_LANG:-$USER_OS_LANG}}" == ru* || "${CLI_LANG:-${FRONTIER_LANG:-$USER_OS_LANG}}" == RU* ]] && _sw_is_ru=1
+    if (( _sw_is_ru == 1 )); then
+      echo "Выхожу из текущего аккаунта Claude и очищаю изолированный браузер…"
+    else
+      echo "Signing out of current Claude account and clearing isolated browser..."
+    fi
+    run_clean_logout || exit $?
+    run_resilient_login "" || exit $?
+    _sw_open_claude=$(ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$SSH_ALIAS" 'pgrep -u "$(id -u)" -x claude-real 2>/dev/null | wc -l' 2>/dev/null | tr -dc '0-9' || echo "0")
+    if [[ -n "$_sw_open_claude" ]] && (( _sw_open_claude > 0 )); then
+      if (( _sw_is_ru == 1 )); then
+        echo "Вход в новый аккаунт выполнен. В уже открытых окнах Claude введите /login или перезапустите claude -c."
+      else
+        echo "Signed in to the new account. In already-open Claude tabs, run /login or restart with 'claude -c'."
+      fi
+    fi
+    _sw_reattach="$(pick_best_detached_session)"
+    if [[ -n "$_sw_reattach" ]]; then
+      exec "$0" -- "$_sw_reattach"
+    fi
+    exec "$0"
+    ;;
   --login-and-start)
+    ensure_menubar_running
     auth_probe=""
     auth_rc=0
     set +e
@@ -1087,6 +1559,10 @@ PY
     fi
     if ! printf '%s' "$auth_probe" | grep -Eq '"loggedIn"[[:space:]]*:[[:space:]]*true'; then
       run_resilient_login "" || exit $?
+    fi
+    _las_reattach="$(pick_best_detached_session)"
+    if [[ -n "$_las_reattach" ]]; then
+      exec "$0" -- "$_las_reattach"
     fi
     exec "$0"
     ;;
@@ -1135,7 +1611,7 @@ PY
     URL="http://${LAN_IP}:${PORT}"
     echo "LAN preview for VPS :${PORT}: ${URL}"
     ssh -o BatchMode=yes "$SSH_ALIAS" "qrencode -t ANSIUTF8 '${URL}'" 2>/dev/null || true
-    echo "Press Ctrl+C to stop. Traffic stays on local Wi-Fi; your phone does not contact Anthropic."
+    echo "Press Ctrl+C to stop. Preview traffic stays on your local Wi-Fi."
     exec ssh -N -o ControlMaster=no -o ControlPath=none -L "${LAN_IP}:${PORT}:127.0.0.1:${PORT}" "$SSH_ALIAS"
     ;;
   --claude)
@@ -1151,6 +1627,9 @@ PY
         --mosh|--fast) MODE="mosh"; shift ;;
         --ssh) MODE="ssh"; shift ;;
         --project) EXPLICIT_PROJECT="${2:?Missing --project name}"; shift 2 ;;
+        --dir) EXPLICIT_DIR="${2:?Missing --dir path}"; shift 2 ;;
+        --new) FORCE_NEW_SESSION=1; shift ;;
+        --import-mac-dir) IMPORT_MAC_DIR="${2:?Missing --import-mac-dir path}"; shift 2 ;;
         --) shift; EXPLICIT_SESSION="${1:-}"; break ;;
         -*)
           echo "Unknown frontier-shell option: $1 (try: frontier-shell --help)" >&2
@@ -1165,16 +1644,15 @@ PY
     ;;
 esac
 
+if [[ -n "$IMPORT_MAC_DIR" ]]; then
+  IMPORT_RESOLVED_REMOTE_DIR=""
+  import_mac_dir_to_server "$IMPORT_MAC_DIR" || exit $?
+  EXPLICIT_DIR="$IMPORT_RESOLVED_REMOTE_DIR"
+fi
+
 CTX="$(resolve_project_context)"
 AUTO_SESSION="$(printf '%s\n' "$CTX" | sed -n '1p')"
-REMOTE_DIR_Q="$(printf '%s\n' "$CTX" | sed -n '2p')"
-
-# Match an existing independent server workspace (`/home/claude/projects/<slug>` or `/home/claude/<slug>`).
-if [[ -n "$AUTO_SESSION" && "$AUTO_SESSION" != "main" && "$AUTO_SESSION" =~ ^[A-Za-z0-9_-]+$ ]]; then
-  CD_CMD="{ cd /home/claude/projects/${AUTO_SESSION} 2>/dev/null || cd /home/claude/${AUTO_SESSION} 2>/dev/null || cd /home/claude; }"
-else
-  CD_CMD="{ cd ${REMOTE_DIR_Q} 2>/dev/null || cd /home/claude; }"
-fi
+CD_CMD="$(printf '%s\n' "$CTX" | sed -n '2p')"
 
 QUOTED_CLAUDE_ARGS=""
 if (( CLAUDE_PASSTHROUGH == 1 )); then
@@ -1212,11 +1690,18 @@ if (( CLAUDE_PASSTHROUGH == 1 )); then
 
   # Interactive `claude auth login ...` uses the same NAT-proof tmux + Mosh flow as `frontier login`
   if (( ARG_COUNT >= 2 && NON_INTERACTIVE == 0 )) && [[ "${CLAUDE_ARGS[0]}" == "auth" && "${CLAUDE_ARGS[1]}" == "login" ]]; then
+    ensure_menubar_running
     EXTRA_LOGIN_Q=""
     if (( ARG_COUNT > 2 )); then
       EXTRA_LOGIN_Q="$(python3 -c 'import shlex,sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' "${CLAUDE_ARGS[@]:2}")"
     fi
     run_resilient_login "$EXTRA_LOGIN_Q"
+    exit $?
+  fi
+
+  # `claude auth logout` clears both VPS credentials and isolated browser cookies cleanly
+  if (( ARG_COUNT >= 2 )) && [[ "${CLAUDE_ARGS[0]}" == "auth" && "${CLAUDE_ARGS[1]}" == "logout" ]]; then
+    run_clean_logout
     exit $?
   fi
 
@@ -1263,6 +1748,8 @@ fi
 if (( CLAUDE_PASSTHROUGH == 0 )) && [[ ! -t 0 || ! -t 1 ]]; then
   exec env TERM="$REMOTE_TERM" ssh -o BatchMode=yes -o ConnectTimeout=14 "$SSH_ALIAS" "${CD_CMD}; exec bash -l"
 fi
+
+ensure_menubar_running
 
 SESSION="${EXPLICIT_SESSION:-$AUTO_SESSION}"
 # tmux converts '.' and ':' in session names to '_'; sanitize consistently so reattach always matches
@@ -1341,7 +1828,7 @@ else
 fi
 
 FORCE_FRESH_SLOT=0
-if [[ -z "$EXPLICIT_SESSION" && -n "$QUOTED_CLAUDE_ARGS" ]]; then
+if (( FORCE_NEW_SESSION == 1 )) || [[ -z "$EXPLICIT_SESSION" && -n "$QUOTED_CLAUDE_ARGS" ]]; then
   FORCE_FRESH_SLOT=1
 fi
 EXPLICIT_FLAG=0
@@ -1540,13 +2027,20 @@ TABRC_FILE="$RDIR/frontier-tabrc-{tab_token}"
 LOCK_FILE="$RDIR/frontier-tmux.lock"
 find "$RDIR" -maxdepth 1 -name 'frontier-tab-*' -mtime +7 -delete 2>/dev/null || true
 find "$RDIR" -maxdepth 1 -name 'frontier-tabrc-*' -mtime +1 -delete 2>/dev/null || true
-find "$RDIR" -maxdepth 1 -name 'frontier-entry-*.sh' -mmin +10 -delete 2>/dev/null || true
+find "$RDIR" -maxdepth 1 -name 'frontier-entry-*.sh' -mtime +3 -delete 2>/dev/null || true
+find "$RDIR" -maxdepth 1 -name 'frontier-tty-*.tabref' -mtime +3 -delete 2>/dev/null || true
 find "$RDIR" -maxdepth 1 -name 'frontier-rc-*' -mtime +1 -delete 2>/dev/null || true
 find "$RDIR" -maxdepth 1 -name 'frontier-claim-*' -mmin +5 -delete 2>/dev/null || true
+_register_tty_tabref() {{
+  _ftty="$(tty 2>/dev/null | tr '/' '_' || true)"
+  [ -n "$_ftty" ] && printf '%s\\n' "$TAB_FILE" > "$RDIR/frontier-tty-${{_ftty}}.tabref" 2>/dev/null || true
+  tmux set-hook -g client-session-changed 'run-shell -b "r=\\"/run/user/\\$(id -u)\\"; [ -d \\"\\$r\\" ] || r=\\"/tmp/frontier-u\\$(id -u)\\"; t=\\"\\$(printf \\"%s\\" \\"#{{client_tty}}\\" | tr \\"/\\" \\"_\\")\\"; ref=\\"\\$r/frontier-tty-\\${{t}}.tabref\\"; [ -f \\"\\$ref\\" ] && tf=\\"\\$(cat \\"\\$ref\\" 2>/dev/null)\\" && [ -n \\"\\$tf\\" ] && printf \\"%s\\\\n\\" \\"#{{session_name}}\\" > \\"\\$tf\\" 2>/dev/null || true"' 2>/dev/null || true
+}}
 if [ -f "$TAB_FILE" ]; then
   TGT="$(tr -dc 'A-Za-z0-9_-' < "$TAB_FILE" | head -c 64)"
   RC_FILE="$RDIR/frontier-rc-$TGT"
   if [ -n "$TGT" ] && tmux has-session -t "=$TGT" 2>/dev/null; then
+    _register_tty_tabref
     printf '\\033]0;[VPS · {cf_loc}] %s\\007' "$TGT"
     tmux attach-session -d -t "=$TGT" || true
     if ! tmux has-session -t "=$TGT" 2>/dev/null; then
@@ -1595,6 +2089,7 @@ TGT="$(
 )"
 [ -n "$TGT" ] || TGT={shlex.quote(base_sess)}
 RC_FILE="$RDIR/frontier-rc-$TGT"
+_register_tty_tabref
 printf '\\033]0;[VPS · {cf_loc}] %s\\007' "$TGT"
 tmux attach-session -d -t "=$TGT" || true
 if ! tmux has-session -t "=$TGT" 2>/dev/null; then
@@ -1613,22 +2108,11 @@ print(script)
 PY
 )"
 
-# Default interactive transport: Mosh UDP SSP roaming over warm ControlMaster bootstrap
-# (zero disconnects across VPN NAT rotations, Wi-Fi <-> hotspot switches & sleep, <1ms local echo),
-# with automatic 4.0s fallback to resilient TCP SSH when UDP 60000:60050 is blocked by a firewall.
-MOSH_AUTO_ALLOWED=1
-if [[ "$MODE" == "auto" ]]; then
-  if [[ "${FRONTIER_NO_PTY_WRAP:-0}" == "1" ]] || ! resolve_pty_wrapper >/dev/null; then
-    MOSH_AUTO_ALLOWED=0
-  elif [[ -f "$HOME/.frontier/mosh-udp-blocked.ts" ]]; then
-    _mosh_blk_ts=$(tr -dc '0-9' < "$HOME/.frontier/mosh-udp-blocked.ts" 2>/dev/null || echo "0")
-    _mosh_now=$(date +%s)
-    if [[ -n "$_mosh_blk_ts" ]] && (( _mosh_now - _mosh_blk_ts < 300 )); then
-      MOSH_AUTO_ALLOWED=0
-    fi
-  fi
-fi
-if { [[ "$MODE" == "mosh" ]] || [[ "$MODE" == "auto" && "$MOSH_AUTO_ALLOWED" == "1" ]]; } && [[ -t 0 && -t 1 ]] && command -v mosh-client >/dev/null 2>&1; then
+# Default interactive transport: zero-banner roaming TCP SSH (`cc-pty-wrap.py --roaming-ssh` +
+# Happy-Eyeballs `cc-ssh-dial.py` `:22`/`:443` + `tmux`) — immune to VPN UDP packet loss and
+# `mosh: Last contact` freezes, with invisible sub-second in-PTY reattach across sleep/Wi-Fi/VPN switches.
+# Mosh UDP remains available explicitly via `--mosh` or `FRONTIER_TRANSPORT=mosh`.
+if [[ "$MODE" == "mosh" ]] && [[ -t 0 && -t 1 ]] && command -v mosh-client >/dev/null 2>&1; then
   MOSH_IP="${CC_EXPECTED_IPV4:-}"
   if [[ -z "$MOSH_IP" ]]; then
     MOSH_IP=$(ssh -G "$SSH_ALIAS" 2>/dev/null | awk '$1=="hostname"{print $2; exit}' || true)
@@ -1773,17 +2257,25 @@ if [[ -t 0 && -t 1 && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" ]] && resolve_pty_wrap
 fi
 TTY_SSH_ALIAS="$(resolve_tty_ssh_alias)"
 STAGED_TCP_ENTRY="$(stage_remote_entry "tcp-${CLIENT_TAB_TOKEN}" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
+RE_STAGE_TRIES=0
 while true; do
   set +e
   if [[ -n "$STAGED_TCP_ENTRY" && "$TTY_SSH_ALIAS" != "$SSH_ALIAS" ]]; then
-    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_cmd env TERM="$REMOTE_TERM" ssh -t "$TTY_SSH_ALIAS" "bash ${STAGED_TCP_ENTRY}"
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -t "$TTY_SSH_ALIAS" "[ -r '${STAGED_TCP_ENTRY}' ] && exec bash '${STAGED_TCP_ENTRY}' || exit 254"
   elif [[ -n "$STAGED_TCP_ENTRY" ]]; then
-    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_cmd env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "bash ${STAGED_TCP_ENTRY}"
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "[ -r '${STAGED_TCP_ENTRY}' ] && exec bash '${STAGED_TCP_ENTRY}' || exit 254"
   else
-    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_cmd env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "$REMOTE_SESSION_CMD"
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "$REMOTE_SESSION_CMD"
   fi
   RC=$?
   set -e
+  # If a VPS reboot or >3-day cleanup cleared /run/user/<uid>/frontier-entry-*, re-stage once and reconnect seamlessly
+  if (( RC == 254 )) && [[ -n "$STAGED_TCP_ENTRY" ]] && (( RE_STAGE_TRIES < 3 )); then
+    RE_STAGE_TRIES=$(( RE_STAGE_TRIES + 1 ))
+    STAGED_TCP_ENTRY="$(stage_remote_entry "tcp-${CLIENT_TAB_TOKEN}" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
+    continue
+  fi
+  RE_STAGE_TRIES=0
   if [[ -f "$CLIENT_CONNECTED_FLAG" ]] || (( RC != 255 )); then
     CONNECTED_ONCE=1
     BACKOFF=1

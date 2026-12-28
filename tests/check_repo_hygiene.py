@@ -38,6 +38,13 @@ SLOP_RE = re.compile(
     re.I,
 )
 FORBIDDEN_ROOT_RE = re.compile(r"г[оo]т[оo]в", re.I)
+SHADOW_HYGIENE_RE = re.compile(
+    r"mixes\s+a\s+second\s+ip|two\s+ips\s+do\s+not\s+overlap|no\s+second\s+client\s+ip|"
+    r"без\s+второго\s+ip|single\s+ipv4\s+host\s+for\s+claude|zero\s+anthropic\s+traffic\s+from\s+the\s+laptop|"
+    r"claude\.ai/restricted|скрытие\s+ip|через\s+ip\s+сервера|through\s+the\s+server\s+ip|"
+    r"one\s+static\s+ip\s+for\s+anthropic|один\s+статический\s+ip\s+для\s+anthropic",
+    re.I,
+)
 FORBIDDEN_FILE_RE = re.compile(r"(config\.local\.json|CLAUDE\.local\.md|mac/bin/cc-pasteboard$|vps-backups/|mac-quarantine-backup/)")
 META_EXEMPT = {".githooks/pre-commit", ".github/workflows/ci.yml", "tests/check_repo_hygiene.py"}
 
@@ -86,6 +93,8 @@ def main() -> int:
                 errors.append(f"{f}:{idx}: hardware parochialism or AI-slop phrase: {line.strip()[:100]}")
             if FORBIDDEN_ROOT_RE.search(line):
                 errors.append(f"{f}:{idx}: forbidden completion wording: {line.strip()[:100]}")
+            if SHADOW_HYGIENE_RE.search(line):
+                errors.append(f"{f}:{idx}: shadow-hygiene exposure phrase: {line.strip()[:100]}")
 
     if errors:
         print("\n".join(errors), file=sys.stderr)

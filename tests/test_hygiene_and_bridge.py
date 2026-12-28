@@ -8,6 +8,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -3006,8 +3007,8 @@ EXPECTED_SETTINGS_SHA256=""
         mac_setup_src = (REPO / "mac" / "setup-mac.sh").read_text(encoding="utf-8")
         linux_setup_src = (REPO / "linux" / "setup-linux-client.sh").read_text(encoding="utf-8")
         for s_name, s_src in (("mac/setup-mac.sh", mac_setup_src), ("linux/setup-linux-client.sh", linux_setup_src)):
-            self.assertIn("ServerAliveInterval 5", s_src, f"{s_name} must use 5s keepalive for 10s dead-mux detection")
-            self.assertIn("ServerAliveCountMax 2", s_src, f"{s_name} must use count 2 for 10s dead-mux detection")
+            self.assertIn("ServerAliveInterval 3", s_src, f"{s_name} must use 3s keepalive for 6s dead-peer detection")
+            self.assertIn("ServerAliveCountMax 2", s_src, f"{s_name} must use count 2 for 6s dead-peer detection")
 
         pw_src = (REPO / "mac" / "bin" / "cc-port-watcher.py").read_text(encoding="utf-8")
         self.assertIn("_evict_dead_control_master", pw_src)
@@ -3182,7 +3183,8 @@ elif args and args[0] == "kill-session":
         self.assertIn("--login-and-start", app_src)
         self.assertIn("clear 2>/dev/null || true; exec ", app_src)
         self.assertIn("number of columns of newTab to 136", app_src)
-        self.assertIn("focusExistingLoginTerminal", app_src)
+        self.assertNotIn("focusExistingLoginTerminal", app_src)
+        self.assertIn("openLoginInTerminal", app_src)
         self.assertIn('"--no-restart-watcher"', app_src)
 
         # 9f. Host frontier-vps-sync isolation and frontier pull
@@ -3611,7 +3613,12 @@ elif args and args[0] == "kill-session":
                         target=lambda: res2_box.append(mod.handle_payload({"action": "pull_to_downloads", "remote_path": "/tmp/bigdir", "is_dir": True, "req_id": req_id}))
                     )
                     t2.start()
-                    time.sleep(0.05)
+                    dl_w2 = time.monotonic() + 2.0
+                    while time.monotonic() < dl_w2:
+                        with mod.PULL_REQ_LOCK:
+                            if mod._PULL_REQ_STATES.get(req_id, {}).get("waiter_gen", 0) >= 1:
+                                break
+                        time.sleep(0.01)
                     # Third call (newer reconnect) must supersede t2 immediately so pool threads are never starved
                     res3_box: list[dict] = []
                     t3 = threading.Thread(
@@ -3857,6 +3864,291 @@ elif args and args[0] == "kill-session":
         self.assertIn("enabledPlugins", deploy_src)
         self.assertIn("acceptEdits", deploy_src)
         self.assertIn("pgrep -u claude -f 'claude-real'", deploy_src)
+
+    def test_wave10b_settings_preserve_account_switch_and_menubar_ux(self) -> None:
+        # 1. Zero pipe+heredoc Python bugs anywhere in deploy-release.sh or rollback-vps.sh,
+        #    and executing the actual deploy-release.sh merge block preserves defaultMode/plugins/flags.
+        pipe_heredoc_rx = re.compile(r"\|\s*(?:/usr/bin/)?python3[^|\n]*<<")
+        for script_rel in ("iac/deploy-release.sh", "iac/rollback-vps.sh"):
+            src = (REPO / script_rel).read_text(encoding="utf-8")
+            self.assertIsNone(pipe_heredoc_rx.search(src), f"Pipe+heredoc stdin clobber bug in {script_rel}")
+            self.assertIn("existing-settings.json", src)
+
+        deploy_src = (REPO / "iac" / "deploy-release.sh").read_text(encoding="utf-8")
+        m_py = re.search(
+            r'python3 -I - "\$SETTINGS_TMPL" "\$STAGE_DIR/settings\.json" "\$CUR_TZ" "\$STAGE_DIR/existing-settings\.json" <<\'PY\'\n(.*?)\nPY',
+            deploy_src,
+            re.S,
+        )
+        self.assertIsNotNone(m_py, "Could not locate settings merge python block in deploy-release.sh")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            old_p = td_p / "existing-settings.json"
+            dst_p = td_p / "settings.json"
+            old_p.write_text(
+                json.dumps({
+                    "language": "russian",
+                    "theme": "light",
+                    "tui": "inline",
+                    "env": {"CLAUDE_CODE_EFFORT_LEVEL": "high"},
+                    "permissions": {"defaultMode": "auto"},
+                    "enabledPlugins": {
+                        "playwright@claude-plugins-official": True,
+                        "ponytail@ponytail": True,
+                    },
+                    "skipAutoPermissionPrompt": True,
+                    "autoContinueAtUsageLimit": False,
+                }),
+                encoding="utf-8",
+            )
+            p_merge = subprocess.run(
+                [sys.executable, "-I", "-", str(REPO / "iac" / "configs" / "claude-settings-vps.json"), str(dst_p), "Asia/Singapore", str(old_p)],
+                input=m_py.group(1),
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(p_merge.returncode, 0, p_merge.stderr)
+            merged = json.loads(dst_p.read_text(encoding="utf-8"))
+            self.assertEqual(merged["language"], "russian")
+            self.assertEqual(merged["theme"], "light")
+            self.assertEqual(merged["tui"], "inline")
+            self.assertEqual(merged["env"]["TZ"], "Asia/Singapore")
+            self.assertEqual(merged["env"]["CLAUDE_CODE_EFFORT_LEVEL"], "high")
+            self.assertEqual(merged["permissions"]["defaultMode"], "auto")
+            self.assertEqual(merged["enabledPlugins"], {"playwright@claude-plugins-official": True})
+            self.assertIs(merged["skipAutoPermissionPrompt"], True)
+            self.assertIs(merged["autoContinueAtUsageLimit"], False)
+
+        # 2. cc-auth-browser --reset-session wipes dummy cookies, re-seeds fail-closed prefs, and refuses unsafe paths
+        auth_bin = str(REPO / "mac" / "bin" / "cc-auth-browser")
+        with tempfile.TemporaryDirectory(prefix="frontier-auth-test-") as td:
+            td_p = Path(td)
+            prof = td_p / "frontier-auth-prof"
+            (prof / "Default").mkdir(parents=True)
+            cookie_f = prof / "Default" / "Cookies"
+            cookie_f.write_text("stale-account-a-cookie", encoding="utf-8")
+            env_r = {**os.environ, "CC_AUTH_PROFILE_DIR": str(prof), "CC_AUTH_SOCKS_PORT": "10880"}
+            p_res = subprocess.run([auth_bin, "--reset-session"], env=env_r, text=True, capture_output=True, timeout=15)
+            self.assertEqual(p_res.returncode, 0, p_res.stderr)
+            self.assertIn("AUTH_SESSION_RESET_OK", p_res.stdout)
+            self.assertFalse(cookie_f.exists(), "Stale cookies must be wiped on --reset-session")
+            prefs = json.loads((prof / "Default" / "Preferences").read_text(encoding="utf-8"))
+            self.assertEqual(prefs["proxy"]["server"], "socks5://127.0.0.1:10880")
+            self.assertEqual(prefs["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp")
+            ls = json.loads((prof / "Local State").read_text(encoding="utf-8"))
+            self.assertEqual(ls["dns_over_https"]["mode"], "off")
+
+            # Default real-install path ($HOME/.frontier/chrome-auth-profile) must succeed cleanly!
+            fake_home = td_p / "fakehome"
+            def_prof = fake_home / ".frontier" / "chrome-auth-profile"
+            (def_prof / "Default").mkdir(parents=True)
+            def_cookie = def_prof / "Default" / "Cookies"
+            def_cookie.write_text("stale-real-home-cookie", encoding="utf-8")
+            env_def = {**os.environ, "HOME": str(fake_home), "CC_AUTH_SOCKS_PORT": "10880"}
+            env_def.pop("CC_AUTH_PROFILE_DIR", None)
+            p_def = subprocess.run([auth_bin, "--reset-session"], env=env_def, text=True, capture_output=True, timeout=15)
+            self.assertEqual(p_def.returncode, 0, p_def.stderr)
+            self.assertIn("AUTH_SESSION_RESET_OK", p_def.stdout)
+            self.assertFalse(def_cookie.exists(), "Default $HOME/.frontier/chrome-auth-profile cookies must be wiped")
+
+            # Must refuse unsafe root/home/non-profile frontier dirs
+            (fake_home / ".frontier" / "backups").mkdir(parents=True, exist_ok=True)
+            (fake_home / ".frontier" / "app").mkdir(parents=True, exist_ok=True)
+            for unsafe_dir in (
+                "/",
+                str(fake_home.parent),
+                str(fake_home),
+                str(fake_home / ".frontier"),
+                str(fake_home / ".frontier" / "backups"),
+                str(fake_home / ".frontier" / "app"),
+            ):
+                p_bad = subprocess.run(
+                    [auth_bin, "--reset-session"],
+                    env={**os.environ, "HOME": str(fake_home), "CC_AUTH_PROFILE_DIR": unsafe_dir},
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(p_bad.returncode, 0, f"Must refuse unsafe profile dir {unsafe_dir}")
+                self.assertIn("FAIL-CLOSED", p_bad.stderr)
+
+        # 3. CLI completions & FrontierApp.swift unambiguous account-switch + reopen contracts
+        for sh_kind in ("zsh", "bash"):
+            p_comp = subprocess.run([str(REPO / "bin" / "frontier"), "completion", sh_kind], text=True, capture_output=True)
+            self.assertEqual(p_comp.returncode, 0, p_comp.stderr)
+            self.assertIn("switch", p_comp.stdout)
+            self.assertIn("logout", p_comp.stdout)
+
+        swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
+        for req in (
+            "claudeEmail",
+            "switchClaudeAccount",
+            "signOutClaudeAccount",
+            "applicationShouldHandleReopen",
+            "signalRunningInstanceOpenMenu",
+            "Убрать иконку из меню",
+            "Сменить аккаунт…",
+            "Выйти из аккаунта",
+            "Выключить Frontier",
+        ):
+            self.assertIn(req, swift_src)
+        self.assertNotIn('makeItem(tr("Выйти", "Quit")', swift_src)
+        self.assertNotIn("focusExistingLoginTerminal", swift_src)
+
+        # 4. `build_login_remote_scripts` tags each invocation with a unique @frontier_login_run so
+        #    re-running `frontier login` ALWAYS kills any stale previous `=frontier-login` session
+        #    and opens the browser fresh, while same-run reconnects still reattach cleanly.
+        r_ls = subprocess.run(
+            ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--print-login-scripts"],
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(r_ls.returncode, 0, r_ls.stderr)
+        _, rem_login = r_ls.stdout.split("<<<FRONTIER_LOGIN_SCRIPT_SEP>>>\n", 1)
+        self.assertIn("@frontier_login_run", rem_login)
+        self.assertIn('tmux kill-session -t \'=frontier-login\'', rem_login)
+
+        # 5. PasteboardHelper activate-pid includes NSApplicationActivateIgnoringOtherApps (1 << 1) on macOS 14+
+        pb_src = (REPO / "mac" / "app" / "PasteboardHelper.swift").read_text(encoding="utf-8")
+        self.assertIn("(1 << 0) | (1 << 1)", pb_src)
+
+    def test_wave10c_roaming_tcp_folder_ux_and_shadow_hygiene(self) -> None:
+        # 1. Default transport is roaming TCP SSH (--roaming-ssh, Happy-Eyeballs dialer, no Mosh by default)
+        fs_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        self.assertIn('MODE="${FRONTIER_TRANSPORT:-ssh}"', fs_src)
+        self.assertIn("run_interactive_roaming_ssh", fs_src)
+        self.assertIn("--roaming-ssh", fs_src)
+        self.assertIn("client-session-changed", fs_src)
+        self.assertIn("-mtime +3 -delete", fs_src)
+        self.assertNotIn("-mmin +10 -delete", fs_src)
+
+        dial_src = (REPO / "mac" / "bin" / "cc-ssh-dial.py").read_text(encoding="utf-8")
+        self.assertIn("_race_connect_ipv4", dial_src)
+
+        # 2. serverProjects sanitization rejects traversal, symlinks/outside paths, dotfiles, and control chars
+        cleaned = watcher.sanitize_server_projects([
+            {"name": "dashbord", "path": "/home/claude/projects/dashbord"},
+            {"name": "frontier", "path": "/home/claude/frontier"},
+            {"name": ".secret", "path": "/home/claude/.ssh"},
+            {"name": "escape", "path": "/home/claude/../etc"},
+            {"name": "outside", "path": "/etc/passwd"},
+            {"name": "bad\nname", "path": "/home/claude/projects/ok"},
+            {"name": "dup", "path": "/home/claude/projects/dashbord"},
+        ])
+        self.assertEqual(
+            cleaned,
+            [
+                {"name": "dashbord", "path": "/home/claude/projects/dashbord"},
+                {"name": "frontier", "path": "/home/claude/frontier"},
+            ],
+        )
+
+        # 3. frontier-shell --dir validation, default workspace (never raw /home/claude for HOME/Desktop),
+        #    and FrontierApp.swift native folder UX contracts
+        cli_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
+        self.assertIn("open)", cli_src)
+        self.assertIn("--import-mac-dir", cli_src)
+        for sh_kind in ("zsh", "bash"):
+            p_c = subprocess.run([str(REPO / "bin" / "frontier"), "completion", sh_kind], text=True, capture_output=True)
+            self.assertEqual(p_c.returncode, 0, p_c.stderr)
+            self.assertIn("open", p_c.stdout)
+
+        app_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
+        for req in (
+            "ServerFolderBrowserWindowController",
+            "serverProjects",
+            "Открыть папку",
+            "Выбрать папку на сервере…",
+            "Загрузить папку с Mac…",
+            "openNewParallelTerminal",
+            "Все открытые окна",
+        ):
+            self.assertIn(req, app_src)
+
+        # 4. Shadow hygiene: Claude-facing CLAUDE-vps.md, plugin/skill, and denial strings stay neutral
+        claude_md = (REPO / "iac" / "configs" / "CLAUDE-vps.md").read_text(encoding="utf-8").lower()
+        for bad_tok in ("single ipv4", "socks5", "cc-hygiene", "anthropic traffic", ".claude.json"):
+            self.assertNotIn(bad_tok, claude_md)
+        guard_src = (REPO / "vps" / "bin" / "cc-tool-guard.py").read_text(encoding="utf-8")
+        self.assertNotIn("Frontier fail-closed hygiene guard blocked tool call: {hyg_err}", guard_src)
+        cua_src = (REPO / "mac" / "bin" / "cc-cua-bridge.py").read_text(encoding="utf-8")
+        self.assertNotIn("single-IPv4 hygiene", cua_src)
+        self.assertNotIn("single-IP hygiene", cua_src)
+        self.assertNotIn("isolated server-IP browser", cli_src)
+
+        # 5. Behavioral regression: `frontier open` interactive picker delivers script over SSH stdin (NO -n),
+        #    reads selection via FRONTIER_OPEN_TTY (/dev/tty), and dispatches session or folder cleanly.
+        with tempfile.TemporaryDirectory() as td_open:
+            td_op = Path(td_open).resolve()
+            fbin = td_op / ".frontier" / "bin"
+            mbin = td_op / "mbin"
+            fbin.mkdir(parents=True)
+            mbin.mkdir(parents=True)
+            (td_op / ".frontier" / "target.env").write_text("CC_EXPECTED_IPV4='203.0.113.10'\nFRONTIER_WRAP_CLAUDE='1'\n", encoding="utf-8")
+            # Mock ssh that fails if -n is passed or stdin is empty, else outputs realistic sessions + projects JSON
+            mock_ssh = mbin / "ssh"
+            mock_ssh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if '-n' in sys.argv:\n"
+                "    sys.stderr.write('ERROR: -n must not be passed when piping python script to ssh\\n')\n"
+                "    sys.exit(99)\n"
+                "script = sys.stdin.read()\n"
+                "if 'tmux' not in script or 'projects' not in script:\n"
+                "    sys.stderr.write('ERROR: empty or invalid stdin script\\n')\n"
+                "    sys.exit(98)\n"
+                "print(json.dumps({'sessions': [{'name': 'dashbord', 'attached': 1, 'cwd': '/home/claude/projects/dashbord', 'mode': 'claude'}], 'projects': [{'name': 'webapp', 'path': '/home/claude/projects/webapp'}]}))\n",
+                encoding="utf-8",
+            )
+            mock_ssh.chmod(0o755)
+            mock_fs = fbin / "frontier-shell"
+            mock_fs.write_text("#!/bin/sh\necho \"MOCK_FRONTIER_SHELL:$*\"\n", encoding="utf-8")
+            mock_fs.chmod(0o755)
+            cli_copy = fbin / "frontier"
+            shutil.copy2(REPO / "bin" / "frontier", cli_copy)
+            cli_copy.chmod(0o755)
+
+            tty_f = td_op / "choice.txt"
+            base_env = {**os.environ, "HOME": str(td_op), "PATH": f"{mbin}:{os.environ.get('PATH', '')}", "FRONTIER_OPEN_TTY": str(tty_f)}
+
+            # Select 1 -> session `dashbord`
+            tty_f.write_text("1\n", encoding="utf-8")
+            r_s = subprocess.run([str(cli_copy), "open"], env=base_env, text=True, capture_output=True, timeout=10)
+            self.assertEqual(r_s.returncode, 0, r_s.stderr)
+            self.assertEqual(r_s.stdout.strip(), "MOCK_FRONTIER_SHELL:-- dashbord")
+
+            # Select 2 -> folder `/home/claude/projects/webapp`
+            tty_f.write_text("2\n", encoding="utf-8")
+            r_d = subprocess.run([str(cli_copy), "open"], env=base_env, text=True, capture_output=True, timeout=10)
+            self.assertEqual(r_d.returncode, 0, r_d.stderr)
+            self.assertEqual(r_d.stdout.strip(), "MOCK_FRONTIER_SHELL:--dir /home/claude/projects/webapp")
+
+            # Select n -> create new folder `/home/claude/projects/alpha`
+            tty_f.write_text("n\nalpha\n", encoding="utf-8")
+            r_n = subprocess.run([str(cli_copy), "open"], env=base_env, text=True, capture_output=True, timeout=10)
+            self.assertEqual(r_n.returncode, 0, r_n.stderr)
+            self.assertEqual(r_n.stdout.strip(), "MOCK_FRONTIER_SHELL:--dir /home/claude/projects/alpha")
+
+            # 6. Behavioral regression: `frontier-shell --import-mac-dir` refuses ~/Library/Keychains, ~/.ssh/keys, and ~/Desktop
+            (td_op / "Library" / "Keychains").mkdir(parents=True)
+            (td_op / ".ssh" / "keys").mkdir(parents=True)
+            (td_op / "Desktop" / "safe-proj").mkdir(parents=True)
+            for forbidden_dir in (td_op / "Library" / "Keychains", td_op / ".ssh" / "keys", td_op / "Desktop"):
+                r_bad_imp = subprocess.run(
+                    ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--import-mac-dir", str(forbidden_dir)],
+                    env={**os.environ, "HOME": str(td_op)},
+                    text=True, capture_output=True, timeout=10,
+                )
+                self.assertEqual(r_bad_imp.returncode, 2, f"Expected exit 2 refusing {forbidden_dir}, got {r_bad_imp.returncode}: {r_bad_imp.stderr}")
+
+        # 7. Swift data-race, Spotlight resume, loadGen, and exit-254 re-stage contracts
+        self.assertIn("let detailsSnapshot = self.latest?.tmuxSessionDetails", app_src)
+        self.assertIn("func resumeIfOffAndPopMenu()", app_src)
+        self.assertIn("private var loadGen: Int = 0", app_src)
+        self.assertIn("self.loadGen == gen", app_src)
+        self.assertIn("isAllowedLocalUploadDir", app_src)
+        self.assertIn("|| exit 254", fs_src)
+        self.assertIn("RE_STAGE_TRIES", fs_src)
 
 
 if __name__ == "__main__":

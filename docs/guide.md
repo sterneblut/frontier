@@ -4,7 +4,7 @@ Frontier runs the official native Claude Code binary on a Linux server while kee
 
 ## 1. One-command setup
 
-1. Create a fresh Ubuntu 24.04/26.04 LTS or Debian server (`x86_64` or `arm64`) in a supported region with a dedicated static IPv4 address.
+1. Create a fresh Ubuntu 24.04/26.04 LTS or Debian server (`x86_64` or `arm64`) with a public IPv4 address.
 2. Run the one-command installer (or `/frontier:connect` inside Claude Code):
 
 ```sh
@@ -14,25 +14,28 @@ curl -fsSL https://raw.githubusercontent.com/sterneblut/frontier/main/bin/instal
 Or from a local git clone: `./bin/frontier connect 203.0.113.10`. Pass `--no-login` to stop right before the interactive sign-in step, or `--user`, `--key`, `--country`, `--tz` to override defaults.
 
 During setup, Frontier automatically:
-- installs `mosh` via Homebrew if missing on macOS and copies your SSH key to the server if password auth is still active;
-- locks outbound server traffic to IPv4 (blocking IPv6 in `nftables` while keeping DHCPv4 open for cloud reboots), enforces DNS-over-TLS (`1.1.1.1` / `9.9.9.9` / `8.8.8.8`, suppressing ISP DHCP DNS) and blocks cloud metadata (`169.254.0.0/16`) for non-root users;
-- hardens OpenSSH (`00-frontier.conf`, ahead of cloud-init defaults) with dual-port `:22`/`:443` and separates the unprivileged `claude` user (no `sudo`);
-- locks mandatory fail-closed guards under `root` (`/etc/claude-code/managed-settings.json` with `cc-prompt-guard.py` and `cc-tool-guard.py`), verifies egress and settings hashes before every launch, blocks `--restricted`/`--bare`/custom `--settings`, and hashes local `~/.claude.json` device IDs so accidental cloning onto the server is prevented;
-- installs server-side browser, document, virtual desktop and data tools (`Playwright`, `LibreOffice`, `Typst`, virtual desktop + Linux `cua-driver`, `DuckDB`, `qsv`, `mosh`, `tmux`) — servers with under `3.5 GB` RAM automatically use the lighter `core` profile unless `FRONTIER_PROFILE=full` is set;
+- copies your SSH key to the server if password auth is still active and configures dual-port Happy-Eyeballs SSH (`:22` / `:443`);
+- hardens the server firewall (`nftables`, keeping DHCPv4 open for cloud reboots), enforces encrypted DNS-over-TLS (`1.1.1.1` / `9.9.9.9` / `8.8.8.8`), and blocks cloud metadata (`169.254.0.0/16`) for non-root users;
+- hardens OpenSSH (`00-frontier.conf`, ahead of cloud-init defaults) and separates the unprivileged `claude` user (no `sudo`);
+- locks mandatory guards under `root` (`/etc/claude-code/managed-settings.json` with `cc-prompt-guard.py` and `cc-tool-guard.py`), verifies server configuration and settings integrity before every launch, and blocks `--restricted`/`--bare`/custom `--settings`;
+- installs server-side browser, document, virtual desktop and data tools (`Playwright`, `LibreOffice`, `Typst`, virtual desktop + Linux `cua-driver`, `DuckDB`, `qsv`, `tmux`) — servers with under `3.5 GB` RAM automatically use the lighter `core` profile unless `FRONTIER_PROFILE=full` is set;
 - sets up background local services, `Frontier.app` (macOS), shell integration (`~/.zshrc` / `~/.bashrc` + `~/.frontier/bin/claude`, leaving `/usr/bin/cc` and `~/.local/bin/claude` untouched), completions, and VS Code / Cursor remote pinning;
-- registers the server's GitHub SSH key automatically if `gh` is signed in, and opens the isolated server-IP sign-in browser followed by a live Claude Code session.
+- registers the server's GitHub SSH key automatically if `gh` is signed in, and opens the dedicated sign-in browser followed by a live Claude Code session.
 
-## 2. Workspaces and file transfer
+## 2. Workspaces, folders and roaming sessions
 
-Run `claude` (or `cc`) from any terminal:
+Run `claude` (or `cc`) from any terminal, or open a specific folder directly:
 
 ```sh
 claude
+frontier open                 # interactive picker of live sessions and server folders
+frontier open my-app          # open /home/claude/projects/my-app directly
+frontier open --import ./app  # upload one-way copy from your computer and open
 ```
 
-All native Claude Code flags and pipes work transparently (`claude -c`, `claude -r`, `claude -w feat`, `claude agents`, `git diff | claude -p "review"`). If the server is unreachable, the wrapper fails closed instead of falling back to your local IP (override with `FRONTIER_LOCAL=1 claude` or toggle with `frontier wrap off`). Interactive sessions use auto-Mosh UDP with automatic TCP SSH fallback and reattach the exact live session on reconnect with zero duplicates. Pass `cc --shell` for a plain server bash shell.
+All native Claude Code flags and pipes work transparently (`claude -c`, `claude -r`, `claude -w feat`, `claude agents`, `git diff | claude -p "review"`). Interactive tabs run over an in-PTY roaming TCP SSH supervisor (`tmux` + Happy-Eyeballs `:22`/`:443` dialer) that survives sleep, Wi-Fi ↔ hotspot handoffs and VPN rotations silently in place while buffering keystrokes — with zero frozen banners and zero duplicate sessions. Pass `cc --shell` for a plain server bash shell, or `--new` for a fresh parallel session in the same folder. If the server is unreachable at startup, the wrapper fails closed instead of running locally (override with `FRONTIER_LOCAL=1 claude` or toggle with `frontier wrap off`).
 
-Server workspaces under `/home/claude` are completely independent of local folders on your computer — there is no background two-way mirroring, so moving, reorganizing or deleting files on the server (or working across multiple concurrent sessions) never touches local files on your laptop. If you launch `claude` from a local folder whose name matches an existing `/home/claude/projects/<name>` directory, Frontier opens directly in that server directory. For GitHub SSH auth on the server, `frontier ssh-key` copies `/home/claude/.ssh/id_ed25519_github.pub` to your clipboard.
+Server workspaces under `/home/claude/projects` are completely independent of local folders on your computer — there is no background two-way mirroring, so moving, reorganizing or deleting files on the server (or working across dozens of concurrent sessions) never touches local files on your laptop. Launching `claude` from `$HOME` or a top-level system folder opens `/home/claude/projects/workspace` (avoiding `$HOME` trust prompts); launching from a named project folder opens `/home/claude/projects/<name>` (or `/home/claude/<name>` if present). On macOS, **Frontier.app** lists active sessions right at the top and provides **Open Folder ▸** (project shortcuts, native **Choose Server Folder…** browser with `+ New Folder…`, and **Upload Folder from Mac…**). For GitHub SSH auth on the server, `frontier ssh-key` copies `/home/claude/.ssh/id_ed25519_github.pub` to your clipboard.
 
 ## 3. Clipboard, screenshots, files, editors, ports and Computer Use
 
@@ -40,31 +43,30 @@ Server workspaces under `/home/claude` are completely independent of local folde
 - **Screenshots:** take a screenshot and press `Cmd+V` or `Ctrl+V` directly in `Terminal.app`, Ghostty, iTerm2, WezTerm, Kitty, Alacritty or Warp. Uploads run strictly on demand — never touching text or password managers, and clearing automatically on the server after pasting.
 - **One-way file & folder transfer (no size cap):**
   1. **Computer → Server:** drag 1–20 files *or folders* from Finder straight into your terminal or onto the `Frontier.app` menu bar icon — Frontier uploads them one-way to `~/.frontier/inbox/` (auto-cleaned after 14 days; dotfiles, symlinks and secret folders like `~/.ssh` are refused) and rewrites the paths automatically; or copy in Finder (`Cmd+C`) + `Ctrl+V`; or run `frontier push [--dest <remote_dir>] <file_or_dir...>`.
-  2. **Server → Computer:** run `open <file_or_url>` to preview safe documents, images, audio or URLs locally; run `to-mac <file_or_dir>` (or `open -R <file_or_dir>`) to deliver any file or folder of any size straight into `~/Downloads` (with exec bits stripped and macOS quarantine applied, surviving mid-transfer VPN reconnects via `rsync --partial`) and reveal it in Finder; or pull from your computer via `frontier pull [-R] <remote_path> [local_dest]`.
-- **Editors and ports:** on the server, `code .`, `code src/app.ts:42`, `code -d old.ts new.ts` or `cursor .` opens local VS Code or Cursor over Remote-SSH at that exact file, line or diff (delegating directly to VS Code's own `remote-cli` inside Remote-SSH terminals so `code --wait` works with Git). User dev servers appear on `localhost:<port>` automatically while internal Claude/IDE sockets are filtered out.
-- **Phone preview:** click **localhost:3000 → Phone QR Code…** in `Frontier.app` for a QR window (closes its LAN tunnel when dismissed), or run `frontier preview 3000` in a terminal. Traffic stays on your local Wi-Fi; your phone never contacts Anthropic.
-- **Native Computer Use (your computer + server):** `cua-driver` connects in the background to your local `CuaDriver.app` / `cua-driver` without stealing your cursor or active window, and falls back to the server's virtual desktop when your laptop is closed or paused. Both client (`cc-cua-bridge.py`) and server (`cc-tool-guard.py`) guardrails block `Claude.app`, Anthropic domains, password managers, Keychain, clipboard reads, foreground focus stealing and local terminals. Toggle anytime via `Option`-click in `Frontier.app` (**Computer Use on This Mac**) or `frontier cua on|off|status`.
+  2. **Server → Computer:** run `open <file_or_url>` to preview safe documents, images, audio or URLs locally; run `to-mac <file_or_dir>` (or `open -R <file_or_dir>`) to deliver any file or folder of any size straight into `~/Downloads` (with exec bits stripped and macOS quarantine applied, surviving mid-transfer reconnects via `rsync --partial`) and reveal it in Finder; or pull from your computer via `frontier pull [-R] <remote_path> [local_dest]`.
+- **Editors and ports:** on the server, `code .`, `code src/app.ts:42`, `code -d old.ts new.ts` or `cursor .` opens local VS Code or Cursor over Remote-SSH at that exact file, line or diff (delegating directly to VS Code's own `remote-cli` inside Remote-SSH terminals so `code --wait` works with Git). User dev servers appear on `localhost:<port>` automatically while internal IDE/daemon sockets are filtered out.
+- **Phone preview:** click **localhost:3000 → Phone QR Code…** in `Frontier.app` for a QR window (closes its LAN tunnel when dismissed), or run `frontier preview 3000` in a terminal. Preview traffic stays on your local Wi-Fi.
+- **Native Computer Use (your computer + server):** `cua-driver` connects in the background to your local `CuaDriver.app` / `cua-driver` without stealing your cursor or active window, and falls back to the server's `2560x1440` virtual desktop when your laptop is closed or paused. Both client (`cc-cua-bridge.py`) and server (`cc-tool-guard.py`) guardrails block password managers, Keychain, clipboard reads, foreground focus stealing, local terminals and restricted sessions. Toggle anytime via `Option`-click in `Frontier.app` (**Computer Use on This Mac**) or `frontier cua on|off|status`.
 
-## 4. Keeping one static IP and signing in
+## 4. Signing in and switching accounts
 
-1. Close `/Applications/Claude.app` on your computer and sign out of the mobile Claude app on your phone so only the server talks to Anthropic.
-2. Run `frontier login` (or click **Sign in to Claude…** / **claude.ai** in `Frontier.app`). OAuth opens in a separate Chromium window routed strictly through the server's SSH tunnel without QUIC or direct WebRTC UDP. Complete login and 2FA yourself in that window.
-3. Use `frontier browser` whenever you need `claude.ai` or billing later.
+1. Run `frontier login` (or click **Sign in to Claude…** / **claude.ai** in `Frontier.app`). OAuth opens in a dedicated Chromium window tunneled cleanly over SSH to your headless server without touching your personal browser profile. Complete login and 2FA yourself in that window.
+2. To switch to another Claude account cleanly, click **Switch Account…** in `Frontier.app` or run `frontier switch` (`frontier logout` signs out only). Frontier signs out on the server, resets the dedicated sign-in browser profile (without touching your personal Chrome or server transcripts), opens a fresh sign-in window, and returns you to your most recent background server session.
+3. Use `frontier browser` whenever you want to open `claude.ai` or account billing in that dedicated browser.
 
 ## 5. Pause, update, roll back, back up and move servers
 
-- **Pause / resume locally:** `frontier off` stops local services and tunnels while sessions on the server keep running; `frontier on` starts them back up.
-- **Update the server:** from a git checkout, push to `main`, wait for GitHub Actions CI to pass, then run `frontier update` (alias: `deploy`). Releases unpack under `/opt/frontier/releases/<sha>/` and swap `/opt/frontier/current` atomically; if a post-swap check fails, it rolls back automatically.
+- **Pause / resume locally:** `frontier off` (or **Turn Off Frontier** in `Frontier.app`, keeping the dimmed icon in the menu bar) stops local services and tunnels while sessions on the server keep running; `frontier on` or opening **Frontier** via Spotlight (`⌘Space → Frontier`) brings everything back and pops open the menu.
+- **Update the server:** from a git checkout, push to `main`, wait for GitHub Actions CI to pass, then run `frontier update` (alias: `deploy`). Releases unpack under `/opt/frontier/releases/<sha>/` and swap `/opt/frontier/current` atomically while preserving your Claude settings and plugins; if a post-swap check fails, it rolls back automatically.
 - **Update Claude Code binary:** `frontier upgrade-claude` (or `claude update`) installs the latest official native binary cleanly in a root-isolated staging directory and swaps it atomically.
-- **Roll back:** `frontier rollback` returns to the previous release and re-verifies `cc-hygiene`.
+- **Roll back:** `frontier rollback` returns to the previous release and re-verifies server checks.
 - **Back up transcripts:** `frontier backup` saves `~/.claude/projects` and `history.jsonl` into an `age`-encrypted archive under `~/.frontier/backups` and verifies decryption.
-- **Move to a new server:** `frontier migrate 198.51.100.20` checks SSH access to the new server first, backs up transcripts, signs out cleanly on the old host, sets up the new host and restores history without `.claude.json` or credentials. If the old server is unreachable and you already have a local backup, pass `--offline-old` and keep the old host powered off. Wait 15 minutes before running `frontier login` on the new IP so the two IPs do not overlap.
+- **Move to a new server:** `frontier migrate 198.51.100.20` checks SSH access to the new server first, backs up transcripts, signs out cleanly on the old host, sets up the new host and restores history without credentials. If the old server is unreachable and you already have a local backup, pass `--offline-old` and keep the old host powered off.
 - **Shell completions & uninstall:** print completions manually with `frontier completion zsh` or `frontier completion bash`. To remove all local services, menu bar app and shell hooks without touching your projects or backups, run `frontier uninstall`.
 
 ## 6. Troubleshooting
 
 - **Check everything:** `frontier doctor` (or `frontier status` and `frontier hygiene`).
-- **UDP blocked on hotel/corporate Wi-Fi:** Mosh falls back to `ssh + tmux` automatically.
-- **After sleep or Wi-Fi/hotspot switch:** `Frontier.app` reconnects automatically; manually run `frontier reconnect --force`.
+- **After sleep or Wi-Fi/hotspot switch:** roaming SSH reconnects automatically in place; to refresh background tunnels manually, run `frontier reconnect --force`.
 - **Multiple GitHub accounts on the server:** add `includeIf "gitdir:/home/claude/projects/work/"` entries to `/home/claude/.gitconfig.local` (never overwritten by updates; `ForwardAgent` stays off).
 - **Extra protected local ports:** set `FRONTIER_PROTECTED_PORTS="8080,9222,5432"` in `~/.frontier/target.env`.

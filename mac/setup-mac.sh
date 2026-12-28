@@ -249,7 +249,7 @@ Host frontier-vps
     ControlPath ~/.frontier/cm-%r@%h:%p
     ControlPersist 24h
     ConnectTimeout 14
-    ServerAliveInterval 5
+    ServerAliveInterval 3
     ServerAliveCountMax 2
     TCPKeepAlive yes
     IPQoS ef
@@ -268,7 +268,7 @@ Host frontier-vps-tty
     ControlMaster no
     ControlPath none
     ConnectTimeout 14
-    ServerAliveInterval 5
+    ServerAliveInterval 3
     ServerAliveCountMax 2
     TCPKeepAlive yes
     IPQoS ef

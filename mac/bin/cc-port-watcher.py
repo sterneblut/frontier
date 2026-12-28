@@ -359,6 +359,21 @@ try:
 except OSError:
     claude_logged_in = False
 
+claude_email = ""
+if claude_logged_in:
+    cj_path = "/home/claude/.claude.json"
+    try:
+        if os.path.isfile(cj_path) and not os.path.islink(cj_path):
+            cj_data = json.load(open(cj_path, encoding="utf-8"))
+            oa = cj_data.get("oauthAccount") if isinstance(cj_data, dict) else None
+            em = oa.get("emailAddress") if isinstance(oa, dict) else None
+            if isinstance(em, str):
+                em = em.strip()
+                if 0 < len(em) <= 120 and all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in em):
+                    claude_email = em
+    except Exception:
+        claude_email = ""
+
 bridge_sock_present = False
 bsock_path = f"/run/user/{uid}/mac-bridge.sock"
 if os.path.exists(bsock_path):
@@ -374,6 +389,55 @@ if os.path.exists(bsock_path):
     except OSError:
         bridge_sock_present = False
 
+server_projects = []
+_home_real = os.path.realpath("/home/claude")
+_proj_seen = set()
+_proj_rows = []
+_proj_root = os.path.join(_home_real, "projects")
+if os.path.isdir(_proj_root):
+    try:
+        for _en in os.listdir(_proj_root):
+            if not _en or _en.startswith(".") or any(ord(c) < 0x20 or ord(c) == 0x7F for c in _en):
+                continue
+            _full = os.path.join(_proj_root, _en)
+            if os.path.islink(_full) or not os.path.isdir(_full):
+                continue
+            _rp = os.path.realpath(_full)
+            if not _rp.startswith(_home_real + "/"):
+                continue
+            try:
+                _mt = os.path.getmtime(_full)
+            except OSError:
+                _mt = 0.0
+            if _rp not in _proj_seen:
+                _proj_seen.add(_rp)
+                _proj_rows.append((_mt, _en, _full))
+    except OSError:
+        pass
+_skip_home = {"projects", "owner-voice", "snap"}
+try:
+    for _en in os.listdir(_home_real):
+        if not _en or _en.startswith(".") or _en in _skip_home or any(ord(c) < 0x20 or ord(c) == 0x7F for c in _en):
+            continue
+        _full = os.path.join(_home_real, _en)
+        if os.path.islink(_full) or not os.path.isdir(_full):
+            continue
+        _rp = os.path.realpath(_full)
+        if not _rp.startswith(_home_real + "/"):
+            continue
+        try:
+            _has_content = os.path.exists(os.path.join(_full, ".git")) or bool(os.listdir(_full))
+            _mt = os.path.getmtime(_full)
+        except OSError:
+            continue
+        if _has_content and _rp not in _proj_seen:
+            _proj_seen.add(_rp)
+            _proj_rows.append((_mt, _en, _full))
+except OSError:
+    pass
+_proj_rows.sort(key=lambda x: (-x[0], x[1].lower()))
+server_projects = [{"name": n[:80], "path": p[:240]} for _, n, p in _proj_rows[:25]]
+
 print(json.dumps({
     "ports": sorted(port_owners.keys()),
     "portOwners": {str(k): v for k, v in sorted(port_owners.items()) if v},
@@ -386,6 +450,8 @@ print(json.dumps({
     "tmuxClientsCount": tmux_clients,
     "claudeProcesses": claude_procs,
     "claudeLoggedIn": claude_logged_in,
+    "claudeEmail": claude_email,
+    "serverProjects": server_projects,
     "diskFreeGb": round(usage.free / (1024 ** 3), 1),
     "load1": round(load1, 2),
 }))
@@ -569,6 +635,37 @@ def resolve_shell_helper() -> Path | None:
 def filter_allowed_ports(raw_ports: list[int], protected: set[int] | None = None) -> set[int]:
     blocked = protected if protected is not None else load_protected_ports()
     return {int(p) for p in raw_ports if isinstance(p, int) and 1024 <= p <= 65535 and p not in blocked}
+
+
+def sanitize_server_projects(raw_projects: object) -> list[dict[str, str]]:
+    """Validate discovered server project entries so only safe /home/claude/... directories reach the UI."""
+    if not isinstance(raw_projects, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen_paths: set[str] = set()
+    for item in raw_projects[:40]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        path = str(item.get("path") or "").strip()
+        if not name or len(name) > 80 or "/" in name or name in (".", "..") or name.startswith("."):
+            continue
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+            continue
+        if not path.startswith("/home/claude/") or len(path) > 240:
+            continue
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+            continue
+        parts = path.split("/")
+        if ".." in parts or "." in parts:
+            continue
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        out.append({"name": name, "path": path})
+        if len(out) >= 25:
+            break
+    return out
 
 
 _CONSEC_PROBE_TIMEOUTS = 0
@@ -1116,6 +1213,15 @@ def main() -> None:
         now_ts = int(time.time())
         reported_rtt = net_rtt_ms if (online and net_rtt_ms is not None) else (rtt_ms if online else None)
 
+        raw_email = data.get("claudeEmail") if (online and data.get("claudeLoggedIn")) else ""
+        claude_email = ""
+        if isinstance(raw_email, str):
+            em = raw_email.strip()
+            if 0 < len(em) <= 120 and all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in em):
+                claude_email = em
+
+        server_projects = sanitize_server_projects(data.get("serverProjects")) if online else []
+
         atomic_write_json(PORTS_STATE_FILE, {"ports": sorted(forwarded), "ts": now_ts})
         atomic_write_json(
             RUNTIME_STATUS_FILE,
@@ -1137,6 +1243,8 @@ def main() -> None:
                 "vpsAgentsCount": len(tmux_sessions),
                 "claudeProcesses": data.get("claudeProcesses") if online else 0,
                 "claudeLoggedIn": bool(data.get("claudeLoggedIn", False)) if online else None,
+                "claudeEmail": claude_email,
+                "serverProjects": server_projects,
                 "tmuxSessions": tmux_sessions,
                 "tmuxSessionDetails": tmux_details,
                 "tmuxClientsCount": int(data.get("tmuxClientsCount", 0)) if online else 0,

@@ -23,7 +23,7 @@ if [[ ! "$AUTH_LANG" =~ ^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$ ]]; then
   exit 2
 fi
 
-if [[ "${1:-}" != "--seed-profile-only" && -z "$EXPECTED_IP" ]]; then
+if [[ "${1:-}" != "--seed-profile-only" && "${1:-}" != "--reset-session" && -z "$EXPECTED_IP" ]]; then
   echo "FAIL-CLOSED: CC_EXPECTED_IPV4 is not set in $TARGET_ENV. Run: frontier connect <vps_ip>" >&2
   exit 77
 fi
@@ -155,6 +155,163 @@ if [[ "$TARGET_URL" == "--seed-profile-only" ]]; then
   seed_profile_prefs "$PROFILE_DIR" "$AUTH_ACCEPT_LANG" "$SOCKS_PORT"
   echo "AUTH_PROFILE_SEEDED_OK lang=${AUTH_LANG} accept=${AUTH_ACCEPT_LANG}"
   exit 0
+elif [[ "$TARGET_URL" == "--reset-session" ]]; then
+  LOCK_FILE="${PROFILE_DIR}.lock"
+  mkdir -p "$(dirname "$PROFILE_DIR")"
+  python3 - "$PROFILE_DIR" "$LOCK_FILE" "$AUTH_ACCEPT_LANG" "$SOCKS_PORT" <<'PY'
+from __future__ import annotations
+import fcntl, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+from pathlib import Path
+
+raw_prof, lock_file_s, accept_lang, socks_port = sys.argv[1:5]
+raw_path = Path(raw_prof)
+if raw_path.is_symlink():
+    sys.exit(f"FAIL-CLOSED: refusing to reset symlinked profile path: {raw_prof}")
+home = Path.home().resolve()
+prof = raw_path.resolve()
+frontier_root = (home / ".frontier").resolve()
+tmp_roots = [Path("/tmp").resolve(), Path("/private/tmp").resolve()]
+for vf in ("/var/folders", "/private/var/folders"):
+    p_vf = Path(vf)
+    if p_vf.exists():
+        tmp_roots.append(p_vf.resolve())
+
+pname_low = prof.name.lower()
+has_prof_tok = any(tok in pname_low for tok in ("chrome", "auth", "profile"))
+in_frontier = (frontier_root in prof.parents) and (prof != frontier_root) and has_prof_tok
+in_tmp = any(r in prof.parents for r in tmp_roots) and (
+    "frontier" in pname_low or "auth" in pname_low
+)
+if prof in (Path("/"), home, frontier_root) or prof in home.parents or not (in_frontier or in_tmp):
+    sys.exit(f"FAIL-CLOSED: refusing to reset unsafe profile path: {prof}")
+
+def seed_prefs() -> None:
+    (prof / "Default").mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(prof, 0o700)
+    os.chmod(prof / "Default", 0o700)
+
+    def write_json(path: Path, data: dict) -> None:
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            os.replace(tmp, path)
+        except Exception:
+            os.unlink(tmp)
+            raise
+
+    write_json(prof / "Default" / "Preferences", {
+        "webrtc": {"ip_handling_policy": "disable_non_proxied_udp"},
+        "intl": {"accept_languages": accept_lang, "selected_languages": accept_lang},
+        "net": {"network_prediction_options": 2},
+        "proxy": {
+            "mode": "fixed_servers",
+            "server": f"socks5://127.0.0.1:{socks_port}",
+            "bypass_list": "<-loopback>",
+        },
+        "profile": {
+            "default_content_setting_values": {
+                "geolocation": 2,
+                "media_stream_mic": 2,
+                "media_stream_camera": 2,
+            }
+        },
+    })
+    write_json(prof / "Local State", {
+        "dns_over_https": {"mode": "off"},
+        "async_dns": {"enabled": False},
+    })
+
+lock_fd = os.open(lock_file_s, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    os.fchmod(lock_fd, 0o600)
+except OSError:
+    pass
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+    def find_matching_pids() -> tuple[list[int], list[int]]:
+        ps_out = subprocess.check_output(["ps", "-u", str(os.getuid()), "-o", "pid=,args="], text=True, errors="ignore")
+        needles = {f"--user-data-dir={raw_prof}", f"--user-data-dir={prof}"}
+        mains: list[int] = []
+        all_pids: list[int] = []
+        procs: dict[int, str] = {}
+        for line in ps_out.splitlines():
+            m = re.match(r"\s*(\d+)\s+(.*)", line)
+            if not m:
+                continue
+            pid = int(m.group(1))
+            cmd = m.group(2)
+            procs[pid] = cmd
+            if not any(n in cmd for n in needles):
+                continue
+            try:
+                toks = shlex.split(cmd)
+            except ValueError:
+                toks = cmd.split()
+            if not any(n in toks for n in needles):
+                continue
+            all_pids.append(pid)
+            if not any(tok.startswith("--type=") for tok in toks):
+                mains.append(pid)
+        lock_sym = prof / "SingletonLock"
+        if lock_sym.is_symlink():
+            try:
+                target = os.readlink(lock_sym)
+                m_pid = re.search(r"-(\d+)$", target)
+                if m_pid:
+                    lpid = int(m_pid.group(1))
+                    lcmd = procs.get(lpid, "")
+                    if lpid not in all_pids and any(n in lcmd for n in needles):
+                        try:
+                            ltoks = shlex.split(lcmd)
+                        except ValueError:
+                            ltoks = lcmd.split()
+                        if any(n in ltoks for n in needles):
+                            all_pids.append(lpid)
+                            mains.append(lpid)
+            except OSError:
+                pass
+        return mains, all_pids
+
+    mains, all_pids = find_matching_pids()
+    for pid in (mains or all_pids):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if all_pids:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            _, cur_all = find_matching_pids()
+            if not cur_all:
+                break
+            time.sleep(0.1)
+        _, cur_all = find_matching_pids()
+        for pid in cur_all:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if cur_all:
+            time.sleep(0.15)
+
+    if prof.is_symlink():
+        prof.unlink()
+    elif prof.exists():
+        shutil.rmtree(prof, ignore_errors=True)
+    seed_prefs()
+finally:
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    os.close(lock_fd)
+PY
+  echo "AUTH_SESSION_RESET_OK"
+  exit 0
 elif [[ "$TARGET_URL" == "--self-test" ]]; then
   SELF_TEST=1
 elif [[ "$TARGET_URL" == "--headless-audit" ]]; then
@@ -165,10 +322,10 @@ elif [[ ! "$TARGET_URL" =~ ^https?:// ]]; then
 fi
 
 verify_socks() {
-  local port="$1"
+  local port="$1" max_t="${2:-12}"
   local trace
-  trace=$(curl -fsS --max-time 12 --socks5-hostname "127.0.0.1:${port}" https://api.anthropic.com/cdn-cgi/trace 2>/dev/null \
-    || curl -fsS --max-time 12 --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null \
+  trace=$(curl -fsS --max-time "$max_t" --socks5-hostname "127.0.0.1:${port}" https://api.anthropic.com/cdn-cgi/trace 2>/dev/null \
+    || curl -fsS --max-time "$max_t" --socks5-hostname "127.0.0.1:${port}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null \
     || true)
   if [[ -z "$trace" ]]; then
     echo "FAIL-CLOSED: SOCKS5 127.0.0.1:${port} is unreachable (tunnel down). Refusing to launch browser." >&2
@@ -185,20 +342,51 @@ verify_socks() {
   return 0
 }
 
-if ! verify_socks "$SOCKS_PORT"; then
-  if (( SELF_TEST == 0 && HEADLESS_AUDIT == 0 )); then
-    # Attempt one forced tunnel heal (never fall back to /usr/bin/cc C compiler!)
-    if [[ -x "$HOME/.frontier/bin/frontier-shell" ]]; then
-      "$HOME/.frontier/bin/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
-    elif [[ -x "$SCRIPT_DIR/frontier-shell" ]]; then
-      "$SCRIPT_DIR/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
-    elif [[ -x "$HOME/.local/bin/frontier-shell" ]]; then
-      "$HOME/.local/bin/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
+FAST_TUNNEL_OK=0
+if (( SELF_TEST == 0 && HEADLESS_AUDIT == 0 )); then
+  UPSTREAM_SOCKS_PORT="${CC_UPSTREAM_SOCKS_PORT:-$((SOCKS_PORT + 1))}"
+  if python3 - "$HOME/.frontier/runtime-status.json" "$EXPECTED_IP" "$EXPECTED_LOC" "$SOCKS_PORT" "$UPSTREAM_SOCKS_PORT" <<'PY' 2>/dev/null
+import json, socket, sys, time
+st_p, exp_ip, exp_loc, sp, up = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+try:
+    st = json.load(open(st_p, encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+ep = int(st.get("updatedEpoch") or 0)
+if not (st.get("online") and st.get("hygieneOk") and st.get("targetIp") == exp_ip and (time.time() - ep) < 30):
+    sys.exit(1)
+if exp_loc and st.get("targetLoc") and st.get("targetLoc") != exp_loc:
+    sys.exit(1)
+for p in (sp, up):
+    try:
+        with socket.create_connection(("127.0.0.1", p), timeout=0.35):
+            pass
+    except OSError:
+        sys.exit(1)
+PY
+  then
+    FAST_TUNNEL_OK=1
+  fi
+fi
+
+if (( FAST_TUNNEL_OK == 0 )); then
+  PROBE_TIMEOUT=12
+  (( SELF_TEST == 0 && HEADLESS_AUDIT == 0 )) && PROBE_TIMEOUT=6
+  if ! verify_socks "$SOCKS_PORT" "$PROBE_TIMEOUT"; then
+    if (( SELF_TEST == 0 && HEADLESS_AUDIT == 0 )); then
+      # Attempt one forced tunnel heal (never fall back to /usr/bin/cc C compiler!)
+      if [[ -x "$HOME/.frontier/bin/frontier-shell" ]]; then
+        "$HOME/.frontier/bin/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
+      elif [[ -x "$SCRIPT_DIR/frontier-shell" ]]; then
+        "$SCRIPT_DIR/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
+      elif [[ -x "$HOME/.local/bin/frontier-shell" ]]; then
+        "$HOME/.local/bin/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
+      fi
+      sleep 2
+      verify_socks "$SOCKS_PORT" "$PROBE_TIMEOUT"
+    else
+      exit 77
     fi
-    sleep 2
-    verify_socks "$SOCKS_PORT"
-  else
-    exit 77
   fi
 fi
 
@@ -496,7 +684,7 @@ mkdir -p "$(dirname "$PROFILE_DIR")"
 # Serialize SingletonLock inspection, profile seeding, and Phase-1 launch with flock so
 # concurrent URL opens can never race on Preferences or SingletonSocket.
 python3 - "$CHROME_BIN" "$PROFILE_DIR" "$EXPECTED_TZ" "$AUTH_LANG" "$AUTH_ACCEPT_LANG" "$SOCKS_PORT" "$EGRESS_FILE" "$EGRESS_SIG" "$TARGET_URL" "$LOCK_FILE" "${CHROME_FLAGS[@]}" <<'PY'
-import fcntl, json, os, platform, re, shlex, subprocess, sys, tempfile, time
+import fcntl, json, os, platform, re, shlex, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 chrome, prof_s, tz, auth_lang, accept_lang, socks_port, egress_file_s, expected_sig, target_url, lock_file_s = sys.argv[1:11]
@@ -595,36 +783,55 @@ except OSError:
 try:
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-    ps_out = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True, errors="ignore")
+    ps_out = subprocess.check_output(["ps", "-u", str(os.getuid()), "-o", "pid=,args="], text=True, errors="ignore")
     procs = {}
     for line in ps_out.splitlines():
         m = re.match(r"\s*(\d+)\s+(.*)", line)
         if m:
             procs[int(m.group(1))] = m.group(2)
 
+    needle = f"--user-data-dir={prof}"
+    needle_raw = f"--user-data-dir={prof_s}"
     matched_cmds = []
+    matched_pids = []
     lock_sym = prof / "SingletonLock"
     if lock_sym.is_symlink():
         try:
             target = os.readlink(lock_sym)
             m_pid = re.search(r"-(\d+)$", target)
+            lpid_verified = False
             if m_pid:
                 pid = int(m_pid.group(1))
-                if pid in procs:
-                    matched_cmds.append(procs[pid])
+                lcmd = procs.get(pid, "")
+                if lcmd and (needle in lcmd or needle_raw in lcmd):
+                    try:
+                        ltoks = shlex.split(lcmd)
+                    except ValueError:
+                        ltoks = lcmd.split()
+                    if needle in ltoks or needle_raw in ltoks:
+                        matched_cmds.append(lcmd)
+                        matched_pids.append(pid)
+                        lpid_verified = True
+            if not lpid_verified:
+                try:
+                    lock_sym.unlink()
+                except OSError:
+                    pass
         except OSError:
             pass
 
-    needle = f"--user-data-dir={prof}"
-    for cmdline in procs.values():
-        if needle not in cmdline:
+    for pid, cmdline in procs.items():
+        if needle not in cmdline and needle_raw not in cmdline:
             continue
         try:
             toks = shlex.split(cmdline)
         except ValueError:
             toks = cmdline.split()
-        if needle in toks and cmdline not in matched_cmds:
-            matched_cmds.append(cmdline)
+        if needle in toks or needle_raw in toks:
+            if cmdline not in matched_cmds:
+                matched_cmds.append(cmdline)
+            if pid not in matched_pids:
+                matched_pids.append(pid)
 
     already_running = False
     if matched_cmds:
@@ -644,9 +851,43 @@ try:
                 "Close that browser window first.\n"
             )
             sys.exit(77)
-        already_running = True
-    else:
+        if os.path.exists(str(prof / "SingletonSocket")):
+            already_running = True
+        else:
+            # Isolated Chrome is wedged with a deleted SingletonSocket target: cleanly restart ONLY those verified PIDs
+            for mpid in matched_pids:
+                try:
+                    os.kill(mpid, signal.SIGTERM)
+                except OSError:
+                    pass
+            dl_k = time.monotonic() + 2.0
+            while time.monotonic() < dl_k:
+                alive = []
+                for mpid in matched_pids:
+                    try:
+                        os.kill(mpid, 0)
+                        alive.append(mpid)
+                    except OSError:
+                        pass
+                if not alive:
+                    break
+                time.sleep(0.1)
+            for mpid in matched_pids:
+                try:
+                    os.kill(mpid, signal.SIGKILL)
+                except OSError:
+                    pass
+            time.sleep(0.1)
+
+    if not already_running:
         seed_profile_prefs()
+        for sname in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+            sp = prof / sname
+            if sp.is_symlink() or sp.exists():
+                try:
+                    sp.unlink()
+                except OSError:
+                    pass
         fd_eg, tmp_eg = tempfile.mkstemp(dir=str(prof), prefix=".frontier-egress.")
         try:
             os.fchmod(fd_eg, 0o600)
@@ -699,7 +940,12 @@ try:
         "--",
         target_url,
     ]
-    subprocess.Popen(phase2_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    p2 = subprocess.Popen(phase2_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    if already_running:
+        try:
+            p2.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
 
     # On macOS, spawning Chrome from a background LaunchAgent (mac-bridge during `frontier login` / `xdg-open`)
     # can open the isolated window behind Terminal. Bring that exact isolated Chrome PID to front with zero TCC.
@@ -714,14 +960,14 @@ try:
                 break
         if pb_bin:
             lock_sym = prof / "SingletonLock"
-            act_deadline = time.monotonic() + 1.5
+            act_deadline = time.monotonic() + 2.0
             while time.monotonic() < act_deadline:
                 if lock_sym.is_symlink():
                     try:
                         target = os.readlink(lock_sym)
                         m_pid = re.search(r"-(\d+)$", target)
                         if m_pid:
-                            time.sleep(0.15)
+                            time.sleep(0.25 if not already_running else 0.1)
                             subprocess.run(
                                 [pb_bin, "--mode", "activate-pid", "--pid", m_pid.group(1)],
                                 stdout=subprocess.DEVNULL,

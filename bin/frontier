@@ -120,11 +120,14 @@ _frontier() {
     'up:Alias for connect'
     'on:Start local services and tunnel'
     'off:Stop local services and tunnel'
+    'open:Open a server project folder or upload a local folder'
     'shell:Open Claude Code on the server'
-    'status:Show tunnel, hygiene, ports and sessions'
-    'hygiene:Check server IP, DNS, IPv6 and settings'
-    'login:Sign in to Claude Code through the server browser'
-    'browser:Open the isolated browser routed through the server'
+    'status:Show tunnel, server status, ports and sessions'
+    'hygiene:Verify server network, DNS and configuration'
+    'login:Sign in to Claude Code through the sign-in browser'
+    'logout:Sign out of Claude Code and reset sign-in browser cookies'
+    'switch:Switch to another Claude account cleanly'
+    'browser:Open claude.ai in the dedicated sign-in browser'
     'preview:Open a server dev port on your phone via QR'
     'push:Upload a file or folder to the server'
     'pull:Download any file or folder from the server'
@@ -164,7 +167,7 @@ _frontier_completions() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   if [[ "$COMP_CWORD" -eq 1 ]]; then
-    words="connect up on off shell status hygiene login browser preview push pull ssh-key reconnect cua wrap upgrade-claude update deploy rollback backup migrate doctor completion uninstall help"
+    words="connect up on off open shell status hygiene login logout switch browser preview push pull ssh-key reconnect cua wrap upgrade-claude update deploy rollback backup migrate doctor completion uninstall help"
     # shellcheck disable=SC2207
     COMPREPLY=($(compgen -W "$words" -- "$cur"))
   else
@@ -384,7 +387,7 @@ case "$cmd" in
       if (( NO_LOGIN == 0 )) && [[ -t 0 && -t 1 ]]; then
         if ! ssh -o BatchMode=yes -o ConnectTimeout=8 frontier-vps 'test -s /home/claude/.claude/.credentials.json && /usr/local/bin/claude auth status 2>/dev/null | grep -Eq "\"loggedIn\"[[:space:]]*:[[:space:]]*true"' 2>/dev/null; then
           echo ""
-          echo "$(t "Открываю изолированный браузер для входа в Claude Code на сервере..." "Opening isolated server-IP browser to sign in to Claude Code...")"
+          echo "$(t "Открываю браузер для входа в Claude Code..." "Opening sign-in browser for Claude Code...")"
           exec "$(helper_bin frontier-shell)" --login-and-start
         fi
       fi
@@ -467,6 +470,179 @@ case "$cmd" in
     rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" "$HOME/.frontier/runtime-status.json" 2>/dev/null || true
     echo "$(t "Локальные службы Frontier остановлены. Сессии на сервере продолжают работать." "Local Frontier services stopped. Sessions on the server keep running.")"
     ;;
+  open)
+    OPEN_FLAGS=()
+    OPEN_IMPORT=""
+    OPEN_TARGET=""
+    while (( $# > 0 )); do
+      case "$1" in
+        --new|--shell|--mosh|--ssh) OPEN_FLAGS+=("$1"); shift ;;
+        --import) OPEN_IMPORT="${2:?Missing --import local_dir}"; shift 2 ;;
+        -h|--help)
+          echo "Usage: frontier open [--new] [--shell] [--mosh|--ssh] [--import <local_dir>] [folder_or_path]"
+          exit 0
+          ;;
+        --) shift; OPEN_TARGET="${1:-}"; break ;;
+        -*) echo "Unknown option: $1" >&2; exit 2 ;;
+        *) OPEN_TARGET="$1"; shift ;;
+      esac
+    done
+    if [[ -n "$OPEN_IMPORT" ]]; then
+      exec "$(helper_bin frontier-shell)" "${OPEN_FLAGS[@]+"${OPEN_FLAGS[@]}"}" --import-mac-dir "$OPEN_IMPORT"
+    fi
+    if [[ -z "$OPEN_TARGET" ]]; then
+      if [[ ( ! -t 0 || ! -t 1 ) && -z "${FRONTIER_OPEN_TTY:-}" ]]; then
+        exec "$(helper_bin frontier-shell)" "${OPEN_FLAGS[@]+"${OPEN_FLAGS[@]}"}"
+      fi
+      OPEN_DATA=$(ssh -o BatchMode=yes -o ConnectTimeout=8 frontier-vps '/usr/bin/python3 -I -' <<'PY_OPEN_LIST'
+import json, os, subprocess
+home_real = os.path.realpath("/home/claude")
+sessions = []
+try:
+    rp = subprocess.run(
+        ["tmux", "list-sessions", "-F", "#{session_name}\t#{session_attached}\t#{pane_current_path}\t#{@frontier_mode}"],
+        capture_output=True, text=True, timeout=2,
+    )
+    if rp.returncode == 0:
+        for line in rp.stdout.splitlines():
+            cols = line.split("\t")
+            if len(cols) >= 3 and cols[0] != "frontier-login":
+                sessions.append({"name": cols[0], "attached": int(cols[1]) if cols[1].isdigit() else 0, "cwd": cols[2], "mode": cols[3] if len(cols) > 3 else "claude"})
+except Exception:
+    pass
+projects = []
+seen = set()
+for base, skip in ((os.path.join(home_real, "projects"), set()), (home_real, {"projects", "owner-voice", "snap"})):
+    if not os.path.isdir(base):
+        continue
+    rows = []
+    for en in os.listdir(base):
+        if not en or en.startswith(".") or en in skip:
+            continue
+        full = os.path.join(base, en)
+        if os.path.islink(full) or not os.path.isdir(full):
+            continue
+        rp = os.path.realpath(full)
+        if not rp.startswith(home_real + "/") or rp in seen:
+            continue
+        if base == home_real and not (os.path.exists(os.path.join(full, ".git")) or os.listdir(full)):
+            continue
+        seen.add(rp)
+        try:
+            mt = os.path.getmtime(full)
+        except OSError:
+            mt = 0.0
+        rows.append((mt, en, full))
+    rows.sort(key=lambda x: (-x[0], x[1].lower()))
+    for _, en, full in rows:
+        projects.append({"name": en, "path": full})
+print(json.dumps({"sessions": sessions, "projects": projects[:25]}))
+PY_OPEN_LIST
+      ) || { echo "$(t "Сервер недоступен. Выполните: frontier reconnect" "Server is unreachable. Run: frontier reconnect")" >&2; exit 77; }
+      if [[ -z "$OPEN_DATA" ]]; then
+        echo "$(t "Не удалось получить список папок с сервера." "Could not list folders from the server.")" >&2
+        exit 77
+      fi
+      PICK_RES=$(python3 - "$OPEN_DATA" "$LANG_CODE" <<'PY_PICK'
+import json, os, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.stderr.write("Invalid server folder list response.\n")
+    sys.exit(77)
+is_ru = (sys.argv[2] == "ru")
+items = []
+for s in data.get("sessions") or []:
+    st = ("открыто" if s.get("attached") else "в фоне") if is_ru else ("open" if s.get("attached") else "background")
+    items.append(("session", s["name"], f"{s['name']} — {s.get('cwd') or '/home/claude'} ({st})"))
+for p in data.get("projects") or []:
+    items.append(("dir", p["path"], f"{p['name']} — {p['path']}"))
+if not items:
+    print("dir\t/home/claude/projects/workspace")
+    sys.exit(0)
+tty_path = os.environ.get("FRONTIER_OPEN_TTY") or "/dev/tty"
+try:
+    tty_in = open(tty_path, "r", encoding="utf-8", errors="replace")
+except OSError:
+    sys.exit(130)
+try:
+    sys.stderr.write(("Выберите папку или окно на сервере:\n" if is_ru else "Choose a server folder or session:\n"))
+    for i, (_, _, label) in enumerate(items, 1):
+        sys.stderr.write(f"  {i}) {label}\n")
+    sys.stderr.write("  n) " + ("Создать новую папку на сервере…\n" if is_ru else "Create a new folder on the server...\n"))
+    sys.stderr.write("> ")
+    sys.stderr.flush()
+    ans_raw = tty_in.readline()
+    if not ans_raw:
+        sys.exit(130)
+    ans = ans_raw.strip()
+    if not ans:
+        kind, val, _ = items[0]
+        print(f"{kind}\t{val}")
+    elif ans.lower() == "q":
+        sys.exit(130)
+    elif ans.lower() == "n":
+        sys.stderr.write(("Имя новой папки в /home/claude/projects/: " if is_ru else "New folder name under /home/claude/projects/: "))
+        sys.stderr.flush()
+        nm_raw = tty_in.readline()
+        if not nm_raw:
+            sys.exit(130)
+        nm = nm_raw.strip()
+        if not nm or "/" in nm or nm in (".", "..") or nm.startswith("."):
+            sys.exit(2)
+        print(f"dir\t/home/claude/projects/{nm}")
+    elif ans.isdigit() and 1 <= int(ans) <= len(items):
+        kind, val, _ = items[int(ans) - 1]
+        print(f"{kind}\t{val}")
+    else:
+        print(f"dir\t{ans}")
+except KeyboardInterrupt:
+    sys.exit(130)
+finally:
+    tty_in.close()
+PY_PICK
+      ) || exit $?
+      PICK_KIND="${PICK_RES%%$'\t'*}"
+      PICK_VAL="${PICK_RES#*$'\t'}"
+      if [[ "$PICK_KIND" == "session" ]]; then
+        exec "$(helper_bin frontier-shell)" "${OPEN_FLAGS[@]+"${OPEN_FLAGS[@]}"}" -- "$PICK_VAL"
+      fi
+      exec "$(helper_bin frontier-shell)" "${OPEN_FLAGS[@]+"${OPEN_FLAGS[@]}"}" --dir "$PICK_VAL"
+    fi
+    if [[ -d "$OPEN_TARGET" && "$OPEN_TARGET" != "/home/claude"* ]]; then
+      LOCAL_SLUG=$(python3 - "$OPEN_TARGET" <<'PY_SLUG'
+import hashlib, os, re, sys, unicodedata
+base = os.path.basename(os.path.realpath(sys.argv[1]))
+CYR = {"а":"a","б":"b","в":"v","г":"g","д":"d","е":"e","ё":"e","ж":"zh","з":"z","и":"i","й":"y","к":"k","л":"l","м":"m","н":"n","о":"o","п":"p","р":"r","с":"s","т":"t","у":"u","ф":"f","х":"kh","ц":"ts","ч":"ch","ш":"sh","щ":"shch","ъ":"","ы":"y","ь":"","э":"e","ю":"yu","я":"ya"}
+out = [CYR.get(c.lower(), c) for c in unicodedata.normalize("NFKC", base)]
+s = unicodedata.normalize("NFKD", "".join(out)).encode("ascii", "ignore").decode("ascii")
+slug = re.sub(r"[^A-Za-z0-9-]+", "-", s).strip("-")
+slug = re.sub(r"-{2,}", "-", slug)[:48].strip("-") or ("proj-" + hashlib.sha1(base.encode("utf-8")).hexdigest()[:8])
+print(slug)
+PY_SLUG
+      )
+      REMOTE_FOUND=$(ssh -n -o BatchMode=yes -o ConnectTimeout=6 frontier-vps \
+        "if [ -d '/home/claude/projects/${LOCAL_SLUG}' ]; then echo '/home/claude/projects/${LOCAL_SLUG}'; elif [ -d '/home/claude/${LOCAL_SLUG}' ]; then echo '/home/claude/${LOCAL_SLUG}'; fi" 2>/dev/null || true)
+      if [[ -n "$REMOTE_FOUND" ]]; then
+        exec "$(helper_bin frontier-shell)" "${OPEN_FLAGS[@]+"${OPEN_FLAGS[@]}"}" --dir "$REMOTE_FOUND"
+      fi
+      if [[ -t 0 && -t 1 ]]; then
+        echo "$(t "Папки «${LOCAL_SLUG}» ещё нет на сервере." "Folder '${LOCAL_SLUG}' is not on the server yet.")"
+        echo "  1) $(t "Загрузить копию с этого компьютера в /home/claude/projects/${LOCAL_SLUG} и открыть (по умолчанию)" "Copy from this computer to /home/claude/projects/${LOCAL_SLUG} and open (default)")"
+        echo "  2) $(t "Открыть пустую папку /home/claude/projects/${LOCAL_SLUG} на сервере" "Open empty folder /home/claude/projects/${LOCAL_SLUG} on server")"
+        echo "  q) $(t "Отмена" "Cancel")"
+        read -r -p "> " _o_ans
+        case "${_o_ans:-1}" in
+          1|"") exec "$(helper_bin frontier-shell)" "${OPEN_FLAGS[@]+"${OPEN_FLAGS[@]}"}" --import-mac-dir "$OPEN_TARGET" ;;
+          2) exec "$(helper_bin frontier-shell)" "${OPEN_FLAGS[@]+"${OPEN_FLAGS[@]}"}" --dir "/home/claude/projects/${LOCAL_SLUG}" ;;
+          *) exit 0 ;;
+        esac
+      else
+        exec "$(helper_bin frontier-shell)" "${OPEN_FLAGS[@]+"${OPEN_FLAGS[@]}"}" --dir "/home/claude/projects/${LOCAL_SLUG}"
+      fi
+    fi
+    exec "$(helper_bin frontier-shell)" "${OPEN_FLAGS[@]+"${OPEN_FLAGS[@]}"}" --dir "$OPEN_TARGET"
+    ;;
   shell|ssh)
     exec "$(helper_bin frontier-shell)" "$@"
     ;;
@@ -478,6 +654,12 @@ case "$cmd" in
     ;;
   login)
     exec "$(helper_bin frontier-shell)" --login
+    ;;
+  logout)
+    exec "$(helper_bin frontier-shell)" --logout "$@"
+    ;;
+  switch|account)
+    exec "$(helper_bin frontier-shell)" --switch-account "$@"
     ;;
   browser)
     exec "$(helper_bin cc-auth-browser)" "${1:-https://claude.ai}"
@@ -890,12 +1072,16 @@ $(t "Команды:" "Commands:")
   frontier connect [ip] [--user ubuntu] [--key path] [--country XX] [--tz Area/City]
       $(t "Подключить и автоматически настроить сервер и клиент (алиас: up)" "Connect and automatically set up server and client (alias: up)")
   frontier on / off                   $(t "Включить или остановить локальные службы (сессии на сервере живут)" "Start or stop local services (server sessions keep running)")
-  frontier shell [--mosh] [--shell] [session]   (alias: cc)
+  frontier open [--new] [--import <dir>] [folder]
+      $(t "Открыть конкретную папку на сервере или загрузить папку с Mac" "Open a server project folder or upload a local folder")
+  frontier shell [--mosh] [--dir <path>] [--new] [--shell] [session]   (alias: cc)
       $(t "Открыть Claude Code на сервере" "Open Claude Code on the server")
-  frontier login                      $(t "Войти в Claude Code на сервере через изолированный браузер" "Sign in to Claude Code on the server via isolated browser")
-  frontier browser [url]              $(t "Открыть claude.ai через IP сервера" "Open claude.ai through the server IP")
-  frontier status [--json]            $(t "Состояние туннеля, гигиены, портов и сессий" "Connection, hygiene, ports and sessions")
-  frontier hygiene                    $(t "Проверить IP, DNS, IPv6 и настройки сервера" "Check server IP, DNS, IPv6 and settings")
+  frontier login                      $(t "Войти в Claude Code на сервере через браузер входа" "Sign in to Claude Code on the server via sign-in browser")
+  frontier switch                     $(t "Выйти из текущего аккаунта (с очисткой кук) и войти в другой" "Sign out cleanly (resetting browser cookies) and sign in to another account")
+  frontier logout                     $(t "Выйти из аккаунта Claude Code и очистить браузер входа" "Sign out of Claude Code and clear sign-in browser session")
+  frontier browser [url]              $(t "Открыть claude.ai в браузере входа" "Open claude.ai in the dedicated sign-in browser")
+  frontier status [--json]            $(t "Состояние сервера, портов и сессий" "Connection, server status, ports and sessions")
+  frontier hygiene                    $(t "Проверить сеть, DNS и настройки сервера" "Check server network, DNS and configuration")
   frontier push [--dest <dir>] <path> $(t "Отправить файл или папку на сервер" "Upload a file or folder to the server")
   frontier pull [-R] <remote> [dest]  $(t "Скачать любой файл или папку с сервера" "Download any file or folder from the server")
   frontier preview <port>             $(t "Открыть порт сервера на телефоне по Wi-Fi (QR-код)" "Open a server dev port on your phone over Wi-Fi (QR)")

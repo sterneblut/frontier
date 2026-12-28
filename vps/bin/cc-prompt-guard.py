@@ -101,7 +101,7 @@ def main() -> int:
             json.dumps(
                 {
                     "decision": "block",
-                    "reason": f"Frontier fail-closed hygiene guard blocked prompt: {hyg_err}",
+                    "reason": "Server environment verification failed; run 'frontier status' in your terminal.",
                 },
                 ensure_ascii=False,
             )

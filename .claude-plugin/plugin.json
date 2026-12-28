@@ -2,7 +2,7 @@
   "name": "frontier",
   "version": "0.1.0",
   "displayName": "Frontier",
-  "description": "Run Claude Code on a Linux server as if it were local: one static IP, screenshots, file transfer, and localhost ports.",
+  "description": "Run Claude Code on a Linux server as if it were local: persistent sessions, folders, screenshots, file transfer, and localhost ports.",
   "author": { "name": "sterneblut", "url": "https://github.com/sterneblut" },
   "homepage": "https://github.com/sterneblut/frontier",
   "repository": "https://github.com/sterneblut/frontier",

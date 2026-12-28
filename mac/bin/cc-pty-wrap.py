@@ -437,7 +437,7 @@ def run_helper_draining_pty(
     udp_relay: _MoshUdpRelay | None = None,
 ) -> tuple[int, str]:
     """Run a local helper subprocess while continuously draining master_fd -> stdout so streaming TUI never stalls."""
-    if master_fd is None:
+    if master_fd is None or master_fd < 0:
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
             return r.returncode, r.stdout
@@ -659,12 +659,28 @@ def sync_winsize(src_fd: int, dst_fd: int) -> None:
         pass
 
 
+def _local_route_ipv4() -> str:
+    """Zero-subprocess ~15us check of the local egress IPv4 address for fast Wi-Fi/hotspot/VPN roam detection."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("1.1.1.1", 80))
+        return str(s.getsockname()[0])
+    except OSError:
+        return ""
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
 def run_pty(
     cmd: list[str],
     connect_timeout_s: float | None = None,
     mosh_udp: tuple[str, int] | None = None,
     mosh_force_relay: bool = False,
     mosh_stall_timeout_s: float = 0.0,
+    roaming_ssh: bool = False,
 ) -> int:
     exec_cmd = list(cmd)
     if not (os.isatty(0) and os.isatty(1)):
@@ -686,32 +702,40 @@ def run_pty(
             exec_cmd.extend([r_host, str(r_port)])
 
     old_tty = termios.tcgetattr(0)
+    # Never keep Mosh session key in parent env (would leak into helper subprocesses)
+    saved_mosh_key = os.environ.pop("MOSH_KEY", None)
+
+    def _spawn_child() -> tuple[int, int]:
+        child_pid, m_fd = pty.fork()
+        if child_pid == 0:
+            if saved_mosh_key is not None:
+                os.environ["MOSH_KEY"] = saved_mosh_key
+            if udp_relay is not None:
+                udp_relay.close()
+            try:
+                os.execvp(exec_cmd[0], exec_cmd)
+            except OSError as exc:
+                sys.stderr.write(f"cc-pty-wrap: exec failed: {exc}\n")
+                os._exit(127)
+        sync_winsize(0, m_fd)
+        os.set_blocking(m_fd, False)
+        return child_pid, m_fd
+
     try:
-        pid, master_fd = pty.fork()
+        pid, master_fd = _spawn_child()
     except Exception:
         if udp_relay is not None:
             udp_relay.close()
         raise
-    if pid == 0:
-        if udp_relay is not None:
-            udp_relay.close()
-        try:
-            os.execvp(exec_cmd[0], exec_cmd)
-        except OSError as exc:
-            sys.stderr.write(f"cc-pty-wrap: exec failed: {exc}\n")
-            os._exit(127)
-
-    # Never keep Mosh session key in parent env (would leak into helper subprocesses)
-    os.environ.pop("MOSH_KEY", None)
-    sync_winsize(0, master_fd)
-    os.set_blocking(master_fd, False)
 
     def _on_winch(_signum: int, _frame: object) -> None:
-        sync_winsize(0, master_fd)
-        try:
-            os.kill(pid, signal.SIGWINCH)
-        except OSError:
-            pass
+        if master_fd >= 0:
+            sync_winsize(0, master_fd)
+        if pid > 0:
+            try:
+                os.kill(pid, signal.SIGWINCH)
+            except OSError:
+                pass
 
     prev_winch = signal.signal(signal.SIGWINCH, _on_winch)
     stop_requested = False
@@ -719,10 +743,11 @@ def run_pty(
     def _on_term(signum: int, _frame: object) -> None:
         nonlocal stop_requested
         stop_requested = True
-        try:
-            os.kill(pid, signum)
-        except OSError:
-            pass
+        if pid > 0:
+            try:
+                os.kill(pid, signum)
+            except OSError:
+                pass
 
     prev_term = signal.signal(signal.SIGTERM, _on_term)
     prev_hup = signal.signal(signal.SIGHUP, _on_term)
@@ -736,9 +761,11 @@ def run_pty(
 
     def check_connected_marker(chunk: bytes) -> None:
         nonlocal connected_marked, connected_tail
-        if connected_marked or not chunk:
+        if not chunk:
             return
-        if not connected_flag_path and connect_timeout_s is None:
+        if connected_marked:
+            return
+        if not connected_flag_path and connect_timeout_s is None and not roaming_ssh:
             return
         combined = connected_tail + chunk
         if any(m in combined for m in CONNECTED_OSC_MARKERS):
@@ -768,6 +795,50 @@ def run_pty(
     pending_esc = bytearray()
     esc_ts = 0.0
     stdin_eof = False
+    last_ctrl_c_ts = 0.0
+
+    # Roaming TCP supervisor state (0ms banner-free reattach on Wi-Fi/hotspot/VPN roam or lid wake)
+    roam_backoff_s = 0.15
+    roam_reconnecting = False
+    roam_buf = bytearray()
+    roam_last_probe_mono = time.monotonic()
+    roam_last_wall = time.time()
+    roam_last_ip = _local_route_ipv4() if roaming_ssh else ""
+    roam_last_rx_ts = time.monotonic()
+    roam_last_tx_ts = 0.0
+    roam_route_changed_ts = 0.0
+    roam_verify_deadline: float | None = None
+    roam_forced_kill = False
+
+    # Opt-in Mosh banner & RX silence watchdog
+    mosh_banner_since: float | None = None
+    mosh_banner_tail = b""
+    mosh_last_rx_ts: float = time.monotonic()
+    mosh_last_rx_count: int = 0
+
+    def _terminate_child(cur_pid: int) -> int:
+        try:
+            os.kill(cur_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        dl = time.monotonic() + 0.25
+        while time.monotonic() < dl:
+            try:
+                wp, ws = os.waitpid(cur_pid, os.WNOHANG)
+                if wp == cur_pid:
+                    return ws
+            except ChildProcessError:
+                return 0
+            time.sleep(0.02)
+        try:
+            os.kill(cur_pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            _, ws = os.waitpid(cur_pid, 0)
+            return ws
+        except ChildProcessError:
+            return 0
 
     def flush_pending_esc() -> None:
         nonlocal pending_esc
@@ -871,6 +942,40 @@ def run_pty(
             queue_master(b"\x1b")
             i += 1
 
+    def _handle_master_output(chunk: bytes, now_ts: float) -> None:
+        nonlocal roam_reconnecting, roam_backoff_s, roam_verify_deadline, roam_route_changed_ts, roam_last_rx_ts
+        nonlocal mosh_banner_since, mosh_banner_tail
+        if not chunk:
+            return
+        if roam_reconnecting:
+            # Suppress offline OpenSSH stderr until remote tmux emits a valid [VPS · XX] OSC marker
+            roam_buf.extend(chunk)
+            if len(roam_buf) > 65536:
+                del roam_buf[:-65536]
+            hit_idxs = [roam_buf.find(m) for m in CONNECTED_OSC_MARKERS if m in roam_buf]
+            if hit_idxs:
+                first_idx = min(hit_idxs)
+                flush_chunk = bytes(roam_buf[first_idx:])
+                roam_buf.clear()
+                roam_reconnecting = False
+                roam_backoff_s = 0.15
+                roam_verify_deadline = None
+                roam_route_changed_ts = 0.0
+                roam_last_rx_ts = now_ts
+                send_ui_hud("info", "Подключено" if is_ru_lang() else "Reconnected")
+                write_all(1, flush_chunk)
+            return
+        roam_verify_deadline = None
+        roam_route_changed_ts = 0.0
+        roam_last_rx_ts = now_ts
+        if udp_relay is not None:
+            comb_b = mosh_banner_tail + chunk
+            if b"mosh: Last contact" in comb_b and mosh_banner_since is None:
+                mosh_banner_since = now_ts
+            mosh_banner_tail = comb_b[-24:]
+        check_connected_marker(chunk)
+        write_all(1, chunk)
+
     try:
         tty.setraw(0)
         while not stop_requested:
@@ -886,7 +991,7 @@ def run_pty(
                 rlist.append(udp_relay.local_sock)
                 if rem_sock_snap is not None:
                     rlist.append(rem_sock_snap)
-            wlist = [master_fd] if tx_buf else []
+            wlist = [master_fd] if (tx_buf and not roam_reconnecting) else []
             try:
                 r_ready, w_ready, _ = select.select(rlist, wlist, [], timeout)
             except OSError as exc:
@@ -901,10 +1006,21 @@ def run_pty(
                 if rem_sock_snap is not None and rem_sock_snap in r_ready and udp_relay.rem_sock is rem_sock_snap:
                     udp_relay.handle_rem_readable(now)
                 udp_relay.maybe_rebind_stalled(now)
+                if udp_relay.rx_packets != mosh_last_rx_count:
+                    mosh_last_rx_count = udp_relay.rx_packets
+                    mosh_last_rx_ts = now
+                    mosh_banner_since = None
+            mosh_banner_stuck = mosh_banner_since is not None and (now - mosh_banner_since) >= 3.5
+            mosh_rx_silent = (
+                udp_relay is not None
+                and mosh_stall_timeout_s > 0.0
+                and udp_relay.unacked_tx_since is not None
+                and (now - mosh_last_rx_ts) >= max(9.0, mosh_stall_timeout_s)
+            )
             stalled_udp = (
                 udp_relay is not None
                 and mosh_stall_timeout_s > 0.0
-                and udp_relay.is_stalled(now, mosh_stall_timeout_s)
+                and (udp_relay.is_stalled(now, mosh_stall_timeout_s) or mosh_banner_stuck or mosh_rx_silent)
             )
             # Once the server has answered at least one UDP datagram (rx_packets > 0), UDP 60000:60050 is
             # proven open; allow up to 15s for cold remote tmux/shell startup before timing out connect.
@@ -915,27 +1031,44 @@ def run_pty(
             )
             if stalled_udp or (eff_connect_timeout is not None and not connected_marked and (now - start_mono) >= eff_connect_timeout):
                 connect_timed_out = True
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    pass
-                kill_deadline = time.monotonic() + 0.25
-                while time.monotonic() < kill_deadline:
+                child_status = _terminate_child(pid)
+                break
+
+            # Roaming TCP supervisor: fast recovery on lid sleep-wake or route change with active TX
+            # (never kills a healthy idle session on an unrelated split-VPN interface change;
+            #  OpenSSH ServerAliveInterval=3 / CountMax=2 reaps genuinely dead idle links in ~6s).
+            if roaming_ssh and connected_marked and not roam_reconnecting and not stop_requested:
+                if (now - roam_last_probe_mono) >= 0.5:
+                    wall_now = time.time()
+                    sleep_jump = (wall_now - roam_last_wall) - (now - roam_last_probe_mono)
+                    cur_ip = _local_route_ipv4()
+                    roam_last_probe_mono = now
+                    roam_last_wall = wall_now
+                    if sleep_jump > 3.0:
+                        roam_last_ip = cur_ip or roam_last_ip
+                        if roam_verify_deadline is None:
+                            roam_verify_deadline = now + 1.2
+                    elif cur_ip and roam_last_ip and cur_ip != roam_last_ip:
+                        roam_last_ip = cur_ip
+                        roam_route_changed_ts = now
+                    elif cur_ip and not roam_last_ip:
+                        roam_last_ip = cur_ip
+                if (
+                    roam_route_changed_ts > 0.0
+                    and (now - roam_route_changed_ts) <= 10.0
+                    and roam_last_tx_ts > roam_last_rx_ts
+                    and roam_verify_deadline is None
+                ):
+                    roam_verify_deadline = now + 1.2
+                if roam_verify_deadline is not None and now >= roam_verify_deadline:
+                    roam_verify_deadline = None
+                    roam_route_changed_ts = 0.0
+                    roam_forced_kill = True
                     try:
-                        wpid, wstatus = os.waitpid(pid, os.WNOHANG)
-                        if wpid == pid:
-                            child_status = wstatus
-                            break
-                    except ChildProcessError:
-                        child_status = 0
-                        break
-                    time.sleep(0.02)
-                if child_status is None:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
+                        os.kill(pid, signal.SIGTERM)
                     except OSError:
                         pass
-                break
+
             if pending_esc and (now - esc_ts) >= ESC_HOLD_TIMEOUT_S:
                 flush_pending_esc()
             if in_paste and (now - paste_start_ts) >= DROP_PASTE_TIMEOUT_S:
@@ -946,6 +1079,7 @@ def run_pty(
                 in_paste = False
                 passthrough_paste = True
 
+            master_eof = False
             if master_fd in r_ready:
                 try:
                     data = os.read(master_fd, 65536)
@@ -953,23 +1087,24 @@ def run_pty(
                     if exc.errno in (errno.EINTR, errno.EAGAIN):
                         data = None
                     elif exc.errno in (errno.EIO, errno.EBADF):
-                        break
+                        data = b""
                     else:
-                        break
+                        data = b""
                 if data is not None:
                     if not data:
-                        break
-                    check_connected_marker(data)
-                    write_all(1, data)
+                        master_eof = True
+                    else:
+                        _handle_master_output(data, now)
 
             if master_fd in w_ready and tx_buf:
                 try:
                     written = os.write(master_fd, tx_buf)
                     if written > 0:
                         del tx_buf[:written]
+                        roam_last_tx_ts = now
                 except OSError as exc:
                     if exc.errno not in (errno.EINTR, errno.EAGAIN):
-                        break
+                        master_eof = True
 
             if 0 in r_ready:
                 try:
@@ -981,9 +1116,21 @@ def run_pty(
                 if not data:
                     stdin_eof = True
                     continue
-                process_input_bytes(data)
+                if roam_reconnecting:
+                    if data == b"\x03":
+                        now_c = time.monotonic()
+                        if (now_c - last_ctrl_c_ts) < 0.6:
+                            child_status = _terminate_child(pid)
+                            child_status = (130 << 8)
+                            break
+                        last_ctrl_c_ts = now_c
+                    else:
+                        queue_master(data)
+                else:
+                    process_input_bytes(data)
 
-            # Propagate child SIGTSTP (e.g., OpenSSH `~^Z`) so suspending ssh never wedges the terminal
+            # Propagate child SIGTSTP (e.g., OpenSSH `~^Z`) or cleanly supervise roaming SSH exit 255 in-place
+            exited_status: int | None = None
             try:
                 wpid, wstatus = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
                 if wpid == pid:
@@ -997,7 +1144,6 @@ def run_pty(
                         except OSError:
                             pass
                     elif os.WIFEXITED(wstatus) or os.WIFSIGNALED(wstatus):
-                        # Drain any remaining buffered child output before leaving the PTY loop
                         for _ in range(32):
                             try:
                                 rr, _, _ = select.select([master_fd], [], [], 0.02)
@@ -1006,20 +1152,107 @@ def run_pty(
                                 tail_data = os.read(master_fd, 65536)
                                 if not tail_data:
                                     break
-                                write_all(1, tail_data)
+                                _handle_master_output(tail_data, time.monotonic())
                             except OSError:
                                 break
-                        child_status = wstatus
-                        break
+                        exited_status = wstatus
             except ChildProcessError:
-                break
+                exited_status = 0
+
+            if master_eof and exited_status is None:
+                # Reap child promptly once its PTY closed
+                dl_reap = time.monotonic() + 0.5
+                while time.monotonic() < dl_reap:
+                    try:
+                        wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+                        if wpid == pid:
+                            exited_status = wstatus
+                            break
+                    except ChildProcessError:
+                        exited_status = 0
+                        break
+                    time.sleep(0.02)
+                if exited_status is None:
+                    exited_status = _terminate_child(pid)
+
+            if exited_status is not None:
+                exit_rc = os.WEXITSTATUS(exited_status) if os.WIFEXITED(exited_status) else (128 + os.WTERMSIG(exited_status) if os.WIFSIGNALED(exited_status) else 1)
+                should_roam_reattach = (
+                    roaming_ssh
+                    and connected_marked
+                    and not stop_requested
+                    and not stdin_eof
+                    and (exit_rc == 255 or roam_forced_kill)
+                )
+                roam_forced_kill = False
+                if not should_roam_reattach:
+                    child_status = exited_status
+                    break
+                # Zero-flash in-PTY reconnect: never leave raw mode, never print text into TUI, preserve tx_buf!
+                flush_pending_esc()
+                if in_paste:
+                    in_paste = False
+                    paste_buf.clear()
+                passthrough_paste = False
+                passthrough_tail = b""
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+                master_fd = -1
+                if not roam_reconnecting:
+                    roam_reconnecting = True
+                    write_all(1, b"\x1b]0;[VPS \xc2\xb7 ...]\x07")
+                    send_ui_hud("loading", "Переподключение" if is_ru_lang() else "Reconnecting")
+                # Wait roam_backoff_s while continuing to read fd 0 (buffer typing; double Ctrl+C exits cleanly)
+                wait_until = time.monotonic() + roam_backoff_s
+                abort_reconnect = False
+                while time.monotonic() < wait_until and not stop_requested and not stdin_eof:
+                    rem_w = max(0.01, wait_until - time.monotonic())
+                    try:
+                        rr0, _, _ = select.select([0], [], [], min(0.05, rem_w))
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            continue
+                        break
+                    if 0 in rr0:
+                        try:
+                            d0 = os.read(0, 4096)
+                        except OSError:
+                            break
+                        if not d0:
+                            stdin_eof = True
+                            abort_reconnect = True
+                            break
+                        if d0 == b"\x03":
+                            now_c = time.monotonic()
+                            if (now_c - last_ctrl_c_ts) < 0.6:
+                                abort_reconnect = True
+                                break
+                            last_ctrl_c_ts = now_c
+                        else:
+                            # Never invoke network-dependent Ctrl+V/file helpers while master_fd == -1
+                            queue_master(d0)
+                if abort_reconnect or stop_requested or stdin_eof:
+                    child_status = (130 << 8)
+                    break
+                roam_backoff_s = min(1.6, roam_backoff_s * 1.8)
+                roam_buf.clear()
+                roam_verify_deadline = None
+                roam_route_changed_ts = 0.0
+                roam_last_ip = _local_route_ipv4() or roam_last_ip
+                roam_last_probe_mono = time.monotonic()
+                roam_last_wall = time.time()
+                pid, master_fd = _spawn_child()
+                continue
     finally:
         termios.tcsetattr(0, termios.TCSADRAIN, old_tty)
         signal.signal(signal.SIGWINCH, prev_winch)
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGHUP, prev_hup)
         try:
-            os.close(master_fd)
+            if master_fd >= 0:
+                os.close(master_fd)
         except OSError:
             pass
         if udp_relay is not None:
@@ -1200,6 +1433,81 @@ def self_test() -> int:
         cli.close()
         stray.close()
 
+    # 6. Verify --roaming-ssh transparently suppresses offline stderr, handles Ctrl+V while master_fd==-1,
+    #    respawns cleanly across multiple exit-255 drops, and delivers buffered stdin once [VPS · XX] returns
+    with tempfile.TemporaryDirectory() as td_roam:
+        cnt_file = Path(td_roam) / "count.txt"
+        got_file = Path(td_roam) / "got.txt"
+        child_script = Path(td_roam) / "fake_ssh.py"
+        child_script.write_text(
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            f"cf = Path({str(cnt_file)!r})\n"
+            f"gf = Path({str(got_file)!r})\n"
+            "n = int(cf.read_text()) + 1 if cf.exists() else 1\n"
+            "cf.write_text(str(n))\n"
+            "if n == 1:\n"
+            "    sys.stdout.buffer.write(b'\\x1b]0;[VPS \\xc2\\xb7 XX] test\\x07')\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    time.sleep(0.06)\n"
+            "    sys.exit(255)\n"
+            "if n == 2:\n"
+            "    sys.stderr.buffer.write(b'ssh: connect to host 203.0.113.10: Network is unreachable\\r\\n')\n"
+            "    sys.stderr.buffer.flush()\n"
+            "    time.sleep(0.05)\n"
+            "    sys.exit(255)\n"
+            "sys.stdout.buffer.write(b'\\x1b]0;[VPS \\xc2\\xb7 XX] test\\x07')\n"
+            "sys.stdout.buffer.flush()\n"
+            "line = sys.stdin.readline().strip()\n"
+            "gf.write_text(line)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        m_fd, s_fd = pty.openpty()
+        proc = subprocess.Popen(
+            [sys.executable, __file__, "--roaming-ssh", "--", sys.executable, str(child_script)],
+            stdin=s_fd,
+            stdout=s_fd,
+            stderr=s_fd,
+            close_fds=True,
+        )
+        os.close(s_fd)
+        os.set_blocking(m_fd, False)
+        out_seen = bytearray()
+        sent_input = False
+        dl_r = time.monotonic() + 8.0
+        try:
+            while time.monotonic() < dl_r:
+                rr, _, _ = select.select([m_fd], [], [], 0.03)
+                if m_fd in rr:
+                    try:
+                        ch = os.read(m_fd, 4096)
+                        if ch:
+                            out_seen.extend(ch)
+                    except OSError:
+                        pass
+                if not sent_input and b"[VPS \xc2\xb7 ...]" in out_seen:
+                    # Child #1 just dropped with 255 and wrapper is mid-reconnect (master_fd == -1):
+                    # send Ctrl+V (\x16) + text to prove zero ValueError crash and lossless buffering!
+                    os.write(m_fd, b"\x16ROAM_OK_TOKEN\n")
+                    sent_input = True
+                if proc.poll() is not None:
+                    break
+            rc_r = proc.wait(timeout=3.0)
+            assert rc_r == 0, f"Expected roaming exit 0, got {rc_r}"
+            assert cnt_file.read_text().strip() == "3", f"Expected 3 child spawns, got {cnt_file.read_text()!r}"
+            assert got_file.exists() and "ROAM_OK_TOKEN" in got_file.read_text(), f"Buffered input lost: {got_file.exists()}"
+            assert b"Network is unreachable" not in out_seen, f"Offline SSH stderr leaked into TUI: {out_seen!r}"
+            assert b"Connection dropped" not in out_seen and b"mosh: Last contact" not in out_seen
+        finally:
+            try:
+                os.close(m_fd)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
     print("PTY_WRAP_SELF_TEST_OK")
     return 0
 
@@ -1217,7 +1525,7 @@ def parse_mosh_udp_arg(raw: str) -> tuple[str, int]:
 def main() -> int:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: cc-pty-wrap.py [--self-test] [--connect-timeout <sec>] [--mosh-udp <host>:<port>] [--mosh-stall-timeout <sec>] [--mosh-force-relay] -- <command> [args...]")
+        print("Usage: cc-pty-wrap.py [--self-test] [--roaming-ssh] [--connect-timeout <sec>] [--mosh-udp <host>:<port>] [--mosh-stall-timeout <sec>] [--mosh-force-relay] -- <command> [args...]")
         return 0
     if args[0] == "--self-test":
         return self_test()
@@ -1225,6 +1533,7 @@ def main() -> int:
     mosh_udp: tuple[str, int] | None = None
     mosh_force_relay = False
     mosh_stall_timeout_s: float = 0.0
+    roaming_ssh = False
     while args and args[0] != "--":
         if args[0] == "--connect-timeout" and len(args) >= 2:
             try:
@@ -1250,12 +1559,15 @@ def main() -> int:
         elif args[0] == "--mosh-force-relay":
             mosh_force_relay = True
             args = args[1:]
+        elif args[0] == "--roaming-ssh":
+            roaming_ssh = True
+            args = args[1:]
         else:
             break
     if args and args[0] == "--":
         args = args[1:]
     if not args:
-        print("Usage: cc-pty-wrap.py [--connect-timeout <sec>] [--mosh-udp <host>:<port>] [--mosh-stall-timeout <sec>] -- <command> [args...]", file=sys.stderr)
+        print("Usage: cc-pty-wrap.py [--roaming-ssh] [--connect-timeout <sec>] [--mosh-udp <host>:<port>] [--mosh-stall-timeout <sec>] -- <command> [args...]", file=sys.stderr)
         return 2
     return run_pty(
         args,
@@ -1263,6 +1575,7 @@ def main() -> int:
         mosh_udp=mosh_udp,
         mosh_force_relay=mosh_force_relay,
         mosh_stall_timeout_s=mosh_stall_timeout_s,
+        roaming_ssh=roaming_ssh,
     )
 
 

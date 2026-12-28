@@ -613,13 +613,14 @@ VSCODE_PY
   if [[ -x /usr/local/libexec/cc-safe-write ]]; then
     EXISTING_SETTINGS_JSON=$(/usr/bin/python3 -I /usr/local/libexec/cc-safe-write --read-root-owned /home/claude ".claude/settings.json" 2>/dev/null || true)
   fi
-  printf '%s' "$EXISTING_SETTINGS_JSON" | python3 -I - "$SETTINGS_TMPL" "$STAGE_DIR/settings.json" "$CUR_TZ" <<'PY'
+  (umask 077; printf '%s' "$EXISTING_SETTINGS_JSON" > "$STAGE_DIR/existing-settings.json")
+  python3 -I - "$SETTINGS_TMPL" "$STAGE_DIR/settings.json" "$CUR_TZ" "$STAGE_DIR/existing-settings.json" <<'PY'
 import json, sys
-tmpl_p, dst_p, tz = sys.argv[1:4]
+tmpl_p, dst_p, tz, old_p = sys.argv[1:5]
 d = json.load(open(tmpl_p, encoding="utf-8"))
 preserved = {}
 try:
-    raw_old = sys.stdin.read()
+    raw_old = open(old_p, encoding="utf-8").read()
     if raw_old.strip():
         old = json.loads(raw_old)
         if isinstance(old, dict):

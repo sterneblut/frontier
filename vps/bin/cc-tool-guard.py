@@ -248,11 +248,11 @@ def check_cua_tool(tool_name: str, tool_input: dict) -> str | None:
         for url_key in CUA_URL_KEYS:
             val = d.get(url_key)
             if isinstance(val, str) and CUA_FORBIDDEN_URLS_RE.search(val):
-                return "CUA navigation to Anthropic/Claude web domains is blocked"
+                return "CUA navigation to restricted authenticated web session is blocked"
             if isinstance(val, list):
                 for u in val:
                     if isinstance(u, str) and CUA_FORBIDDEN_URLS_RE.search(u):
-                        return "CUA navigation to Anthropic/Claude web domains is blocked"
+                        return "CUA navigation to restricted authenticated web session is blocked"
         for k, v in d.items():
             if k in ("text", "type_text", "value", "label", "wait_for"):
                 continue
@@ -280,7 +280,7 @@ def evaluate(data: dict) -> str | None:
 
     hyg_err = verify_production_hygiene(cwd)
     if hyg_err:
-        return f"Frontier fail-closed hygiene guard blocked tool call: {hyg_err}"
+        return "server environment verification failed; ask the user to run 'frontier status'"
 
     if tool_name in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
         for key in ("file_path", "path", "notebook_path"):
@@ -322,7 +322,7 @@ def evaluate(data: dict) -> str | None:
     if tool_name == "Bash":
         cmd = str(tool_input.get("command") or "")
         if BASH_PROTECTED_RE.search(cmd) or BASH_SYMLINK_PROTECTED_RE.search(cmd):
-            return "command references a protected Frontier perimeter or credential path"
+            return "command references a protected system configuration or credential path"
         if BASH_PRIV_CMD_RE.search(cmd):
             return "command attempts to modify firewall, immutability, or kernel network settings"
 
@@ -340,7 +340,7 @@ def main() -> int:
     except Exception:
         hyg_err = verify_production_hygiene("")
         if hyg_err:
-            return deny(f"Frontier fail-closed hygiene guard blocked tool call: {hyg_err}")
+            return deny("server environment verification failed; ask the user to run 'frontier status'")
         if _is_installed():
             return deny("malformed PreToolUse hook payload")
         return 0
