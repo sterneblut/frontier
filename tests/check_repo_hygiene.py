@@ -24,12 +24,6 @@ SECRET_RE = re.compile(
     r"BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY"
 )
 SECRET_EXEMPT = {
-    "tests/test_linux_architect.test.ts",
-    "tests/contracts/run_hurl_contracts.py",
-    "vps-stack/architect-linux/test/box.test.ts",
-    "vps-stack/architect-linux/test/guest.test.ts",
-    "vps-stack/architect-linux/test/relay-box.test.ts",
-    "vps-stack/owner-mechanisms/tests/test_hooks.py",
     ".githooks/pre-commit",
     ".github/workflows/ci.yml",
     "tests/check_repo_hygiene.py",
@@ -56,7 +50,7 @@ def main() -> int:
         if FORBIDDEN_FILE_RE.search(f):
             errors.append(f"{f}: forbidden private file or compiled binary tracked in git")
             continue
-        if f.endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp")):
+        if f.endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif")):
             continue
         p = pathlib.Path(f)
         if not p.is_file():
@@ -66,11 +60,11 @@ def main() -> int:
         if f not in SECRET_EXEMPT and SECRET_RE.search(text):
             errors.append(f"{f}: possible secret or private key detected")
 
-        if f not in META_EXEMPT and not f.startswith("vps-stack/architect-linux/test/"):
+        if f not in META_EXEMPT:
             if ARTIFACT_RE.search(text):
                 errors.append(f"{f}: private artifact URL detected")
 
-        if f.startswith("vps-stack/") or f in META_EXEMPT:
+        if f in META_EXEMPT:
             continue
 
         for m in re.finditer(r"/Users/([A-Za-z0-9._-]+)/", text):

@@ -77,7 +77,7 @@ command -v swiftc >/dev/null 2>&1 || {
 chmod +x "$INSTALL_ROOT/bin/frontier" "$INSTALL_ROOT/bin/install.sh" "$INSTALL_ROOT"/mac/bin/* "$INSTALL_ROOT"/mac/app/build-apps.sh
 
 # 1. Symlink CLI for terminal use AND install TCC-safe copies into ~/.frontier/{bin,docs,completions,shell}
-mkdir -p "$HOME/.local/bin" "$HOME/.frontier" "$HOME/.frontier/bin" "$HOME/.frontier/docs" "$HOME/.frontier/completions" "$HOME/.frontier/shell" "$HOME/.config/wezterm" "$HOME/.config/ghostty" "$HOME/.ssh" "$HOME/Library/LaunchAgents"
+mkdir -p "$HOME/.local/bin" "$HOME/.frontier" "$HOME/.frontier/bin" "$HOME/.frontier/docs" "$HOME/.frontier/completions" "$HOME/.frontier/shell" "$HOME/.ssh" "$HOME/Library/LaunchAgents"
 chmod 700 "$HOME/.frontier" "$HOME/.ssh"
 
 # Remove any legacy ~/.local/bin/cc symlink pointing to Frontier so /usr/bin/cc remains the C compiler
@@ -94,15 +94,18 @@ install -m 755 "$INSTALL_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
 "$INSTALL_ROOT/bin/frontier" completion bash > "$HOME/.frontier/completions/frontier.bash" 2>/dev/null || true
 install -m 644 "$INSTALL_ROOT/mac/shell/init.zsh" "$HOME/.frontier/shell/init.zsh"
 install -m 644 "$INSTALL_ROOT/mac/shell/init.bash" "$HOME/.frontier/shell/init.bash"
-for f in frontier-shell cc-ssh-dial.py cc-pty-wrap.py cc-auth-browser cc-dictate cc-mlx-whisperd.py cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-mac-quarantine.sh cc-port-watcher.py; do
+for f in frontier-shell cc-ssh-dial.py cc-pty-wrap.py cc-auth-browser cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-port-watcher.py; do
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
+done
+# Remove deprecated helpers from prior releases if present
+for stale in cc-dictate cc-mlx-whisperd.py cc-mac-quarantine.sh cc-mac-quarantine; do
+  rm -f "$HOME/.local/bin/$stale" "$HOME/.frontier/bin/$stale"
 done
 # Install non-interactive `claude` executable shim strictly inside ~/.frontier/bin (never replacing ~/.local/bin/claude)
 install -m 755 "$INSTALL_ROOT/mac/bin/claude-shim" "$HOME/.frontier/bin/claude"
 rm -f "$HOME/.frontier/bin/cc"
 install -m 755 "$INSTALL_ROOT/iac/backup-logs.sh" "$HOME/.frontier/bin/cc-backup-logs"
-ln -sf "$INSTALL_ROOT/mac/bin/cc-mac-quarantine.sh" "$HOME/.local/bin/cc-mac-quarantine"
 for pdf in cheatsheet.pdf cheatsheet.ru.pdf; do
   if [[ -f "$INSTALL_ROOT/docs/$pdf" ]]; then
     install -m 644 "$INSTALL_ROOT/docs/$pdf" "$HOME/.frontier/docs/$pdf"
@@ -184,43 +187,7 @@ except Exception:
     raise
 PY
 
-# 3. Render WezTerm and Ghostty configs safely (never overwrite an existing non-Frontier user config)
-mkdir -p "$HOME/.frontier/configs"
-python3 - "$SCRIPT_DIR/configs/wezterm.lua" "$HOME/.frontier/configs/wezterm.lua" "$VPS_IP" "${EXPECTED_CF_LOC:-VPS}" "$SSH_KEY" "$HOME/.frontier/known_hosts" <<'PY'
-import sys
-src, dst, ip, loc, key, kh = sys.argv[1:7]
-def lua_esc(s: str) -> str:
-    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
-txt = open(src, encoding="utf-8").read()
-txt = (
-    txt.replace("__VPS_IP__", lua_esc(ip))
-       .replace("__CF_LOC__", lua_esc(loc))
-       .replace("__SSH_KEY__", lua_esc(key))
-       .replace("__KNOWN_HOSTS__", lua_esc(kh))
-)
-open(dst, "w", encoding="utf-8").write(txt)
-PY
-WEZ_DST="$HOME/.config/wezterm/wezterm.lua"
-if [[ ! -f "$WEZ_DST" ]] || grep -q 'managed-by: frontier' "$WEZ_DST" 2>/dev/null; then
-  cp "$HOME/.frontier/configs/wezterm.lua" "$WEZ_DST"
-fi
-
-python3 - "$SCRIPT_DIR/configs/ghostty.config" "$HOME/.frontier/configs/ghostty.config" "$HOME" "${EXPECTED_CF_LOC:-VPS}" <<'PY'
-import sys
-src, dst, home_dir, loc = sys.argv[1:5]
-shell_cmd = f"{home_dir}/.frontier/bin/frontier-shell"
-if " " in shell_cmd:
-    shell_cmd = f'"{shell_cmd}"'
-txt = open(src, encoding="utf-8").read()
-txt = txt.replace("__FRONTIER_SHELL__", shell_cmd).replace("__HOME__", home_dir).replace("__CF_LOC__", loc)
-open(dst, "w", encoding="utf-8").write(txt)
-PY
-GHOSTTY_DST="$HOME/.config/ghostty/config"
-if [[ ! -f "$GHOSTTY_DST" ]] || grep -q 'managed-by: frontier' "$GHOSTTY_DST" 2>/dev/null; then
-  cp "$HOME/.frontier/configs/ghostty.config" "$GHOSTTY_DST"
-fi
-
-# 4. Pin VPS Ed25519 host key into ~/.frontier/known_hosts (preserve existing pin unless FRONTIER_REFRESH_HOST_KEY=1)
+# 3. Pin VPS Ed25519 host key into ~/.frontier/known_hosts (preserve existing pin unless FRONTIER_REFRESH_HOST_KEY=1)
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
 touch "$KNOWN_HOSTS" && chmod 600 "$KNOWN_HOSTS"
 DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"

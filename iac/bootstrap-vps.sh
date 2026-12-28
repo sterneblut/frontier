@@ -158,7 +158,7 @@ MAC_HASH_MACHINEID=$(printf '%s' "$HASH_OUT" | cut -f4)
 # Private admin-owned staging dir (works for ubuntu, debian, admin, and root)
 STAGE=$(ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" 'mktemp -d "$HOME/.frontier-stage.XXXXXX"')
 STAGE_Q=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$STAGE")
-ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" "chmod 700 ${STAGE_Q} && mkdir -p ${STAGE_Q}/owner-voice ${STAGE_Q}/local-instance"
+ssh "${SSH_OPTS[@]}" "${ADMIN_USER}@${VPS_IP}" "chmod 700 ${STAGE_Q}"
 
 RSYNC_SSH_CMD=$(python3 -c 'import shlex,sys; print("ssh " + " ".join(shlex.quote(a) for a in sys.argv[1:]))' "${SSH_OPTS[@]}")
 
@@ -170,23 +170,7 @@ rsync -az --delete \
 
 rsync -az --delete \
   -e "$RSYNC_SSH_CMD" \
-  --exclude 'node_modules' --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' --exclude 'state' --exclude 'logs' --exclude 'config.local.json' \
-  "$REPO_ROOT/vps-stack/" "${ADMIN_USER}@${VPS_IP}:${STAGE}/vps-stack/"
-
-rsync -az --delete \
-  -e "$RSYNC_SSH_CMD" \
   "$REPO_ROOT/vps/" "${ADMIN_USER}@${VPS_IP}:${STAGE}/vps/"
-
-if [[ -n "${FRONTIER_OWNER_VOICE_DIR:-}" && -f "${FRONTIER_OWNER_VOICE_DIR}/APPROACH.md" ]]; then
-  scp "${SSH_OPTS[@]}" "${FRONTIER_OWNER_VOICE_DIR}/APPROACH.md" "${ADMIN_USER}@${VPS_IP}:${STAGE}/owner-voice/"
-  if [[ -f "${FRONTIER_OWNER_VOICE_DIR}/PYRAMID.md" ]]; then
-    scp "${SSH_OPTS[@]}" "${FRONTIER_OWNER_VOICE_DIR}/PYRAMID.md" "${ADMIN_USER}@${VPS_IP}:${STAGE}/owner-voice/"
-  fi
-fi
-
-if [[ -n "${FRONTIER_ARCHITECT_LOCAL_CONFIG:-}" && -f "${FRONTIER_ARCHITECT_LOCAL_CONFIG}" ]]; then
-  scp "${SSH_OPTS[@]}" "${FRONTIER_ARCHITECT_LOCAL_CONFIG}" "${ADMIN_USER}@${VPS_IP}:${STAGE}/local-instance/config.local.json"
-fi
 
 scp "${SSH_OPTS[@]}" "$PUB_KEY_FILE" "${ADMIN_USER}@${VPS_IP}:${STAGE}/client.pub"
 
@@ -223,7 +207,7 @@ MEM_MB=$(awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || e
 if [[ "$REQ_PROFILE" == "auto" ]]; then
   if (( MEM_MB < 3500 )); then
     RESOLVED_PROFILE="core"
-    echo "--- Low-RAM server (${MEM_MB} MiB): using 'core' profile (set FRONTIER_PROFILE=full to install LibreOffice/Playwright/Whisper) ---"
+    echo "--- Low-RAM server (${MEM_MB} MiB): using 'core' profile (set FRONTIER_PROFILE=full to install LibreOffice/Playwright) ---"
   else
     RESOLVED_PROFILE="full"
   fi
@@ -406,23 +390,19 @@ if systemctl is-active --quiet ssh.socket; then
 fi
 systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
 
-echo "--- [4/8] Users & privilege separation (admin / architect token-proxy / claude agent) ---"
+echo "--- [4/8] Users & privilege separation (admin / claude agent) ---"
 if ! id -u claude >/dev/null 2>&1; then
   useradd -m -s /bin/bash -c "Claude Code User" claude
 fi
 deluser claude sudo 2>/dev/null || true
 rm -f /etc/sudoers.d/claude
 
-if ! id -u architect >/dev/null 2>&1; then
-  useradd --system --create-home --home-dir /var/lib/architect --shell /usr/sbin/nologin architect
-fi
-
 CLAUDE_UID=$(id -u claude)
 loginctl enable-linger claude || true
 sudo -u claude -H bash -lc '
 set -euo pipefail
-mkdir -p "$HOME/.ssh" "$HOME/.frontier/inbox" "$HOME/projects" "$HOME/frontier" "$HOME/.architect/state" "$HOME/.architect/logs"
-chmod 700 "$HOME/.ssh" "$HOME/.frontier" "$HOME/.frontier/inbox" "$HOME/.architect" "$HOME/.architect/state" "$HOME/.architect/logs"
+mkdir -p "$HOME/.ssh" "$HOME/.frontier/inbox" "$HOME/projects" "$HOME/frontier"
+chmod 700 "$HOME/.ssh" "$HOME/.frontier" "$HOME/.frontier/inbox"
 '
 sudo -u claude -H bash -lc '
 set -euo pipefail
@@ -452,16 +432,7 @@ chmod 644 "$HOME/.ssh/known_hosts"
   fi
 fi
 
-# Token isolation directory: private/ is architect:architect 0700 (unreadable by claude)
-install -d -m 750 -o architect -g claude /etc/architect-secrets
-install -d -m 700 -o architect -g architect /etc/architect-secrets/private
-if [[ ! -f /etc/architect-secrets/hook.secret ]]; then
-  python3 -c 'import secrets; print(secrets.token_hex(32))' > /etc/architect-secrets/hook.secret
-  chown architect:claude /etc/architect-secrets/hook.secret
-  chmod 640 /etc/architect-secrets/hook.secret
-fi
-
-echo "--- [5/8] Upstream toolchains (${UNAME_M}: Node 24 SHA256, Bun, uv, Typst, DuckDB, qsv, yq, odiff, lighthouse) ---"
+echo "--- [5/8] Upstream toolchains (${UNAME_M}: Node 24 SHA256, uv, Typst, DuckDB, qsv, yq, odiff, lighthouse) ---"
 chown root:root /usr/local/bin /usr/local/lib 2>/dev/null || true
 chmod 755 /usr/local/bin /usr/local/lib 2>/dev/null || true
 if [[ ! -x /usr/local/bin/node ]]; then
@@ -473,11 +444,6 @@ if [[ ! -x /usr/local/bin/node ]]; then
   echo "${NODE_SHA}  ${TOOL_TMP}/node24.tar.xz" | sha256sum -c - >/dev/null
   tar -xJf "$TOOL_TMP/node24.tar.xz" -C /usr/local --strip-components=1
   rm -f "$TOOL_TMP/node24.tar.xz"
-fi
-
-if [[ ! -x /usr/local/bin/bun ]]; then
-  curl -4 -fsSL https://bun.sh/install | env BUN_INSTALL=/usr/local bash >/dev/null
-  chmod 755 /usr/local/bin/bun
 fi
 
 if [[ ! -x /usr/local/bin/uv ]]; then
@@ -552,16 +518,15 @@ if [[ ! -x /usr/local/bin/lightpanda ]]; then
 fi
 
 echo "--- [6/8] Root-owned Python 3.12 QA venv + Root-staged Official Claude Code binary ---"
-install -d -m 755 /opt/frontier/qa-venv /opt/frontier/uv-python /opt/frontier/playwright-browsers /opt/frontier/whisper-cache /usr/local/lib/frontier
-chown claude:claude /opt/frontier/whisper-cache
+install -d -m 755 /opt/frontier/qa-venv /opt/frontier/uv-python /opt/frontier/playwright-browsers /usr/local/lib/frontier
 
 export UV_PYTHON_INSTALL_DIR="/opt/frontier/uv-python"
 if [[ ! -x /opt/frontier/qa-venv/bin/python ]]; then
   /usr/local/bin/uv python install 3.12
   /usr/local/bin/uv venv --python 3.12 /opt/frontier/qa-venv
 fi
-if ! /opt/frontier/qa-venv/bin/python -c "import fitz, playwright, faster_whisper, markitdown, openpyxl, docx" 2>/dev/null; then
-  /usr/local/bin/uv pip install --python /opt/frontier/qa-venv/bin/python pymupdf playwright faster-whisper markitdown openpyxl python-docx
+if ! /opt/frontier/qa-venv/bin/python -c "import fitz, playwright, markitdown, openpyxl, docx" 2>/dev/null; then
+  /usr/local/bin/uv pip install --python /opt/frontier/qa-venv/bin/python pymupdf playwright markitdown openpyxl python-docx
 fi
 chmod -R a+rX /opt/frontier/uv-python /opt/frontier/qa-venv
 ln -sf /opt/frontier/qa-venv/bin/markitdown /usr/local/bin/markitdown
@@ -596,63 +561,23 @@ if [[ "$RESOLVED_PROFILE" == "full" ]]; then
     /opt/frontier/qa-venv/bin/playwright install chromium webkit >/dev/null 2>&1 || true
   chown -R root:root /opt/frontier/playwright-browsers
   chmod -R a+rX /opt/frontier/playwright-browsers
-
-  sudo -u claude -H env HF_HOME=/opt/frontier/whisper-cache \
-    /opt/frontier/qa-venv/bin/python -c '
-from faster_whisper import WhisperModel
-WhisperModel("small", device="cpu", compute_type="int8")
-print("WHISPER_MODEL_CACHED_OK")
-' >/dev/null 2>&1 || true
 fi
 
-echo "--- [7/8] Install owner-mechanisms, architect-linux, VPS helpers & immutable settings.json ---"
+echo "--- [7/8] Install VPS helpers & immutable settings.json ---"
 install -d -m 755 /opt/frontier /opt/frontier/releases /usr/local/libexec /var/log/cc-hygiene /etc/cc-hygiene /run/cc-hygiene
 if [[ ! -L /opt/frontier/current ]]; then
   BOOT_REL="/opt/frontier/releases/bootstrap"
-  install -d -m 755 "$BOOT_REL/vps-stack/owner-mechanisms" "$BOOT_REL/vps-stack/architect-linux" "$BOOT_REL/vps" "$BOOT_REL/iac"
-  rsync -a --delete "$STAGE/vps-stack/owner-mechanisms/" "$BOOT_REL/vps-stack/owner-mechanisms/"
-  rsync -a --delete "$STAGE/vps-stack/architect-linux/" "$BOOT_REL/vps-stack/architect-linux/"
+  install -d -m 755 "$BOOT_REL/vps" "$BOOT_REL/iac"
   rsync -a --delete "$STAGE/vps/" "$BOOT_REL/vps/"
   rsync -a --delete "$STAGE/iac/" "$BOOT_REL/iac/"
-  chmod 755 "$BOOT_REL"/vps-stack/owner-mechanisms/hooks/*.py "$BOOT_REL"/vps-stack/architect-linux/bin/arch "$BOOT_REL"/vps/bin/* "$BOOT_REL"/iac/cc-hygiene.sh
-  (cd "$BOOT_REL/vps-stack/architect-linux" && /usr/local/bin/bun install --production --frozen-lockfile --ignore-scripts)
+  chmod 755 "$BOOT_REL"/vps/bin/* "$BOOT_REL"/iac/cc-hygiene.sh
   python3 -c 'import datetime,json,sys; open(sys.argv[1],"w",encoding="utf-8").write(json.dumps({"commit":"bootstrap","shortCommit":"bootstrap","deployedAtUtc":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},indent=2)+"\n")' "$BOOT_REL/RELEASE.json"
   chown -R root:root "$BOOT_REL"
   ln -sfn "$BOOT_REL" /opt/frontier/current
-  rm -rf /opt/frontier/owner-mechanisms /opt/frontier/architect-linux
-  ln -sfn /opt/frontier/current/vps-stack/owner-mechanisms /opt/frontier/owner-mechanisms
-  ln -sfn /opt/frontier/current/vps-stack/architect-linux /opt/frontier/architect-linux
 fi
-PLAYWRIGHT_BROWSERS_PATH=/opt/frontier/playwright-browsers \
-  /usr/local/bin/bun x --cwd /opt/frontier/architect-linux playwright-core install chromium webkit >/dev/null 2>&1 || true
-chmod -R a+rX /opt/frontier/playwright-browsers /opt/frontier/whisper-cache || true
-ln -sf /opt/frontier/architect-linux/bin/arch /usr/local/bin/archi
+chmod -R a+rX /opt/frontier/playwright-browsers || true
 
-# Lock Architect config inside root/architect-owned /etc/architect-secrets/config.local.json (0640 root:claude)
-# so unprivileged `claude` cannot bypass chattr +i by renaming its own ~/.architect directory.
-if [[ -f "$STAGE/local-instance/config.local.json" ]]; then
-  install -m 640 -o root -g claude "$STAGE/local-instance/config.local.json" /etc/architect-secrets/config.local.json
-elif [[ ! -f /etc/architect-secrets/config.local.json ]]; then
-  if [[ -f /home/claude/.architect/config.local.json && ! -L /home/claude/.architect/config.local.json && "$(stat -c %u /home/claude/.architect/config.local.json 2>/dev/null || echo 9999)" == "0" ]]; then
-    install -m 640 -o root -g claude /home/claude/.architect/config.local.json /etc/architect-secrets/config.local.json
-  else
-    install -m 640 -o root -g claude "$STAGE/iac/configs/architect-vps.config.json" /etc/architect-secrets/config.local.json
-  fi
-else
-  chown root:claude /etc/architect-secrets/config.local.json
-  chmod 640 /etc/architect-secrets/config.local.json
-fi
-if [[ -x /usr/local/libexec/cc-safe-write ]]; then
-  /usr/bin/python3 -I /usr/local/libexec/cc-safe-write --unlink /home/claude ".architect/config.local.json" || true
-fi
-
-install -d -m 755 -o root -g root /etc/claude-code /etc/claude-code/owner-voice
-if [[ -f "$STAGE/owner-voice/APPROACH.md" ]]; then
-  install -m 644 -o root -g claude "$STAGE/owner-voice/APPROACH.md" /etc/claude-code/owner-voice/APPROACH.md
-  if [[ -f "$STAGE/owner-voice/PYRAMID.md" ]]; then
-    install -m 644 -o root -g claude "$STAGE/owner-voice/PYRAMID.md" /etc/claude-code/owner-voice/PYRAMID.md
-  fi
-fi
+install -d -m 755 -o root -g root /etc/claude-code
 
 # Install SHA256-pinned Linux cua-driver 0.86.0 binary (x86_64/aarch64) directly from GitHub Releases (no curl | bash)
 if [[ ! -x /usr/local/bin/cua-driver ]]; then
@@ -709,9 +634,9 @@ install -m 755 "$STAGE/vps/bin/pbcopy" /usr/local/bin/pbcopy
 install -m 755 "$STAGE/vps/bin/pbpaste" /usr/local/bin/pbpaste
 install -m 755 "$STAGE/vps/bin/cc-notify" /usr/local/bin/cc-notify
 install -m 755 "$STAGE/vps/bin/cc-prompt-guard.py" /usr/local/bin/cc-prompt-guard.py
+install -m 755 "$STAGE/vps/bin/cc-tool-guard.py" /usr/local/bin/cc-tool-guard.py
 install -m 755 "$STAGE/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-inspect
 install -m 755 "$STAGE/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
-install -m 755 "$STAGE/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 install -m 755 "$STAGE/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
 [[ -f "$STAGE/vps/bin/cc-x11-clip-sync.py" ]] && install -m 755 "$STAGE/vps/bin/cc-x11-clip-sync.py" /usr/local/bin/cc-x11-clip-sync
 rm -f /etc/tmpfiles.d/frontier-inbox.conf
@@ -727,7 +652,6 @@ chmod 644 "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
 sed "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" "$STAGE/iac/configs/claude-wrapper.sh" > /usr/local/bin/claude
 chmod 755 /usr/local/bin/claude
 install -m 755 "$STAGE/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
-install -m 750 -o root -g architect "$STAGE/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
 install -m 755 -o root -g root "$STAGE/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
 
 # Enforce claudeCode.claudeProcessWrapper for VS Code & Cursor Remote-SSH graphical Claude panels (runs unprivileged as claude)
@@ -778,10 +702,6 @@ VSCODE_PY
 install -d -m 755 /etc/claude-code
 MANAGED_TMPL="$STAGE/iac/configs/managed-settings-vps.json"
 SETTINGS_TMPL="$STAGE/iac/configs/claude-settings-vps.json"
-if [[ -f /etc/claude-code/owner-voice/APPROACH.md ]]; then
-  MANAGED_TMPL="$STAGE/iac/configs/managed-settings-owner.json"
-  SETTINGS_TMPL="$STAGE/iac/configs/claude-settings-owner.json"
-fi
 python3 - "$MANAGED_TMPL" "$TOOL_TMP/managed-settings.json" "$EXPECTED_TZ" <<'PY'
 import json, sys
 src, dst, tz = sys.argv[1:4]
@@ -792,15 +712,14 @@ open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=Fals
 PY
 MANAGED_SHA=$(sha256sum "$TOOL_TMP/managed-settings.json" | awk '{print $1}')
 install -m 644 -o root -g root "$TOOL_TMP/managed-settings.json" /etc/claude-code/managed-settings.json
-printf '{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"'\''/usr/local/bin/bun'\'' '\''/opt/frontier/architect-linux/src/hook.ts'\''","timeout":15}]}]}}\n' > "$TOOL_TMP/worker-settings.json"
-install -m 644 -o root -g root "$TOOL_TMP/worker-settings.json" /etc/claude-code/worker-settings.json
+rm -f /etc/claude-code/worker-settings.json
 
 # Create unprivileged user subdirectories strictly as `claude` (never root `install -d -o claude`)
 sudo -u claude -H bash -lc '
 set -euo pipefail
-mkdir -p "$HOME/.claude/owner-words" "$HOME/.claude/projects" "$HOME/.claude/skills" "$HOME/.architect/state" "$HOME/.frontier"
-chmod 750 "$HOME/.claude" "$HOME/.claude/owner-words" "$HOME/.claude/projects"
-chmod 700 "$HOME/.architect" "$HOME/.architect/state" "$HOME/.frontier"
+mkdir -p "$HOME/.claude/projects" "$HOME/.claude/skills" "$HOME/.frontier"
+chmod 750 "$HOME/.claude" "$HOME/.claude/projects"
+chmod 700 "$HOME/.frontier"
 '
 # Register Dual-Plane Computer Use MCP servers (`cua-driver` auto Mac-or-VPS + `cua-linux` 24/7 :99 desktop)
 sudo -u claude -H python3 -I - <<'MCP_PY'
@@ -841,9 +760,6 @@ if [[ -x /usr/local/bin/cua-driver ]]; then
 fi
 
 cp "$STAGE/iac/configs/CLAUDE-vps.md" "$TOOL_TMP/CLAUDE.md"
-if [[ -f /etc/claude-code/owner-voice/APPROACH.md ]]; then
-  printf '\n- Follow `/etc/claude-code/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$TOOL_TMP/CLAUDE.md"
-fi
 /usr/bin/python3 -I /usr/local/libexec/cc-safe-write "$TOOL_TMP/CLAUDE.md" /home/claude ".claude/CLAUDE.md" 644 root:claude --dir-uid-gid claude:claude --immutable
 
 python3 - "$SETTINGS_TMPL" "$TOOL_TMP/settings.json" "$EXPECTED_TZ" "$CLAUDE_LANGUAGE" <<'PY'
@@ -926,8 +842,6 @@ export TZ="${EXPECTED_TZ}"
 export LANG="${VPS_LOCALE}"
 export CC_MAC_BRIDGE_SOCK="/run/user/\$(id -u)/mac-bridge.sock"
 export PLAYWRIGHT_BROWSERS_PATH="/opt/frontier/playwright-browsers"
-export HF_HOME="/opt/frontier/whisper-cache"
-source /opt/frontier/architect-linux/bin/claude-wrap.bash 2>/dev/null || true
 BEOF
 sed -i \
   -e "s|^export TZ=.*|export TZ=\"${EXPECTED_TZ}\"|" \
@@ -935,7 +849,7 @@ sed -i \
   "$HOME/.bashrc"
 BASHRC_CLAUDE
 
-echo "--- [8/8] Systemd services (Xvfb :99 2560x1440 + Openbox, cc-hygiene timers, sapfir-tg-proxy, sapfir-architect) ---"
+echo "--- [8/8] Systemd services (Xvfb :99 2560x1440 + Openbox, X11 clip sync, cc-hygiene timers) ---"
 sudo -u claude -H bash -lc '
 set -euo pipefail
 mkdir -p "$HOME/.config/systemd/user/default.target.wants"
@@ -971,12 +885,6 @@ install -m 644 "$STAGE/iac/configs/cc-hygiene-monitor.service" /etc/systemd/syst
 install -m 644 "$STAGE/iac/configs/cc-hygiene-monitor.timer" /etc/systemd/system/cc-hygiene-monitor.timer
 install -m 644 "$STAGE/iac/configs/cc-hygiene-asn.service" /etc/systemd/system/cc-hygiene-asn.service
 install -m 644 "$STAGE/iac/configs/cc-hygiene-asn.timer" /etc/systemd/system/cc-hygiene-asn.timer
-install -m 644 "$STAGE/iac/configs/sapfir-tg-proxy.service" /etc/systemd/system/sapfir-tg-proxy.service
-sed \
-  -e "s|__EXPECTED_TZ__|${EXPECTED_TZ}|g" \
-  -e "s|__VPS_LOCALE__|${VPS_LOCALE}|g" \
-  "$STAGE/iac/configs/sapfir-architect.service" > /etc/systemd/system/sapfir-architect.service
-chmod 644 /etc/systemd/system/sapfir-architect.service
 
 systemctl daemon-reload
 systemctl enable --now cc-hygiene-monitor.timer cc-hygiene-asn.timer
@@ -984,13 +892,6 @@ systemctl enable --now cc-hygiene-monitor.timer cc-hygiene-asn.timer
 systemctl reenable cc-ipv6-lock.service
 systemctl restart cc-ipv6-lock.service
 /usr/local/bin/cc-hygiene verify >/dev/null || true
-
-if [[ -s /etc/architect-secrets/private/telegram-bot.token ]]; then
-  touch /etc/architect-secrets/tg-enabled
-  chown root:claude /etc/architect-secrets/tg-enabled
-  chmod 644 /etc/architect-secrets/tg-enabled
-  systemctl enable --now sapfir-tg-proxy.service sapfir-architect.service
-fi
 
 echo "BOOTSTRAP_REMOTE_DONE (LOC=${EXPECTED_CF_LOC}, TZ=${EXPECTED_TZ})"
 REMOTE_EOF

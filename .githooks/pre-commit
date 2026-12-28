@@ -38,7 +38,7 @@ TMP_ALL="$(mktemp /tmp/frontier-precommit-all.XXXXXX)"
 TMP_AUTH="$(mktemp /tmp/frontier-precommit-auth.XXXXXX)"
 trap 'rm -f "$TMP_ALL" "$TMP_AUTH"' EXIT
 
-git diff --cached -U0 -- . ':!.githooks/pre-commit' ':!.github/workflows/ci.yml' ':!tests/check_repo_hygiene.py' ':!tests/test_linux_architect.test.ts' ':!tests/contracts/run_hurl_contracts.py' ':!vps-stack/owner-mechanisms/tests/test_hooks.py' ':!vps-stack/architect-linux/test/*' ':!*.pdf' ':!*.png' ':!*.jpg' ':!*.jpeg' ':!*.webp' \
+git diff --cached -U0 -- . ':!.githooks/pre-commit' ':!.github/workflows/ci.yml' ':!tests/check_repo_hygiene.py' ':!*.pdf' ':!*.png' ':!*.jpg' ':!*.jpeg' ':!*.webp' ':!*.gif' \
   | grep -E '^\+[^+]' > "$TMP_ALL" || true
 
 if grep -qE '(sk-ant-[A-Za-z0-9_-]{10,}|sk-proj-[A-Za-z0-9_-]{10,}|AGE-SECRET-KEY-1[A-Z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}|BEGIN (OPENSSH |RSA |EC )?PRIVATE KEY)' "$TMP_ALL"; then
@@ -65,7 +65,7 @@ fi
 authored=()
 for f in "${staged[@]}"; do
   case "$f" in
-    vps-stack/*|.githooks/pre-commit|.github/workflows/ci.yml|tests/check_repo_hygiene.py|*.pdf|*.png|*.jpg|*.jpeg|*.webp) ;;
+    .githooks/pre-commit|.github/workflows/ci.yml|tests/check_repo_hygiene.py|*.pdf|*.png|*.jpg|*.jpeg|*.webp|*.gif) ;;
     *) authored+=("$f") ;;
   esac
 done

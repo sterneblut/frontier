@@ -3,7 +3,7 @@ Description=Frontier Post-Boot IPv6 & ISP-DNS Lock (runs after IPv4 network and 
 After=network-online.target systemd-networkd.service systemd-resolved.service
 Wants=network-online.target systemd-resolved.service
 PartOf=systemd-networkd.service systemd-resolved.service
-Before=sapfir-architect.service cc-hygiene-monitor.service cc-hygiene-monitor.timer
+Before=cc-hygiene-monitor.service cc-hygiene-monitor.timer
 
 [Service]
 Type=oneshot

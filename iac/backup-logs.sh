@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Encrypted age backup of VPS Claude transcripts (~/.claude/projects, history.jsonl, owner-words)
-# and Architect state (~/.architect/state).
+# Encrypted age backup of VPS Claude transcripts (~/.claude/projects, history.jsonl).
 set -euo pipefail
 umask 077
 
@@ -46,13 +45,13 @@ OUT_FILE="$BACKUP_ROOT/vps-transcripts-${STAMP}.tar.gz.age"
 TMP_OUT="${OUT_FILE}.tmp"
 trap 'rm -f "$TMP_OUT"' EXIT
 
-echo "Backing up transcripts and Architect state from ${VPS_HOST} -> ${OUT_FILE}..."
+echo "Backing up transcripts from ${VPS_HOST} -> ${OUT_FILE}..."
 ssh -o BatchMode=yes "$VPS_HOST" '
   set -euo pipefail
   cd /home/claude
   mkdir -p .claude/projects
   paths=()
-  for p in .claude/projects .claude/history.jsonl .claude/owner-words .architect/state .frontier/projects.json; do
+  for p in .claude/projects .claude/history.jsonl; do
     [[ -e "$p" ]] && paths+=("$p")
   done
   tar -czf - "${paths[@]}"

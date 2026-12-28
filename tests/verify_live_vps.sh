@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end live verification, latency benchmarks, server QA, and chaos checks for Frontier.
-# Reads target parameters from ~/.frontier/target.env and synced projects from ~/.frontier/projects.json.
+# Reads target parameters from ~/.frontier/target.env.
 set -euo pipefail
 
 export PATH="$HOME/.frontier/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -24,11 +24,10 @@ ssh frontier-vps '
   (echo x >> /home/claude/.claude/settings.json) 2>/dev/null || denied=$((denied+1))
   (rm -f /home/claude/.claude/settings.json) 2>/dev/null || denied=$((denied+1))
   (echo x >> /etc/claude-code/managed-settings.json) 2>/dev/null || denied=$((denied+1))
-  (ls /etc/architect-secrets/private) 2>/dev/null || denied=$((denied+1))
   (sudo -n id) 2>/dev/null || denied=$((denied+1))
   (curl -4 -fsS --max-time 2 http://169.254.169.254/latest/meta-data/) 2>/dev/null || denied=$((denied+1))
-  echo "PRIVILEGE_AND_METADATA_DENIALS=${denied}/8"
-  [[ "$denied" -eq 8 ]]
+  echo "PRIVILEGE_AND_METADATA_DENIALS=${denied}/7"
+  [[ "$denied" -eq 7 ]]
 '
 
 echo "--- Artificial fail-closed test (forbidden env & wrapper bypass flags -> exit 77) ---"
@@ -59,11 +58,10 @@ fi
 df -h / | tail -n 1
 
 echo "================================================================="
-echo "2. LATENCY BENCHMARKS (WARM, COLD, MUTAGEN) & MOSH UDP CHECK"
+echo "2. LATENCY BENCHMARKS (WARM, COLD) & MOSH UDP CHECK"
 echo "================================================================="
 python3 - <<'PY'
-import json, subprocess, time
-from pathlib import Path
+import subprocess, time
 
 warm = []
 for _ in range(3):
@@ -75,26 +73,6 @@ print(f"WARM_ENTRY_MS: min={min(warm):.1f} avg={sum(warm)/len(warm):.1f} max={ma
 t0 = time.perf_counter()
 subprocess.run(["ssh", "-o", "ControlPath=none", "-o", "ControlMaster=no", "-o", "BatchMode=yes", "frontier-vps", "true"], check=True)
 print(f"COLD_ENTRY_MS: {(time.perf_counter()-t0)*1000:.1f}")
-
-pf = Path.home() / ".frontier" / "projects.json"
-if pf.is_file():
-    projs = json.loads(pf.read_text(encoding="utf-8")).get("projects") or []
-    if projs:
-        p0 = projs[0]
-        local_dir = Path(p0["local"])
-        remote_dir = p0["remote"].rstrip("/")
-        mut_name = p0.get("mutagen", f"frontier-{p0['name']}")
-        probe = local_dir / ".mutagen-probe.txt"
-        token = f"probe-{time.time_ns()}"
-        t0 = time.perf_counter()
-        probe.write_text(token, encoding="utf-8")
-        subprocess.run(["mutagen", "sync", "flush", mut_name], check=True, stdout=subprocess.DEVNULL)
-        sync_ms = (time.perf_counter() - t0) * 1000
-        remote = subprocess.check_output(["ssh", "-o", "BatchMode=yes", "frontier-vps", f"cat '{remote_dir}/.mutagen-probe.txt'"], text=True).strip()
-        assert remote == token, f"Mutagen mismatch: {remote} != {token}"
-        probe.unlink(missing_ok=True)
-        subprocess.run(["mutagen", "sync", "flush", mut_name], check=True, stdout=subprocess.DEVNULL)
-        print(f"MUTAGEN_SYNC_FLUSH_MS: {sync_ms:.1f} (project={p0['name']}, verified byte-exact)")
 PY
 
 echo "--- Mosh UDP 60000-60050 handshake check ---"
@@ -216,7 +194,7 @@ finally:
 PY
 
 echo "================================================================="
-echo "5. SERVER RENDERING, WHISPER OFFLINE, BRIDGE & LIVE HOOKS"
+echo "5. SERVER RENDERING, BRIDGE & LIVE HOOKS"
 echo "================================================================="
 ssh frontier-vps 'bash -s' <<'REMOTE_QA'
   set -euo pipefail
@@ -249,12 +227,6 @@ EOF
   cc-visual-inspect diff /tmp/qa-live/e2e-out/chromium-1440x900-full.png /tmp/qa-live/e2e-out/chromium-1440x900-full.png /tmp/qa-live/diff-out
 
   echo "VPS_TOOLS: duckdb=$(duckdb --version | head -n1) | qsv=$(qsv --version | head -n1) | yq=$(yq --version 2>/dev/null | head -n1 || echo missing) | hurl=$(hurl --version 2>/dev/null | head -n1 || echo missing) | odiff=$(command -v odiff || echo missing) | markitdown=$(command -v markitdown || echo missing)"
-
-  ffmpeg -y -f lavfi -i anullsrc=r=16000:cl=mono -t 1 /tmp/qa-live/silence.wav >/dev/null 2>&1
-  T0=$(date +%s%3N)
-  HF_HUB_OFFLINE=1 cc-whisper /tmp/qa-live/silence.wav en >/dev/null
-  T1=$(date +%s%3N)
-  echo "WHISPER_OFFLINE_RUN_OK ms=$((T1 - T0))"
 
   python3 - <<'PY'
 import json, os, socket
@@ -291,13 +263,7 @@ PY
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert "frontier push" in d["hookSpecificOutput"]["additionalContext"]' "$G_OUT"
   echo "HOOK_PROMPT_GUARD_OK"
 
-  if [[ -f /opt/frontier/owner-mechanisms/hooks/session_memory.py ]]; then
-    S_OUT=$(printf '{"hook_event_name":"SessionStart","source":"compact","cwd":"/home/claude","session_id":"qa-live-1"}' | python3 -I /opt/frontier/owner-mechanisms/hooks/session_memory.py)
-    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["hookSpecificOutput"]["additionalContext"]' "$S_OUT"
-    echo "HOOK_SESSION_START_OK"
-  fi
-
-  P1_OUT=$(printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"nft flush ruleset"},"cwd":"/home/claude","session_id":"qa-live-1"}' | /usr/local/bin/bun /opt/frontier/architect-linux/src/hook.ts)
+  P1_OUT=$(printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"nft flush ruleset"},"cwd":"/home/claude","session_id":"qa-live-1"}' | python3 -I /usr/local/bin/cc-tool-guard.py)
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["hookSpecificOutput"]["permissionDecision"] == "deny", d' "$P1_OUT"
   echo "HOOK_PRETOOL_DENY_OK (${#P1_OUT} bytes)"
 

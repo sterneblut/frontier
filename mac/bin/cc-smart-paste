@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Terminal-agnostic smart paste into the active attached remote VPS tmux pane (`frontier paste`).
+# Terminal-agnostic smart paste into the active attached remote VPS tmux pane (`cc-smart-paste`).
 # Works across Terminal.app, Ghostty, iTerm2, VS Code, Cursor, and WezTerm on macOS and Linux:
 #   - Finder / file manager file URLs -> maps synced path or uploads to /home/claude/.frontier/inbox/ and pastes into tmux
 #   - Clipboard image / screenshot    -> pushes PNG to VPS DISPLAY=:99 xclip and triggers Ctrl+V in tmux
@@ -21,7 +21,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: frontier paste [--session <tmux_session>]"
+      echo "Usage: cc-smart-paste [--session <tmux_session>]"
       exit 0
       ;;
     *)

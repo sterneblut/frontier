@@ -131,7 +131,7 @@ def main() -> int:
         notes.append(
             f"Note: local path(s) [{shown}] do not exist on this Linux VPS "
             "(outside synced project folders). Ask the user to drop the file onto Frontier in the menu bar, "
-            "press Cmd+V / Ctrl+V, run `frontier paste`, or run `frontier push \"<path>\"`."
+            "press Cmd+V / Ctrl+V, or run `frontier push \"<path>\"`."
         )
 
     print(

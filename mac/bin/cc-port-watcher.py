@@ -5,11 +5,10 @@ Runs one lightweight SSH probe every 2 seconds over the warm ControlMaster to:
   1) discover real user TCP dev servers listening on IPv4 (127.0.0.1/0.0.0.0) or dual-stack IPv6
      under `claude` on the VPS, attributing each listening socket inode via `/proc/<pid>/fd/*`
      so internal Claude Code sockets (OAuth callback `:39321`, `--ide` lockfile servers,
-     `cua-driver`, VS Code/Cursor server, Chromium CDP, `sshd`, `mutagen-agent`) are NEVER
+     `cua-driver`, VS Code/Cursor server, Chromium CDP, `sshd`) are NEVER
      mirrored onto the client or exposed to LAN QR previews;
   2) collect root-verified `/run/cc-hygiene/preflight.ok` state, rich `tmux` session metadata
-     (name, attached state, cwd, active command), Architect/tg-proxy systemd states, VPS disk/load,
-     Mutagen status/conflicts (without ever auto-spawning a Mutagen daemon), CUA bridge state, and RTT;
+     (name, attached state, cwd, active command), VPS disk/load, CUA bridge state, and RTT;
   3) atomically write `~/.frontier/runtime-status.json` (`0600`) so `Frontier.app` and
      `frontier status` open immediately without spawning SSH on every click.
 """
@@ -350,20 +349,6 @@ try:
 except Exception:
     pass
 
-arch_state, tg_state = "unknown", "unknown"
-try:
-    ru = subprocess.run(
-        ["systemctl", "is-active", "sapfir-architect.service", "sapfir-tg-proxy.service"],
-        capture_output=True, text=True, timeout=2,
-    )
-    ulines = [ln.strip() for ln in ru.stdout.splitlines() if ln.strip()]
-    if len(ulines) >= 1:
-        arch_state = ulines[0]
-    if len(ulines) >= 2:
-        tg_state = ulines[1]
-except Exception:
-    pass
-
 usage = shutil.disk_usage("/")
 load1 = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
 
@@ -401,8 +386,6 @@ print(json.dumps({
     "tmuxClientsCount": tmux_clients,
     "claudeProcesses": claude_procs,
     "claudeLoggedIn": claude_logged_in,
-    "architectState": arch_state,
-    "tgProxyState": tg_state,
     "diskFreeGb": round(usage.free / (1024 ** 3), 1),
     "load1": round(load1, 2),
 }))
@@ -746,46 +729,6 @@ def run_remote_probe() -> tuple[bool, int | None, dict]:
         return False, None, {}
 
 
-def parse_mutagen_status(output: str) -> str:
-    statuses: list[str] = []
-    conflicts = 0
-    in_frontier = False
-    for line in output.splitlines():
-        s = line.strip()
-        if s.startswith("---"):
-            in_frontier = False
-        elif s.startswith("Name:"):
-            in_frontier = s.split(":", 1)[1].strip().startswith("frontier-")
-        elif in_frontier and s.startswith("Status:"):
-            statuses.append(s.split(":", 1)[1].strip())
-        elif in_frontier and s.startswith("Conflicts:"):
-            conflicts += 1
-    if not statuses:
-        return "Stopped"
-    if len(statuses) == 1:
-        base = statuses[0]
-    else:
-        degraded = [st for st in statuses if not st.lower().startswith("watching")]
-        if degraded:
-            base = f"{len(statuses)} projects ({degraded[0]})"
-        else:
-            base = f"{len(statuses)} synced ({statuses[0]})"
-    if conflicts > 0:
-        return f"{base} [CONFLICT]"
-    return base
-
-
-def local_mutagen_status() -> str:
-    mut_dir = Path(os.environ.get("MUTAGEN_DATA_DIRECTORY") or (Path.home() / ".mutagen"))
-    if not (mut_dir / "daemon" / "daemon.sock").exists():
-        return "Stopped"
-    try:
-        r = subprocess.run(["mutagen", "sync", "list"], capture_output=True, text=True, timeout=3)
-        return parse_mutagen_status(r.stdout)
-    except Exception:
-        return "Stopped"
-
-
 def parse_tmux_panes_output(raw: str, has_claude_fn) -> tuple[list[str], list[dict]]:
     """Aggregate `tmux list-panes -a` lines into per-session summaries preserving multi-pane hasClaude."""
     by_sess: dict[str, dict] = {}
@@ -943,65 +886,6 @@ def local_cua_state(target_env: dict[str, str]) -> tuple[bool, bool, bool]:
     return installed, enabled, sock_live
 
 
-def local_quarantine_active(home_dir: Path | None = None, platform_name: str | None = None) -> bool:
-    """Direct-probe known browser NativeMessagingHosts and URL handler without walking TCC roots."""
-    base = home_dir or Path.home()
-    plat = platform_name or sys.platform
-    manifest_names = (
-        "com.anthropic.claude_browser_extension.json",
-        "com.anthropic.claude_code_browser_extension.json",
-    )
-    if plat == "darwin":
-        known_dirs = [
-            base / "Library/Application Support/Google/Chrome/NativeMessagingHosts",
-            base / "Library/Application Support/Google/Chrome Canary/NativeMessagingHosts",
-            base / "Library/Application Support/Google/Chrome Beta/NativeMessagingHosts",
-            base / "Library/Application Support/Google/Chrome Dev/NativeMessagingHosts",
-            base / "Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts",
-            base / "Library/Application Support/Chromium/NativeMessagingHosts",
-            base / "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-            base / "Library/Application Support/Arc/User Data/NativeMessagingHosts",
-            base / "Library/Application Support/Microsoft Edge/NativeMessagingHosts",
-            base / "Library/Application Support/Vivaldi/NativeMessagingHosts",
-            base / "Library/Application Support/com.operasoftware.Opera/NativeMessagingHosts",
-            base / "Library/Application Support/Yandex/YandexBrowser/NativeMessagingHosts",
-            base / "Library/Application Support/Mozilla/NativeMessagingHosts",
-        ]
-        try:
-            if (base / "Applications" / "Claude Code URL Handler.app").exists():
-                return False
-        except OSError:
-            pass
-    else:
-        known_dirs = [
-            base / ".config/google-chrome/NativeMessagingHosts",
-            base / ".config/google-chrome-beta/NativeMessagingHosts",
-            base / ".config/google-chrome-unstable/NativeMessagingHosts",
-            base / ".config/chromium/NativeMessagingHosts",
-            base / ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-            base / ".config/microsoft-edge/NativeMessagingHosts",
-            base / ".config/vivaldi/NativeMessagingHosts",
-            base / ".config/opera/NativeMessagingHosts",
-            base / ".mozilla/native-messaging-hosts",
-        ]
-
-    for kd in known_dirs:
-        for fn in manifest_names:
-            try:
-                if (kd / fn).is_file():
-                    return False
-            except OSError:
-                pass
-        try:
-            if kd.is_dir():
-                for entry in os.listdir(kd):
-                    if entry.startswith("com.anthropic.claude") and entry.endswith(".json"):
-                        return False
-        except OSError:
-            pass
-    return True
-
-
 def atomic_write_json(path: Path, obj: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -1071,8 +955,6 @@ def main() -> None:
     forwarded: set[int] = load_initial_forwarded()
     once = "--once" in sys.argv
     local_tick = 0
-    mut_status = "Checking..."
-    q_active = False
     claude_app_running = False
     claude_ext_running = False
     claude_local_running = False
@@ -1178,10 +1060,8 @@ def main() -> None:
                 pass
 
         if once or local_tick % 5 == 0:
-            mut_status = local_mutagen_status()
             claude_app_running, claude_ext_running = local_claude_channels()
             claude_local_running = claude_app_running
-            q_active = local_quarantine_active()
             cua_installed, cua_enabled, cua_live = local_cua_state(tenv)
             if online and target_ip:
                 ping_ms = measure_network_rtt_ms(target_ip)
@@ -1246,8 +1126,6 @@ def main() -> None:
                 "targetLoc": target_loc,
                 "hygieneOk": hyg_ok,
                 "hygieneSummary": hyg_summary,
-                "mutagenStatus": mut_status,
-                "quarantineActive": q_active,
                 "localClaudeRunning": claude_local_running,
                 "localClaudeAppRunning": claude_app_running,
                 "localBrowserExtRunning": claude_ext_running,
@@ -1262,8 +1140,6 @@ def main() -> None:
                 "tmuxSessions": tmux_sessions,
                 "tmuxSessionDetails": tmux_details,
                 "tmuxClientsCount": int(data.get("tmuxClientsCount", 0)) if online else 0,
-                "architectState": data.get("architectState", "unknown") if online else "offline",
-                "tgProxyState": data.get("tgProxyState", "unknown") if online else "offline",
                 "diskFreeGb": data.get("diskFreeGb") if online else None,
                 "load1": data.get("load1") if online else None,
                 "updatedAt": time.strftime("%H:%M:%S"),

@@ -147,32 +147,13 @@ check_env_vars() {
     GCONV_PATH
     RES_OPTIONS
     LD_AUDIT
-    ARCH_HOOK_FORCE_URL
-    ARCH_HOOK_PORT
-    ARCH_HOOK_URL
-    ARCH_FORCE_PRESENCE
-    ARCH_LOGS_DIR
     CC_PROMPT_GUARD_NO_HYGIENE
     CC_PROMPT_GUARD_NO_BRIDGE
+    CC_TOOL_GUARD_NO_HYGIENE
   )
   if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" && "$(id -u)" != "0" ]]; then
     if [[ "${HOME:-}" != "/home/claude" ]]; then
       add_fail "HOME override mismatch: HOME=${HOME:-UNSET} expected=/home/claude"
-    fi
-    if [[ -n "${ARCH_STATE_DIR:-}" ]]; then
-      add_fail "forbidden env var set: ARCH_STATE_DIR"
-    fi
-    if [[ -n "${ARCH_CONFIG:-}" && "${ARCH_CONFIG}" != "/etc/architect-secrets/config.local.json" ]]; then
-      add_fail "tampered env var set: ARCH_CONFIG=${ARCH_CONFIG}"
-    fi
-    if [[ -n "${ARCH_DATA:-}" && "${ARCH_DATA}" != "/home/claude/.architect" ]]; then
-      add_fail "tampered env var set: ARCH_DATA=${ARCH_DATA}"
-    fi
-    if [[ -n "${ARCH_TG_API:-}" && "${ARCH_TG_API}" != "http://127.0.0.1:47301" ]]; then
-      add_fail "tampered env var set: ARCH_TG_API=${ARCH_TG_API}"
-    fi
-    if [[ -n "${ARCH_SECRETS_DIR:-}" && "${ARCH_SECRETS_DIR}" != "/etc/architect-secrets" ]]; then
-      add_fail "tampered env var set: ARCH_SECRETS_DIR=${ARCH_SECRETS_DIR}"
     fi
   fi
   for v in "${bad_vars[@]}"; do
@@ -408,15 +389,8 @@ FORBIDDEN_ENV = {
     "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_RESOURCE",
     "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY",
     "TZDIR", "HOSTALIASES", "LOCPATH", "NLSPATH", "GCONV_PATH", "RES_OPTIONS",
-    "LD_AUDIT", "ARCH_HOOK_FORCE_URL",
-    "ARCH_HOOK_PORT", "ARCH_HOOK_URL", "ARCH_FORCE_PRESENCE", "ARCH_LOGS_DIR",
-    "ARCH_STATE_DIR", "CC_PROMPT_GUARD_NO_HYGIENE", "CC_PROMPT_GUARD_NO_BRIDGE",
-}
-PINNED_ARCH_ENV = {
-    "ARCH_CONFIG": "/etc/architect-secrets/config.local.json",
-    "ARCH_DATA": "/home/claude/.architect",
-    "ARCH_TG_API": "http://127.0.0.1:47301",
-    "ARCH_SECRETS_DIR": "/etc/architect-secrets",
+    "LD_AUDIT",
+    "CC_PROMPT_GUARD_NO_HYGIENE", "CC_PROMPT_GUARD_NO_BRIDGE", "CC_TOOL_GUARD_NO_HYGIENE",
 }
 
 def scan_file(path: Path, label: str) -> list[str]:
@@ -437,8 +411,6 @@ def scan_file(path: Path, label: str) -> list[str]:
             sv = str(v or "").strip()
             if k in FORBIDDEN_ENV and sv:
                 found.append(f"{label}:env.{k}")
-            if k in PINNED_ARCH_ENV and sv and sv != PINNED_ARCH_ENV[k]:
-                found.append(f"{label}:env.{k}={sv}!={PINNED_ARCH_ENV[k]}")
             if isinstance(v, str) and v.startswith("ocx-"):
                 found.append(f"{label}:env.{k}={v}")
             if k == "DISABLE_TELEMETRY" and sv.lower() in ("0", "false", "no", "off"):
@@ -560,7 +532,7 @@ if str(env.get("DISABLE_TELEMETRY") or "") != "1":
 if str(env.get("DISABLE_AUTOUPDATER") or "") != "1":
     errs.append("missing DISABLE_AUTOUPDATER=1")
 hooks = d.get("hooks") or {}
-for ev in ("PreToolUse", "UserPromptSubmit", "PermissionRequest", "Stop"):
+for ev in ("PreToolUse", "UserPromptSubmit"):
     groups = hooks.get(ev)
     if not isinstance(groups, list) or not groups:
         errs.append(f"missing required hook {ev}")
@@ -579,19 +551,6 @@ PY
 )
       if [[ -n "$bad_managed" ]]; then
         add_fail "managed-settings.json policy invalid ($bad_managed)"
-      fi
-    fi
-  fi
-
-  if [[ "$SELF_PATH" == "/usr/local/bin/cc-hygiene" ]]; then
-    local acfg="/etc/architect-secrets/config.local.json"
-    if [[ -L "$acfg" ]]; then
-      add_fail "symlink detected at $acfg"
-    elif [[ -f "$acfg" ]]; then
-      local ac_uid
-      ac_uid=$(stat -c %u "$acfg" 2>/dev/null || echo 9999)
-      if [[ "$ac_uid" != "0" ]]; then
-        add_fail "architect config $acfg is not owned by root (uid=$ac_uid)"
       fi
     fi
   fi

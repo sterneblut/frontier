@@ -51,13 +51,11 @@ if [[ "$SELF_PATH" == "/usr/local/bin/claude" ]]; then
   HYGIENE_BIN="/usr/local/bin/cc-hygiene"
   REAL_BIN="/usr/local/lib/frontier/claude-real"
   MANAGED_SETTINGS_PATH="/etc/claude-code/managed-settings.json"
-  ALLOWED_WORKER_SETTINGS="/etc/claude-code/worker-settings.json"
   PATH="/usr/local/bin:/usr/bin:/bin" "$HYGIENE_BIN" preflight
 else
   HYGIENE_BIN="${CLAUDE_WRAPPER_HYGIENE_BIN:-/usr/local/bin/cc-hygiene}"
   REAL_BIN="${CLAUDE_WRAPPER_REAL_BIN:-/usr/local/lib/frontier/claude-real}"
   MANAGED_SETTINGS_PATH="${CLAUDE_WRAPPER_MANAGED_SETTINGS:-/etc/claude-code/managed-settings.json}"
-  ALLOWED_WORKER_SETTINGS="${CLAUDE_WRAPPER_ALLOWED_WORKER_SETTINGS:-/etc/claude-code/worker-settings.json}"
   "$HYGIENE_BIN" preflight
 fi
 
@@ -83,47 +81,6 @@ if [[ $# -ge 1 && "${1:-}" == /* && -f "$1" && -x "$1" ]]; then
   fi
 fi
 
-validate_worker_settings_path() {
-  local cand="$1"
-  [[ -n "$cand" && "$cand" == /* && ! -L "$cand" && -f "$cand" ]] || return 1
-  local cand_real allow_real
-  cand_real="$("$REALPATH_BIN" "$cand" 2>/dev/null || true)"
-  allow_real="$("$REALPATH_BIN" "$ALLOWED_WORKER_SETTINGS" 2>/dev/null || echo "$ALLOWED_WORKER_SETTINGS")"
-  [[ -n "$cand_real" && "$cand_real" == "$allow_real" ]] || return 1
-  local py_bin="python3"
-  [[ -x /usr/bin/python3 ]] && py_bin="/usr/bin/python3"
-  "$py_bin" -I - "$cand_real" <<'PY' 2>/dev/null
-import json, sys
-p = sys.argv[1]
-try:
-    d = json.load(open(p, encoding="utf-8"))
-except Exception:
-    sys.exit(1)
-if not isinstance(d, dict) or set(d.keys()) != {"hooks"}:
-    sys.exit(1)
-hooks = d.get("hooks")
-if not isinstance(hooks, dict) or not hooks or not set(hooks.keys()).issubset({"Notification"}):
-    sys.exit(1)
-ALLOWED_CMDS = {
-    "/usr/local/bin/bun /opt/frontier/architect-linux/src/hook.ts",
-    "'/usr/local/bin/bun' '/opt/frontier/architect-linux/src/hook.ts'",
-}
-for entries in hooks.values():
-    if not isinstance(entries, list) or not entries:
-        sys.exit(1)
-    for group in entries:
-        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list) or not group["hooks"]:
-            sys.exit(1)
-        for h in group["hooks"]:
-            if not isinstance(h, dict) or h.get("type") != "command":
-                sys.exit(1)
-            cmd = str(h.get("command") or "").strip()
-            if cmd not in ALLOWED_CMDS:
-                sys.exit(1)
-sys.exit(0)
-PY
-}
-
 managed_settings_intact() {
   [[ -f "$MANAGED_SETTINGS_PATH" && ! -L "$MANAGED_SETTINGS_PATH" ]] || return 1
   if (( PROD_MODE == 1 )); then
@@ -134,8 +91,7 @@ managed_settings_intact() {
   return 0
 }
 
-# Block CLI flags that bypass root-locked managed policy/hooks while allowing Architect SDK
-# (`--setting-sources` when root-owned managed-settings.json is intact) and validated worker-settings.json.
+# Block CLI flags that bypass root-locked managed policy/hooks
 ARGS=("$@")
 i=0
 while (( i < ${#ARGS[@]} )); do
@@ -153,22 +109,9 @@ while (( i < ${#ARGS[@]} )); do
       fi
       [[ "$_arg" == "--setting-sources" ]] && i=$((i + 1))
       ;;
-    --settings=*)
-      _val="${_arg#--settings=}"
-      if ! managed_settings_intact || ! validate_worker_settings_path "$_val"; then
-        echo "CC-HYGIENE FAIL-CLOSED: custom --settings overrides are blocked on Frontier VPS (use 'frontier settings' instead)." >&2
-        exit 77
-      fi
-      ;;
-    --settings)
-      _next_idx=$((i + 1))
-      _val=""
-      (( _next_idx < ${#ARGS[@]} )) && _val="${ARGS[$_next_idx]}"
-      if ! managed_settings_intact || ! validate_worker_settings_path "$_val"; then
-        echo "CC-HYGIENE FAIL-CLOSED: custom --settings overrides are blocked on Frontier VPS (use 'frontier settings' instead)." >&2
-        exit 77
-      fi
-      i=$((i + 1))
+    --settings|--settings=*)
+      echo "CC-HYGIENE FAIL-CLOSED: custom --settings overrides are blocked on Frontier VPS." >&2
+      exit 77
       ;;
   esac
   i=$((i + 1))

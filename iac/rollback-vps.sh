@@ -69,12 +69,21 @@ ln -sfnT "$PREV_DIR" /opt/frontier/current
 if [[ -n "$CUR_DIR" && "$CUR_DIR" != "$PREV_DIR" && -d "$CUR_DIR" ]]; then
   ln -sfnT "$CUR_DIR" /opt/frontier/previous
 fi
-ln -sfnT /opt/frontier/current/vps-stack/owner-mechanisms /opt/frontier/owner-mechanisms
-ln -sfnT /opt/frontier/current/vps-stack/architect-linux /opt/frontier/architect-linux
-ln -sfn /opt/frontier/architect-linux/bin/arch /usr/local/bin/archi
+if [[ -d /opt/frontier/current/vps-stack/owner-mechanisms ]]; then
+  ln -sfnT /opt/frontier/current/vps-stack/owner-mechanisms /opt/frontier/owner-mechanisms
+else
+  rm -f /opt/frontier/owner-mechanisms
+fi
+if [[ -d /opt/frontier/current/vps-stack/architect-linux ]]; then
+  ln -sfnT /opt/frontier/current/vps-stack/architect-linux /opt/frontier/architect-linux
+  ln -sfn /opt/frontier/architect-linux/bin/arch /usr/local/bin/archi
+else
+  rm -f /opt/frontier/architect-linux /usr/local/bin/archi
+fi
 
 install -m 755 "$PREV_DIR/vps/bin/xdg-open" /usr/local/bin/xdg-open
 ln -sf /usr/local/bin/xdg-open /usr/local/bin/open
+ln -sf /usr/local/bin/xdg-open /usr/local/bin/to-mac
 if [[ -f "$PREV_DIR/vps/bin/code" ]]; then
   install -m 755 "$PREV_DIR/vps/bin/code" /usr/local/bin/code
   ln -sf /usr/local/bin/code /usr/local/bin/cursor
@@ -83,9 +92,13 @@ fi
 [[ -f "$PREV_DIR/vps/bin/pbpaste" ]] && install -m 755 "$PREV_DIR/vps/bin/pbpaste" /usr/local/bin/pbpaste
 [[ -f "$PREV_DIR/vps/bin/cc-notify" ]] && install -m 755 "$PREV_DIR/vps/bin/cc-notify" /usr/local/bin/cc-notify
 [[ -f "$PREV_DIR/vps/bin/cc-prompt-guard.py" ]] && install -m 755 "$PREV_DIR/vps/bin/cc-prompt-guard.py" /usr/local/bin/cc-prompt-guard.py
+if [[ -f "$PREV_DIR/vps/bin/cc-tool-guard.py" ]]; then
+  install -m 755 "$PREV_DIR/vps/bin/cc-tool-guard.py" /usr/local/bin/cc-tool-guard.py
+else
+  rm -f /usr/local/bin/cc-tool-guard.py
+fi
 install -m 755 "$PREV_DIR/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-inspect
 install -m 755 "$PREV_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
-install -m 755 "$PREV_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 if [[ -f "$PREV_DIR/vps/bin/cc-cua-mcp" ]]; then
   install -m 755 "$PREV_DIR/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
 else
@@ -239,7 +252,6 @@ if [[ -x /usr/local/libexec/cc-safe-write ]]; then
 fi
 
 install -m 755 "$PREV_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
-[[ -f "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$PREV_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
 [[ -f "$PREV_DIR/iac/configs/cc-safe-write.py" ]] && install -m 755 -o root -g root "$PREV_DIR/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
 
 CUR_TZ="UTC"
@@ -263,14 +275,6 @@ fi
 [[ -f "$PREV_DIR/iac/configs/cc-hygiene-monitor.timer" ]] && install -m 644 "$PREV_DIR/iac/configs/cc-hygiene-monitor.timer" /etc/systemd/system/cc-hygiene-monitor.timer
 [[ -f "$PREV_DIR/iac/configs/cc-hygiene-asn.service" ]] && install -m 644 "$PREV_DIR/iac/configs/cc-hygiene-asn.service" /etc/systemd/system/cc-hygiene-asn.service
 [[ -f "$PREV_DIR/iac/configs/cc-hygiene-asn.timer" ]] && install -m 644 "$PREV_DIR/iac/configs/cc-hygiene-asn.timer" /etc/systemd/system/cc-hygiene-asn.timer
-[[ -f "$PREV_DIR/iac/configs/sapfir-tg-proxy.service" ]] && install -m 644 "$PREV_DIR/iac/configs/sapfir-tg-proxy.service" /etc/systemd/system/sapfir-tg-proxy.service
-if [[ -f "$PREV_DIR/iac/configs/sapfir-architect.service" ]]; then
-  sed \
-    -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
-    -e "s|__VPS_LOCALE__|en_US.UTF-8|g" \
-    "$PREV_DIR/iac/configs/sapfir-architect.service" > /etc/systemd/system/sapfir-architect.service
-  chmod 644 /etc/systemd/system/sapfir-architect.service
-fi
 SSH_PORT_443=1
 if ss -H -tlnp 'sport = :443' 2>/dev/null | grep -vqE 'sshd|systemd'; then
   SSH_PORT_443=0
@@ -379,15 +383,9 @@ open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=Fals
 PY
   NEW_MANAGED_SHA=$(sha256sum "$STAGE_DIR/managed-settings.json" | awk '{print $1}')
   install -m 644 -o root -g root "$STAGE_DIR/managed-settings.json" /etc/claude-code/managed-settings.json
-  printf '{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"'\''/usr/local/bin/bun'\'' '\''/opt/frontier/architect-linux/src/hook.ts'\''","timeout":15}]}]}}\n' > "$STAGE_DIR/worker-settings.json"
-  install -m 644 -o root -g root "$STAGE_DIR/worker-settings.json" /etc/claude-code/worker-settings.json
+  rm -f /etc/claude-code/worker-settings.json
 else
   rm -f /etc/claude-code/managed-settings.json /etc/claude-code/worker-settings.json
-fi
-if [[ -f "$PREV_DIR/iac/configs/sapfir-architect.service" ]] && grep -q '/home/claude/.architect/config.local.json' "$PREV_DIR/iac/configs/sapfir-architect.service" 2>/dev/null; then
-  if [[ -f /etc/architect-secrets/config.local.json ]]; then
-    safe_write_claude /etc/architect-secrets/config.local.json ".architect/config.local.json" 640 root:claude 0
-  fi
 fi
 
 if [[ -r /etc/cc-hygiene/config.env ]]; then
@@ -423,8 +421,17 @@ try:
             if isinstance(old_env, dict) and old_env.get("CLAUDE_CODE_EFFORT_LEVEL") in ("low", "medium", "high", "max"):
                 preserved["effort"] = old_env["CLAUDE_CODE_EFFORT_LEVEL"]
             old_perms = old.get("permissions")
-            if isinstance(old_perms, dict) and old_perms.get("defaultMode") in ("plan", "auto"):
+            if isinstance(old_perms, dict) and old_perms.get("defaultMode") in ("acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"):
                 preserved["mode"] = old_perms["defaultMode"]
+            old_plugins = old.get("enabledPlugins")
+            if isinstance(old_plugins, dict):
+                clean_p = {str(k): bool(v) for k, v in old_plugins.items() if str(k) != "ponytail@ponytail"}
+                if clean_p:
+                    preserved["enabledPlugins"] = clean_p
+            if isinstance(old.get("skipAutoPermissionPrompt"), bool):
+                preserved["skipAutoPermissionPrompt"] = old["skipAutoPermissionPrompt"]
+            if isinstance(old.get("autoContinueAtUsageLimit"), bool):
+                preserved["autoContinueAtUsageLimit"] = old["autoContinueAtUsageLimit"]
 except Exception:
     pass
 
@@ -439,6 +446,12 @@ if "effort" in preserved:
     d.setdefault("env", {})["CLAUDE_CODE_EFFORT_LEVEL"] = preserved["effort"]
 if "mode" in preserved:
     d.setdefault("permissions", {})["defaultMode"] = preserved["mode"]
+if "enabledPlugins" in preserved:
+    d["enabledPlugins"] = preserved["enabledPlugins"]
+if "skipAutoPermissionPrompt" in preserved:
+    d["skipAutoPermissionPrompt"] = preserved["skipAutoPermissionPrompt"]
+if "autoContinueAtUsageLimit" in preserved:
+    d["autoContinueAtUsageLimit"] = preserved["autoContinueAtUsageLimit"]
 
 open(dst_p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY
@@ -477,13 +490,6 @@ except Exception:
     raise
 PY
   fi
-fi
-
-if systemctl is-active --quiet sapfir-tg-proxy.service; then
-  systemctl restart sapfir-tg-proxy.service
-fi
-if systemctl is-active --quiet sapfir-architect.service; then
-  systemctl restart sapfir-architect.service
 fi
 
 /usr/local/bin/cc-hygiene verify

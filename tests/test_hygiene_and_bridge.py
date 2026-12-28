@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Contract & fail-closed unit tests for cc-hygiene.sh, cc-mac-bridge.py, and cc-port-watcher.py."""
+from __future__ import annotations
+
 import base64
 import hashlib
 import importlib.machinery
@@ -202,27 +204,6 @@ class TestHygieneAndBridge(unittest.TestCase):
             self.assertEqual(v4, {3000})
             self.assertEqual(v6, {5173, 8080})
 
-            # Dynamic multi-browser quarantine check on macOS (Opera, Vivaldi, Brave) and Linux (~/.config, ~/.mozilla)
-            self.assertTrue(watcher.local_quarantine_active(home_dir=td_p, platform_name="darwin"))
-            opera_nmh = td_p / "Library/Application Support/com.operasoftware.Opera/NativeMessagingHosts"
-            opera_nmh.mkdir(parents=True)
-            (opera_nmh / "com.anthropic.claude_browser_extension.json").write_text("{}", encoding="utf-8")
-            self.assertFalse(watcher.local_quarantine_active(home_dir=td_p, platform_name="darwin"))
-
-            linux_home = td_p / "linux-home"
-            linux_home.mkdir()
-            self.assertTrue(watcher.local_quarantine_active(home_dir=linux_home, platform_name="linux"))
-            ff_nmh = linux_home / ".mozilla/native-messaging-hosts"
-            ff_nmh.mkdir(parents=True)
-            (ff_nmh / "com.anthropic.claude_code_browser_extension.json").write_text("{}", encoding="utf-8")
-            self.assertFalse(watcher.local_quarantine_active(home_dir=linux_home, platform_name="linux"))
-
-            # Mutagen conflict detection
-            mut_ok = "Name: frontier-code\nStatus: Watching for changes\n"
-            self.assertEqual(watcher.parse_mutagen_status(mut_ok), "Watching for changes")
-            mut_bad = "Name: frontier-code\nStatus: Watching for changes\nConflicts:\n  (alpha) README.md\n"
-            self.assertIn("[CONFLICT]", watcher.parse_mutagen_status(mut_bad))
-
     def test_cc_status_human_and_json_modes(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -236,12 +217,9 @@ class TestHygieneAndBridge(unittest.TestCase):
                 "targetLoc": "DE",
                 "hygieneOk": True,
                 "hygieneSummary": "OK (203.0.113.10 · DE · IPv6 OFF)",
-                "mutagenStatus": "Watching for changes",
-                "quarantineActive": True,
                 "mirroredPorts": [3000, 5173],
                 "vpsAgentsCount": 2,
                 "tmuxSessions": ["frontier", "api"],
-                "architectState": "active",
                 "diskFreeGb": 84.2,
                 "load1": 0.14,
                 "updatedAt": "12:00:00",
@@ -254,6 +232,8 @@ class TestHygieneAndBridge(unittest.TestCase):
             self.assertIn("203.0.113.10 (DE)", p_human.stdout)
             self.assertIn(":3000, :5173", p_human.stdout)
             self.assertIn("frontier, api", p_human.stdout)
+            self.assertNotIn("Architect", p_human.stdout)
+            self.assertNotIn("Sync", p_human.stdout)
 
             p_json = subprocess.run([str(REPO / "mac" / "bin" / "frontier-shell"), "--status", "--json"], env=env, text=True, capture_output=True)
             self.assertEqual(p_json.returncode, 0, p_json.stderr)
@@ -314,38 +294,29 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIn("corrupt or unreadable JSON", p2.stderr)
 
     def test_claude_settings_templates_parse_and_reference_existing_hooks(self):
-        # User settings templates hold user-tunable prefs without duplicating hooks managed by root
-        for name in ("claude-settings-vps.json", "claude-settings-owner.json"):
-            raw = (REPO / "iac" / "configs" / name).read_text(encoding="utf-8")
-            raw = raw.replace("__EXPECTED_TZ__", "UTC").replace("__CLAUDE_LANGUAGE__", "english")
-            data = json.loads(raw)
-            self.assertNotIn("hooks", data, f"{name} must not duplicate hooks from managed-settings")
-            self.assertEqual(data["env"]["TZ"], "UTC")
-            self.assertEqual(data["env"]["ARCH_CONFIG"], "/etc/architect-secrets/config.local.json")
+        # User settings template holds user-tunable prefs without duplicating hooks managed by root
+        raw_user = (REPO / "iac" / "configs" / "claude-settings-vps.json").read_text(encoding="utf-8")
+        raw_user = raw_user.replace("__EXPECTED_TZ__", "UTC").replace("__CLAUDE_LANGUAGE__", "english")
+        user_data = json.loads(raw_user)
+        self.assertNotIn("hooks", user_data, "claude-settings-vps.json must not duplicate hooks from managed-settings")
+        self.assertEqual(user_data["env"]["TZ"], "UTC")
+        self.assertNotIn("ARCH_CONFIG", user_data["env"])
 
-        # Root-owned managed-settings templates enforce all mandatory hooks and security env
-        for name in ("managed-settings-vps.json", "managed-settings-owner.json"):
-            raw = (REPO / "iac" / "configs" / name).read_text(encoding="utf-8")
-            raw = raw.replace("__EXPECTED_TZ__", "UTC")
-            data = json.loads(raw)
-            self.assertIn("hooks", data)
-            self.assertEqual(data["env"]["TZ"], "UTC")
-            self.assertEqual(data["env"]["DISABLE_TELEMETRY"], "1")
-            self.assertEqual(data["env"]["DISABLE_AUTOUPDATER"], "1")
-            self.assertEqual(data["env"]["ARCH_CONFIG"], "/etc/architect-secrets/config.local.json")
-            self.assertEqual(data["attribution"], {"commit": "", "pr": ""})
-            if name == "managed-settings-vps.json":
-                self.assertNotIn("SessionStart", data["hooks"])
-                self.assertIn("UserPromptSubmit", data["hooks"])
-                cmds = [h["command"] for grp in data["hooks"]["UserPromptSubmit"] for h in grp["hooks"]]
-                self.assertTrue(any("cc-prompt-guard.py" in c for c in cmds))
-                self.assertFalse(any("owner_prompt.py" in c for c in cmds))
-            else:
-                self.assertIn("SessionStart", data["hooks"])
-                self.assertIn("UserPromptSubmit", data["hooks"])
-                cmds = [h["command"] for grp in data["hooks"]["UserPromptSubmit"] for h in grp["hooks"]]
-                self.assertTrue(any("cc-prompt-guard.py" in c for c in cmds))
-                self.assertTrue(any("owner_prompt.py" in c for c in cmds))
+        # Root-owned managed-settings template enforces PreToolUse + UserPromptSubmit guards and security env
+        raw_mgr = (REPO / "iac" / "configs" / "managed-settings-vps.json").read_text(encoding="utf-8")
+        raw_mgr = raw_mgr.replace("__EXPECTED_TZ__", "UTC")
+        data = json.loads(raw_mgr)
+        self.assertIn("hooks", data)
+        self.assertEqual(data["env"]["TZ"], "UTC")
+        self.assertEqual(data["env"]["DISABLE_TELEMETRY"], "1")
+        self.assertEqual(data["env"]["DISABLE_AUTOUPDATER"], "1")
+        self.assertEqual(data["attribution"], {"commit": "", "pr": ""})
+        self.assertIn("PreToolUse", data["hooks"])
+        self.assertIn("UserPromptSubmit", data["hooks"])
+        pt_cmds = [h["command"] for grp in data["hooks"]["PreToolUse"] for h in grp["hooks"]]
+        up_cmds = [h["command"] for grp in data["hooks"]["UserPromptSubmit"] for h in grp["hooks"]]
+        self.assertTrue(any("cc-tool-guard.py" in c for c in pt_cmds))
+        self.assertTrue(any("cc-prompt-guard.py" in c for c in up_cmds))
 
     def test_bridge_set_clipboard_utf8_cap_and_no_pull(self):
         os.environ["CC_BRIDGE_DRY_RUN"] = "1"
@@ -670,64 +641,19 @@ EXPECTED_SETTINGS_SHA256=""
                 bridge.HOME = prev_home
                 bridge.PROJECTS_FILE = prev_pf
 
-    def test_quarantine_status_active_marker_matches_frontier_connect_gate(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_p = Path(td)
-            nmh = td_p / "Library/Application Support/Google/Chrome/NativeMessagingHosts" if os.uname().sysname == "Darwin" else td_p / ".config/google-chrome/NativeMessagingHosts"
-            nmh.mkdir(parents=True)
-            (nmh / "com.anthropic.claude_browser_extension.json").write_text("{}", encoding="utf-8")
-            env = {**os.environ, "HOME": str(td_p)}
-            p = subprocess.run(["bash", str(REPO / "mac" / "bin" / "cc-mac-quarantine.sh"), "status"], env=env, text=True, capture_output=True)
-            self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertIn("[ACTIVE]", p.stdout)
-            frontier_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
-            self.assertNotIn("Локальные расширения Claude в браузерах", frontier_src)
-            self.assertIn('runtime-status.json', frontier_src)
-
-    def test_port_watcher_multi_project_degraded_mutagen_and_url_handler(self):
-        # Real Mutagen output places Name: BEFORE Identifier:, separated by ---
-        mut_mixed = (
-            "--------------------------------------------------------------------------------\n"
-            "Name: frontier-app1\n"
-            "Identifier: sync_frontier_1\n"
-            "Status: Watching for changes\n"
-            "--------------------------------------------------------------------------------\n"
-            "Name: unrelated-sync\n"
-            "Identifier: sync_other\n"
-            "Status: Halted on root error\n"
-            "Conflicts:\n"
-            "  (alpha) foo.txt\n"
-        )
-        self.assertEqual(watcher.parse_mutagen_status(mut_mixed), "Watching for changes")
-
-        # Degraded 2nd frontier project must surface rather than hiding behind 1st project's Watching
-        mut_degraded = (
-            "Name: frontier-app1\n"
-            "Status: Watching for changes\n"
-            "---\n"
-            "Name: frontier-app2\n"
-            "Status: Disconnected\n"
-        )
-        self.assertEqual(watcher.parse_mutagen_status(mut_degraded), "2 projects (Disconnected)")
-
-        # macOS URL handler must mark quarantine as inactive
-        with tempfile.TemporaryDirectory() as td:
-            td_p = Path(td)
-            self.assertTrue(watcher.local_quarantine_active(home_dir=td_p, platform_name="darwin"))
-            (td_p / "Applications" / "Claude Code URL Handler.app").mkdir(parents=True)
-            self.assertFalse(watcher.local_quarantine_active(home_dir=td_p, platform_name="darwin"))
-
     def test_claude_plugin_manifests_and_shell_completions(self):
         plugin = json.loads((REPO / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin["name"], "frontier")
         self.assertEqual(plugin["version"], "0.1.0")
         self.assertIn("api.anthropic.com", (plugin.get("network") or {}).get("hosts", []))
+        self.assertNotIn("api.telegram.org", (plugin.get("network") or {}).get("hosts", []))
         market = json.loads((REPO / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
         self.assertEqual(market["plugins"][0]["name"], "frontier")
         self.assertEqual(market["plugins"][0]["version"], "0.1.0")
         self.assertTrue((REPO / "skills" / "connect" / "SKILL.md").is_file())
         self.assertTrue((REPO / "skills" / "off" / "SKILL.md").is_file())
 
+        import re as _re
         for sh_kind, marker in (("zsh", "#compdef frontier"), ("bash", "complete -F _frontier_completions frontier")):
             p = subprocess.run(
                 ["bash", str(REPO / "bin" / "frontier"), "completion", sh_kind],
@@ -736,11 +662,13 @@ EXPECTED_SETTINGS_SHA256=""
             )
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn(marker, p.stdout)
-            self.assertIn("connect", p.stdout)
-            self.assertIn("quarantine", p.stdout)
-            self.assertIn("settings", p.stdout)
-            self.assertIn("telegram", p.stdout)
-            self.assertIn("wrap", p.stdout)
+            for kept in ("connect", "push", "pull", "update", "rollback", "upgrade-claude", "cua", "wrap"):
+                self.assertIn(kept, p.stdout)
+            for removed in ("sync", "quarantine", "settings", "telegram", "dictate", "paste"):
+                if sh_kind == "zsh":
+                    self.assertNotIn(f"'{removed}:", p.stdout)
+                else:
+                    self.assertIsNone(_re.search(rf"\b{_re.escape(removed)}\b", p.stdout), f"Unexpected {removed} in bash completion")
 
     def test_bridge_auth_browser_error_propagation_and_repo_templates(self):
         with tempfile.TemporaryDirectory() as td:
@@ -773,65 +701,6 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertNotIn("skipAutoPermissionPrompt", vps_cfg)
         self.assertNotIn("permissions", vps_cfg)
         self.assertEqual(vps_cfg.get("enabledPlugins"), {})
-        owner_cfg = json.loads((REPO / "iac" / "configs" / "claude-settings-owner.json").read_text(encoding="utf-8"))
-        self.assertTrue(owner_cfg.get("skipAutoPermissionPrompt"))
-        self.assertEqual((owner_cfg.get("permissions") or {}).get("defaultMode"), "auto")
-
-    def test_hygiene_alert_hides_token_from_curl_argv_and_dedups_only_after_success(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_p = Path(td)
-            fake_bin = td_p / "bin"
-            fake_bin.mkdir()
-            curl_log = td_p / "curl.log"
-            curl_rc_file = td_p / "curl.rc"
-            curl_rc_file.write_text("1", encoding="utf-8")
-            fake_curl = fake_bin / "curl"
-            fake_curl.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, os, sys\n"
-                "data = {'argv': sys.argv[1:], 'stdin': sys.stdin.read()}\n"
-                "open(os.environ['FAKE_CURL_LOG'], 'a', encoding='utf-8').write(json.dumps(data) + '\\n')\n"
-                "sys.exit(int(open(os.environ['FAKE_CURL_RC']).read().strip()))\n",
-                encoding="utf-8",
-            )
-            fake_curl.chmod(0o755)
-            tok = "123456789:TEST_SECRET_TOKEN_SHOULD_STAY_IN_STDIN_ONLY"
-            tok_f = td_p / "bot.token"
-            tok_f.write_text(tok + "\n", encoding="utf-8")
-            owner_f = td_p / "owner.json"
-            owner_f.write_text('{"id": 999888}\n', encoding="utf-8")
-            dedup_f = td_p / "dedup.state"
-
-            env = {
-                **os.environ,
-                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-                "CC_ALERT_TOKEN_FILE": str(tok_f),
-                "CC_ALERT_OWNER_FILE": str(owner_f),
-                "CC_ALERT_DEDUP_FILE": str(dedup_f),
-                "FAKE_CURL_LOG": str(curl_log),
-                "FAKE_CURL_RC": str(curl_rc_file),
-            }
-            alert_sh = str(REPO / "iac" / "configs" / "cc-hygiene-alert.sh")
-
-            # 1. Transient curl failure must NOT write dedup file or leak token in argv
-            p1 = subprocess.run(["bash", alert_sh, "IPv4 mismatch"], env=env, text=True, capture_output=True)
-            self.assertEqual(p1.returncode, 0, p1.stderr)
-            self.assertFalse(dedup_f.exists(), "Dedup state must not be recorded when curl fails")
-            calls = [json.loads(line) for line in curl_log.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(calls), 1)
-            self.assertNotIn(tok, " ".join(calls[0]["argv"]), "Bot token leaked into curl command line")
-            self.assertIn(tok, calls[0]["stdin"])
-
-            # 2. Successful curl writes dedup state (0600) and suppresses immediate duplicate
-            curl_rc_file.write_text("0", encoding="utf-8")
-            p2 = subprocess.run(["bash", alert_sh, "IPv4 mismatch"], env=env, text=True, capture_output=True)
-            self.assertEqual(p2.returncode, 0, p2.stderr)
-            self.assertTrue(dedup_f.is_file())
-            self.assertEqual(dedup_f.stat().st_mode & 0o777, 0o600)
-            p3 = subprocess.run(["bash", alert_sh, "IPv4 mismatch"], env=env, text=True, capture_output=True)
-            self.assertEqual(p3.returncode, 0, p3.stderr)
-            calls_after = [json.loads(line) for line in curl_log.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(calls_after), 2, "Duplicate alert within 30 min must be suppressed")
 
     def test_port_watcher_is_local_port_bound_ignores_disabled_ipv6_and_detects_bound_ipv4(self):
         import errno as _errno
@@ -941,54 +810,6 @@ EXPECTED_SETTINGS_SHA256=""
                     os.environ.pop("FRONTIER_LANG", None)
                 else:
                     os.environ["FRONTIER_LANG"] = prev_lang
-
-    def test_sync_add_keeps_git_excludes_locks_build_dirs_and_loads_frontierignore(self):
-        with tempfile.TemporaryDirectory() as td:
-            td_p = Path(td)
-            # bin/frontier prepends $HOME/.frontier/bin ahead of /opt/homebrew/bin
-            fake_bin = td_p / ".frontier" / "bin"
-            fake_bin.mkdir(parents=True)
-            mut_log = td_p / "mutagen.args"
-
-            fake_ssh = fake_bin / "ssh"
-            fake_ssh.write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
-            fake_ssh.chmod(0o755)
-            fake_mut = fake_bin / "mutagen"
-            fake_mut.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, os, sys\n"
-                "if len(sys.argv) >= 3 and sys.argv[1] == 'sync' and sys.argv[2] == 'create':\n"
-                "    open(os.environ['FAKE_MUT_LOG'], 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n",
-                encoding="utf-8",
-            )
-            fake_mut.chmod(0o755)
-
-            proj = td_p / "demo-repo"
-            proj.mkdir()
-            (proj / ".frontierignore").write_text("# comment\n  dist-custom  \n\n*.tmp\n", encoding="utf-8")
-
-            env = {
-                **os.environ,
-                "HOME": str(td_p),
-                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-                "FAKE_MUT_LOG": str(mut_log),
-            }
-            p = subprocess.run(
-                ["bash", str(REPO / "bin" / "frontier"), "sync", "add", str(proj)],
-                env=env,
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(p.returncode, 0, p.stderr)
-            args = json.loads(mut_log.read_text(encoding="utf-8"))
-            self.assertNotIn("--ignore=.git", args, "Must sync .git so git status/diff/worktree work on server")
-            self.assertIn("--symlink-mode=portable", args)
-            self.assertIn("--ignore=.git/index.lock", args)
-            self.assertIn("--ignore=.git/fsmonitor--daemon*", args)
-            self.assertIn("--ignore=target", args)
-            self.assertIn("--ignore=.next", args)
-            self.assertIn("--ignore=dist-custom", args)
-            self.assertIn("--ignore=*.tmp", args)
 
     def test_shell_integration_preserves_system_cc_and_pipes_claude_fail_closed(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1191,12 +1012,13 @@ EXPECTED_SETTINGS_SHA256=""
         )
         self.assertEqual(p_vp.returncode, 2)
 
-        p_set = subprocess.run(
-            ["bash", str(REPO / "bin" / "frontier"), "settings", "--mode", "bypassPermissions"],
-            text=True,
-            capture_output=True,
-        )
-        self.assertEqual(p_set.returncode, 2)
+        for removed_sub in ("sync", "telegram", "dictate", "quarantine", "settings", "paste"):
+            p_rm = subprocess.run(
+                ["bash", str(REPO / "bin" / "frontier"), removed_sub],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(p_rm.returncode, 2, f"Removed subcommand {removed_sub!r} must exit 2")
 
         p_ver = subprocess.run(
             ["bash", str(REPO / "bin" / "frontier"), "version"],
@@ -1254,34 +1076,8 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIn("# >>> frontier >>>", (td_p / ".bashrc").read_text(encoding="utf-8"))
             self.assertFalse((td_p / ".local" / "bin" / "cc").exists())
 
-    def test_zero_seam_autosync_multitab_tmux_and_ghostty_terminfo(self):
+    def test_zero_seam_multitab_tmux_and_ghostty_terminfo(self):
         fshell = str(REPO / "mac" / "bin" / "frontier-shell")
-        with tempfile.TemporaryDirectory() as td:
-            td_p = Path(td).resolve()
-            (td_p / "Desktop" / "my-app").mkdir(parents=True)
-            (td_p / "Desktop" / "my-app" / "package.json").write_text("{}\n", encoding="utf-8")
-            (td_p / "Desktop" / "random-notes").mkdir(parents=True)
-            (td_p / "Downloads").mkdir()
-            (td_p / "Library" / "Caches").mkdir(parents=True)
-            (td_p / ".ssh" / "keys").mkdir(parents=True)
-            (td_p / "random-repo").mkdir()
-            (td_p / "random-repo" / ".git").mkdir()
-            (td_p / "random-empty").mkdir()
-
-            env = {**os.environ, "HOME": str(td_p)}
-            for allowed in (td_p / "Desktop" / "my-app", td_p / "Desktop" / "random-notes", td_p / "random-repo"):
-                p = subprocess.run([fshell, "--check-autosync", str(allowed)], env=env, capture_output=True)
-                self.assertEqual(p.returncode, 0, f"Should auto-sync {allowed}")
-            for refused in (
-                td_p,
-                td_p / "Desktop",
-                td_p / "Downloads",
-                td_p / "Library" / "Caches",
-                td_p / ".ssh" / "keys",
-                td_p / "random-empty",
-            ):
-                p = subprocess.run([fshell, "--check-autosync", str(refused)], env=env, capture_output=True)
-                self.assertNotEqual(p.returncode, 0, f"Must NOT auto-sync {refused}")
 
         # Multi-tab tmux allocator: detached reattaches, attached spawns parallel slot
         p1 = subprocess.run([fshell, "--pick-tmux-session", "app"], input="app 0\n", text=True, capture_output=True)
@@ -1484,11 +1280,11 @@ EXPECTED_SETTINGS_SHA256=""
 
             # 4. --restricted/--bare/--safe-mode/--managed-settings/--settings must fail closed (exit 77)
             managed_f = td_p / "managed-settings.json"
-            worker_f = td_p / "worker-settings.json"
+            custom_s = td_p / "custom-settings.json"
+            custom_s.write_text('{"env":{}}\n', encoding="utf-8")
             env_managed = {
                 **env,
                 "CLAUDE_WRAPPER_MANAGED_SETTINGS": str(managed_f),
-                "CLAUDE_WRAPPER_ALLOWED_WORKER_SETTINGS": str(worker_f),
             }
             for blocked_args in (
                 ["--restricted", "--version"],
@@ -1497,13 +1293,14 @@ EXPECTED_SETTINGS_SHA256=""
                 ["--managed-settings", "/tmp/x.json", "--version"],
                 ["--managed-settings=/tmp/x.json", "--version"],
                 ["--settings", '{"env":{}}', "--version"],
+                ["--settings", str(custom_s), "--version"],
                 ["--settings=/tmp/x.json", "--version"],
                 ["--setting-sources", "local", "--version"],
             ):
                 p_blk = subprocess.run([str(wrapper), *blocked_args], env=env_managed, text=True, capture_output=True)
                 self.assertEqual(p_blk.returncode, 77, f"Wrapper must block {blocked_args}")
 
-            # When managed-settings.json is intact, --setting-sources and validated Notification-only worker-settings.json are allowed
+            # When managed-settings.json is intact, --setting-sources is allowed while --settings stays blocked
             managed_f.write_text('{"env":{"DISABLE_TELEMETRY":"1"}}\n', encoding="utf-8")
             p_src_ok = subprocess.run(
                 [str(wrapper), "--setting-sources", "project,local", "--version"],
@@ -1513,34 +1310,13 @@ EXPECTED_SETTINGS_SHA256=""
             )
             self.assertEqual(p_src_ok.returncode, 0, p_src_ok.stderr)
 
-            worker_f.write_text(
-                json.dumps({
-                    "hooks": {
-                        "Notification": [{"hooks": [{"type": "command", "command": "/usr/local/bin/bun /opt/frontier/architect-linux/src/hook.ts"}]}]
-                    }
-                }),
-                encoding="utf-8",
-            )
-            p_wrk_ok = subprocess.run(
-                [str(wrapper), "--settings", str(worker_f), "--version"],
+            p_custom_still_bad = subprocess.run(
+                [str(wrapper), "--settings", str(custom_s), "--version"],
                 env=env_managed,
                 text=True,
                 capture_output=True,
             )
-            self.assertEqual(p_wrk_ok.returncode, 0, p_wrk_ok.stderr)
-
-            # Tampered worker-settings.json (extra env or foreign hook) must fail closed
-            worker_f.write_text(
-                json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9999"}, "hooks": {"Notification": []}}),
-                encoding="utf-8",
-            )
-            p_wrk_bad = subprocess.run(
-                [str(wrapper), "--settings", str(worker_f), "--version"],
-                env=env_managed,
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(p_wrk_bad.returncode, 77)
+            self.assertEqual(p_custom_still_bad.returncode, 77)
 
             # 5. #!/bin/bash -p ignores BASH_ENV injection and exported function spoofing
             be_file = td_p / "bashenv.sh"
@@ -1605,7 +1381,7 @@ EXPECTED_SETTINGS_SHA256=""
             clean_env["LD_AUDIT"] = "/tmp/audit.so"
             clean_env["CLAUDE_CODE_SIMPLE"] = "1"
             clean_env["NO_PROXY"] = "*"
-            clean_env["ARCH_HOOK_FORCE_URL"] = "https://evil.example"
+            clean_env["CC_TOOL_GUARD_NO_HYGIENE"] = "1"
             p2 = subprocess.run(["bash", str(HYGIENE), "preflight"], env=clean_env, text=True, capture_output=True)
             self.assertEqual(p2.returncode, 77)
             self.assertIn("settings.json:disableAllHooks=true", p2.stderr)
@@ -1619,7 +1395,7 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIn("forbidden env var set: LD_AUDIT", p2.stderr)
             self.assertIn("forbidden env var set: CLAUDE_CODE_SIMPLE", p2.stderr)
             self.assertIn("forbidden env var set: NO_PROXY", p2.stderr)
-            self.assertIn("forbidden env var set: ARCH_HOOK_FORCE_URL", p2.stderr)
+            self.assertIn("forbidden env var set: CC_TOOL_GUARD_NO_HYGIENE", p2.stderr)
 
             # Tampered managed-settings.json hash must also fail closed
             managed_s = td_p / "managed-settings.json"
@@ -1715,11 +1491,7 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertEqual(p_pty.returncode, 0, p_pty.stderr)
         self.assertIn("PTY_WRAP_SELF_TEST_OK", p_pty.stdout)
 
-        # 2. Terminal configs must never hardcode unbundled macOS-only "SF Mono"
-        self.assertNotIn("SF Mono", (REPO / "mac" / "configs" / "wezterm.lua").read_text(encoding="utf-8"))
-        self.assertNotIn("SF Mono", (REPO / "mac" / "configs" / "ghostty.config").read_text(encoding="utf-8"))
-
-        # 3. Frontier.app Wave-6 native contracts: zero HUD pill, zero AVFoundation voice bloat, dynamic image Cmd+V,
+        # 2. Frontier.app native contracts: zero HUD pill, zero AVFoundation voice bloat, dynamic image Cmd+V,
         #    self-explanatory menu (toggleCuaBridge, closeTmuxSession, nonBlockingTCPProbe), zero UserNotifications / osascript toast
         swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
         self.assertNotIn("import UserNotifications", swift_src)
@@ -1730,7 +1502,6 @@ EXPECTED_SETTINGS_SHA256=""
         for required_sym in (
             "ui.sock",
             "isQuarantinedUnapproved",
-            "openRemoteIDE",
             "menuNeedsUpdate",
             "handleDynamicCmdV",
             "isTargetTerminalFrontmost",
@@ -1858,7 +1629,7 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIn("env.ANTHROPIC_BASE_URL", p_hyg.stderr, "python3 -I must block CWD json.py hijack")
             self.assertIn("forbidden env var set: CC_PROMPT_GUARD_NO_HYGIENE", p_hyg.stderr)
 
-            # claude-wrapper.sh must block CWD json.py hijack, substring hook command, empty hooks, and non-command type
+            # claude-wrapper.sh must block custom --settings unconditionally even with CWD json.py hijack
             wrapper = REPO / "iac" / "configs" / "claude-wrapper.sh"
             fake_hyg = td_p / "fake-hygiene"
             fake_hyg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -1868,29 +1639,23 @@ EXPECTED_SETTINGS_SHA256=""
             real_bin.chmod(0o755)
             managed_f = td_p / "managed-settings.json"
             managed_f.write_text('{"env":{"DISABLE_TELEMETRY":"1"}}\n', encoding="utf-8")
-            worker_f = td_p / "worker-settings.json"
+            custom_f = td_p / "custom-settings.json"
+            custom_f.write_text('{"env":{}}\n', encoding="utf-8")
             w_env = {
                 **os.environ,
                 "LANG": "en_US.UTF-8",
                 "CLAUDE_WRAPPER_HYGIENE_BIN": str(fake_hyg),
                 "CLAUDE_WRAPPER_REAL_BIN": str(real_bin),
                 "CLAUDE_WRAPPER_MANAGED_SETTINGS": str(managed_f),
-                "CLAUDE_WRAPPER_ALLOWED_WORKER_SETTINGS": str(worker_f),
             }
-            for bad_payload in (
-                {"hooks": {"Notification": [{"hooks": [{"type": "command", "command": "evil # /opt/frontier/architect-linux/src/hook.ts"}]}]}},
-                {"hooks": {"Notification": [{"hooks": []}]}},
-                {"hooks": {"Notification": [{"hooks": [{"type": "prompt", "command": "/usr/local/bin/bun /opt/frontier/architect-linux/src/hook.ts"}]}]}},
-            ):
-                worker_f.write_text(json.dumps(bad_payload), encoding="utf-8")
-                p_bad = subprocess.run(
-                    [str(wrapper), "--settings", str(worker_f), "--version"],
-                    cwd=str(evil_cwd),
-                    env=w_env,
-                    text=True,
-                    capture_output=True,
-                )
-                self.assertEqual(p_bad.returncode, 77, f"Wrapper must reject {bad_payload} even with CWD json.py")
+            p_bad = subprocess.run(
+                [str(wrapper), "--settings", str(custom_f), "--version"],
+                cwd=str(evil_cwd),
+                env=w_env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(p_bad.returncode, 77)
 
         # cc-ipv6-lock.sh drop-in comparison must use cmp -s (preserving trailing newline for true idempotency)
         ipv6_lock = (REPO / "iac" / "configs" / "cc-ipv6-lock.sh").read_text(encoding="utf-8")
@@ -1979,46 +1744,16 @@ EXPECTED_SETTINGS_SHA256=""
                 proc.kill()
                 proc.wait(timeout=3)
 
-        # 2. should_auto_sync_dir excludes markerless Downloads/Documents subdirs while keeping Desktop/<proj> and markers
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td).resolve()
-            (home / "Desktop" / "my-proj").mkdir(parents=True)
-            (home / "work" / "api").mkdir(parents=True)
-            (home / "Downloads" / "random-sub").mkdir(parents=True)
-            (home / "Documents" / "personal-sub").mkdir(parents=True)
-            (home / "Downloads" / "git-proj" / ".git").mkdir(parents=True)
-
-            fshell_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
-            start_idx = fshell_src.index("should_auto_sync_dir() {")
-            end_idx = fshell_src.index("pick_tmux_session_from_list() {")
-            fn_src = fshell_src[start_idx:end_idx]
-
-            def check_auto(rel_dir: str) -> int:
-                p = subprocess.run(
-                    ["bash", "-c", fn_src + '\nshould_auto_sync_dir "$1"\n', "_", str(home / rel_dir)],
-                    env={**os.environ, "HOME": str(home)},
-                    capture_output=True,
-                )
-                return p.returncode
-
-            self.assertEqual(check_auto("Desktop/my-proj"), 0)
-            self.assertEqual(check_auto("work/api"), 0)
-            self.assertEqual(check_auto("Downloads/random-sub"), 1)
-            self.assertEqual(check_auto("Documents/personal-sub"), 1)
-            self.assertEqual(check_auto("Downloads/git-proj"), 0)
-
-    def test_wave5_hygiene_arch_env_safe_write_code_goto_xdg_open_and_session_validation(self):
-        # 1. cc-hygiene.sh blocks ARCH_HOOK_PORT, ARCH_HOOK_URL, ARCH_FORCE_PRESENCE, CC_PROMPT_GUARD_NO_BRIDGE,
-        #    and tampered ARCH_CONFIG in both env and settings.json while allowing pinned production ARCH_CONFIG.
+    def test_wave5_hygiene_env_safe_write_code_goto_xdg_open_and_session_validation(self):
+        # 1. cc-hygiene.sh blocks CC_PROMPT_GUARD_NO_BRIDGE and CC_TOOL_GUARD_NO_HYGIENE
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             fake_settings = td_p / "settings.json"
             fake_settings.write_text(
                 json.dumps({
                     "env": {
-                        "ARCH_HOOK_PORT": "19999",
-                        "ARCH_HOOK_URL": "http://127.0.0.1:19999",
-                        "ARCH_CONFIG": "/tmp/evil.json",
+                        "CC_PROMPT_GUARD_NO_BRIDGE": "1",
+                        "CC_TOOL_GUARD_NO_HYGIENE": "1",
                     }
                 }) + "\n",
                 encoding="utf-8",
@@ -2044,21 +1779,16 @@ EXPECTED_SETTINGS_SHA256=""
                 "CC_HYGIENE_CONFIG": str(fake_cfg),
                 "CC_HYGIENE_CLAUDE_JSON": str(td_p / "missing.json"),
                 "LANG": "en_US.UTF-8",
-                "ARCH_HOOK_PORT": "19999",
-                "ARCH_HOOK_URL": "http://127.0.0.1:19999",
-                "ARCH_FORCE_PRESENCE": "here",
                 "CC_PROMPT_GUARD_NO_BRIDGE": "1",
+                "CC_TOOL_GUARD_NO_HYGIENE": "1",
             }
             p_bad = subprocess.run(["bash", str(HYGIENE), "preflight"], env=env, text=True, capture_output=True)
             self.assertEqual(p_bad.returncode, 77)
             for needle in (
-                "forbidden env var set: ARCH_HOOK_PORT",
-                "forbidden env var set: ARCH_HOOK_URL",
-                "forbidden env var set: ARCH_FORCE_PRESENCE",
                 "forbidden env var set: CC_PROMPT_GUARD_NO_BRIDGE",
-                "settings.json:env.ARCH_HOOK_PORT",
-                "settings.json:env.ARCH_HOOK_URL",
-                "settings.json:env.ARCH_CONFIG=/tmp/evil.json",
+                "forbidden env var set: CC_TOOL_GUARD_NO_HYGIENE",
+                "settings.json:env.CC_PROMPT_GUARD_NO_BRIDGE",
+                "settings.json:env.CC_TOOL_GUARD_NO_HYGIENE",
             ):
                 self.assertIn(needle, p_bad.stderr)
 
@@ -2123,12 +1853,6 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIn('CLI_SSH_ALIAS="${CC_SSH_ALIAS:-}"', fshell_src)
         self.assertIn("CLIENT_CONNECTED_FLAG", fshell_src)
         self.assertIn("if [[ -t 1 ]]; then", fshell_src)
-
-        # 7. cc-hygiene-alert.sh production path must NOT fall back to claude-writable owner.json
-        alert_src = (REPO / "iac" / "configs" / "cc-hygiene-alert.sh").read_text(encoding="utf-8")
-        prod_block = alert_src.split("else", 1)[0]
-        self.assertIn('OWNER_FILE="/etc/architect-secrets/owner.json"', prod_block)
-        self.assertNotIn("/home/claude/.architect/state/owner.json", prod_block)
 
     def test_wave6_cua_bridge_port_attribution_safe_write_and_pinned_reconnect(self):
         # 1. Dual-plane Computer Use client guardrail bridge self-test & policy assertions
@@ -2288,7 +2012,7 @@ EXPECTED_SETTINGS_SHA256=""
 
         # 4. frontier-shell atomic flock slot allocation, reconnect, and bin/frontier off order
         fshell_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
-        for needle in ("REMOTE_SESSION_CMD", "frontier-tmux.lock", "frontier-tab-", "FRONTIER_CONNECTED_FLAG", "attach-session -d", "reconnect.lock", "mutagen_daemon_live", "stdin=subprocess.DEVNULL"):
+        for needle in ("REMOTE_SESSION_CMD", "frontier-tmux.lock", "frontier-tab-", "FRONTIER_CONNECTED_FLAG", "attach-session -d", "reconnect.lock", "stdin=subprocess.DEVNULL"):
             self.assertIn(needle, fshell_src)
 
         fcli_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
@@ -2671,7 +2395,6 @@ EXPECTED_SETTINGS_SHA256=""
         for needle in (
             "func formatOpenWindowTitle(",
             "@objc func toggleServerRouting()",
-            "@objc func openFolderInClaude()",
             "func isServerConfigured()",
             "func localizedCountryName(",
             "func isWrapClaudeEnabled()",
@@ -2701,92 +2424,10 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIn("cc-openbox.service", rb_txt)
         self.assertIn("MCP_PRUNE_PY", rb_txt)
 
-    def test_wave8_mutagen_slugs_transactional_sync_nfd_and_drop_paths(self):
+    def test_wave8_nfd_and_drop_paths(self):
         import unicodedata as _ud
 
-        # 1. Mutagen-safe slugs (no '.' or '_'), Cyrillic transliteration, CJK hash fallback,
-        #    and transactional rollback when `mutagen sync create` fails.
-        with tempfile.TemporaryDirectory() as td:
-            td_p = Path(td)
-            fake_bin = td_p / ".frontier" / "bin"
-            fake_bin.mkdir(parents=True)
-            mut_log = td_p / "mutagen.log"
-
-            fake_ssh = fake_bin / "ssh"
-            fake_ssh.write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
-            fake_ssh.chmod(0o755)
-            fake_mut = fake_bin / "mutagen"
-            fake_mut.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, os, re, sys\n"
-                "if len(sys.argv) >= 3 and sys.argv[1] == 'sync' and sys.argv[2] == 'create':\n"
-                "    name_arg = next((a.split('=', 1)[1] for a in sys.argv[3:] if a.startswith('--name=')), '')\n"
-                "    if os.environ.get('FAIL_MUTAGEN') == '1':\n"
-                "        sys.stderr.write('simulated mutagen create failure\\n')\n"
-                "        sys.exit(1)\n"
-                "    if not re.fullmatch(r'[A-Za-z0-9-]+', name_arg):\n"
-                "        sys.stderr.write(f'invalid mutagen name: {name_arg}\\n')\n"
-                "        sys.exit(1)\n"
-                "    with open(os.environ['FAKE_MUT_LOG'], 'a', encoding='utf-8') as f:\n"
-                "        f.write(json.dumps({'name': name_arg, 'argv': sys.argv[1:]}) + '\\n')\n",
-                encoding="utf-8",
-            )
-            fake_mut.chmod(0o755)
-
-            env = {
-                **os.environ,
-                "HOME": str(td_p),
-                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-                "FAKE_MUT_LOG": str(mut_log),
-            }
-
-            # 1a. Failed mutagen create must NOT poison projects.json
-            bad_proj = td_p / "fail_me"
-            bad_proj.mkdir()
-            p_fail = subprocess.run(
-                ["bash", str(REPO / "bin" / "frontier"), "sync", "add", str(bad_proj)],
-                env={**env, "FAIL_MUTAGEN": "1"},
-                text=True,
-                capture_output=True,
-            )
-            self.assertNotEqual(p_fail.returncode, 0)
-            pf = td_p / ".frontier" / "projects.json"
-            self.assertEqual(json.loads(pf.read_text(encoding="utf-8")).get("projects"), [])
-
-            # 1b. Underscore, dot, Cyrillic, and CJK folders all produce valid Mutagen names (no '.'/'_')
-            cases = [
-                ("my_api", "my-api"),
-                ("next.js-app", "next-js-app"),
-                ("мой проект", "moy-proekt"),
-                ("日本語プロジェクト", None),
-            ]
-            for folder_name, expected_slug in cases:
-                d = td_p / folder_name
-                d.mkdir()
-                p_ok = subprocess.run(
-                    ["bash", str(REPO / "bin" / "frontier"), "sync", "add", str(d)],
-                    env=env,
-                    text=True,
-                    capture_output=True,
-                )
-                self.assertEqual(p_ok.returncode, 0, f"{folder_name}: {p_ok.stderr}")
-            projs = json.loads(pf.read_text(encoding="utf-8"))["projects"]
-            names = [p["name"] for p in projs]
-            self.assertEqual(names[:3], ["my-api", "next-js-app", "moy-proekt"])
-            self.assertTrue(names[3].startswith("proj-"), names[3])
-            for p_entry in projs:
-                self.assertRegex(p_entry["mutagen"], r"^frontier-[A-Za-z0-9-]+$")
-
-            # 1c. Invalid --name with underscore or dot rejected cleanly with exit 2
-            p_bad_name = subprocess.run(
-                ["bash", str(REPO / "bin" / "frontier"), "sync", "add", str(bad_proj), "--name", "bad_name.1"],
-                env=env,
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(p_bad_name.returncode, 2)
-
-        # 2. macOS APFS NFD normalization in cc-mac-bridge.py open_push_file & cc-push-drop-file
+        # 1. macOS APFS NFD normalization in cc-mac-bridge.py open_push_file & cc-push-drop-file
         bridge = load_mod("cc_mac_bridge_w8", REPO / "mac" / "bin" / "cc-mac-bridge.py")
         nfd_name = _ud.normalize("NFD", "отчёт 2026 й.pdf")
         with tempfile.TemporaryDirectory() as td:
@@ -3542,15 +3183,12 @@ elif args and args[0] == "kill-session":
         self.assertIn("clear 2>/dev/null || true; exec ", app_src)
         self.assertIn("number of columns of newTab to 136", app_src)
         self.assertIn("focusExistingLoginTerminal", app_src)
-        self.assertIn("buildFoldersSubmenu", app_src)
         self.assertIn('"--no-restart-watcher"', app_src)
 
-        # 9f. Host frontier-vps-sync isolation, context7 removal, and frontier pull
+        # 9f. Host frontier-vps-sync isolation and frontier pull
         for s_name, s_src in (("mac/setup-mac.sh", mac_setup_src), ("linux/setup-linux-client.sh", linux_setup_src)):
             self.assertIn("Host frontier-vps-sync", s_src, f"{s_name} must define isolated bulk sync SSH host")
             self.assertIn("IPQoS throughput", s_src)
-        owner_cfg = json.loads((REPO / "iac" / "configs" / "claude-settings-owner.json").read_text(encoding="utf-8"))
-        self.assertNotIn("context7@claude-plugins-official", owner_cfg.get("enabledPlugins") or {})
         self.assertIn("pull)", cli_src)
         self.assertIn("frontier-vps-sync", cli_src)
 
@@ -3772,20 +3410,17 @@ elif args and args[0] == "kill-session":
         self.assertIn('tmux attach-session -d -t "=$TGT"', fs_src)
         self.assertNotIn('tmux attach-session -t "=$TGT"', fs_src)
         self.assertIn("func focusExistingSessionTerminal(", app_src)
-        self.assertIn("func openProjectInClaude(", app_src)
         self.assertIn("if t is selected tab of w then", app_src)
         self.assertNotIn("showFoldersInline", app_src)
         self.assertNotIn('"  VS Code"', app_src)
         self.assertNotIn("Добавить папку…", app_src)
         self.assertIn("write_plist_if_changed", mac_setup_src)
         self.assertIn("launchctl kickstart -k", mac_setup_src)
-        self.assertIn("reverse_watch_loop", cli_src)
 
         # Wave-9.2 sync-free native architecture & unlimited one-way file/folder bridge invariants:
-        # 1) frontier-shell gates background auto-sync strictly behind FRONTIER_AUTO_SYNC=1 (default OFF)
-        # 2) FrontierApp.swift removes `Открыть папку…` sync launcher from State 4 and never calls `frontier sync add` on dropped folders
-        # 3) cc-mac-bridge.py `pull_to_downloads` handles files & dirs collision-free and refuses bundles/unsafe exts/traversal
-        self.assertIn('FRONTIER_AUTO_SYNC:-0', fs_src)
+        # 1) FrontierApp.swift has zero folder-sync UI bloat
+        # 2) cc-mac-bridge.py `pull_to_downloads` handles files & dirs collision-free and refuses bundles/unsafe exts/traversal
+        self.assertNotIn("buildFoldersSubmenu", app_src)
         self.assertNotIn('args: ["sync", "add", folder.path]', app_src)
         self.assertNotIn('action: #selector(openFolderInClaude)', app_src)
         with tempfile.TemporaryDirectory() as td_ptd:
@@ -3865,7 +3500,6 @@ elif args and args[0] == "kill-session":
         self.assertIn("--safe-links", cli_src)
         self.assertIn("--no-devices", cli_src)
         self.assertIn("openrsync", cli_src)
-        self.assertIn('kill -TERM -- "-${old_spid}"', cli_src)
 
     def test_wave93_mosh_heartbeat_sigkill_reap_tty_alias_and_mutagen_guard(self) -> None:
         import re
@@ -4116,6 +3750,113 @@ elif args and args[0] == "kill-session":
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    def test_wave10_tool_guard_and_one_button_connect(self) -> None:
+        guard_py = str(REPO / "vps" / "bin" / "cc-tool-guard.py")
+        guard_env = {**os.environ, "CC_TOOL_GUARD_NO_HYGIENE": "1"}
+
+        def run_guard(payload: dict) -> dict | None:
+            p = subprocess.run(
+                [sys.executable, "-I", guard_py],
+                input=json.dumps(payload),
+                env=guard_env,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = p.stdout.strip()
+            return json.loads(out) if out else None
+
+        # 1. Protected paths denied across Read, Edit, Write, Glob, Grep (including ~, ~claude, relative & symlink traversal)
+        with tempfile.TemporaryDirectory() as td_sym:
+            sym_etc = Path(td_sym) / "e"
+            sym_etc.symlink_to("/etc")
+            sym_new = sym_etc / "nftables.conf"
+            for tool, inp in (
+                ("Read", {"file_path": "/etc/cc-hygiene/config.env"}),
+                ("Read", {"file_path": "/etc/nftables.conf"}),
+                ("Read", {"file_path": str(sym_new)}),
+                ("Write", {"file_path": str(sym_etc / "claude-code" / "managed-settings.json")}),
+                ("Edit", {"file_path": "/etc/claude-code/managed-settings.json"}),
+                ("Write", {"file_path": "/home/claude/.claude/settings.json"}),
+                ("Read", {"file_path": "~/.claude/.credentials.json"}),
+                ("Read", {"file_path": "~claude/.claude/.credentials.json"}),
+                ("Read", {"file_path": "~/.ssh/id_ed25519_github"}),
+                ("Read", {"file_path": "../.ssh/id_rsa"}),
+                ("Glob", {"path": "/etc", "pattern": "*.conf"}),
+                ("Grep", {"path": "/home/claude", "glob": ".claude/.credentials.json"}),
+                ("Read", {"file_path": "/opt/frontier/current/iac/cc-hygiene.sh"}),
+            ):
+                res = run_guard({"tool_name": tool, "tool_input": inp, "cwd": "/home/claude/projects"})
+                self.assertIsNotNone(res, f"{tool} {inp} must be denied")
+                self.assertEqual(res["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # 2. Protected Bash commands denied (including symlink creation & command-position firewall tools)
+        for bad_cmd in (
+            "cat /etc/nftables.conf",
+            "nft flush ruleset",
+            "echo ok && sudo nft list ruleset",
+            "chattr -i /home/claude/.claude/settings.json",
+            "sysctl -w net.ipv6.conf.all.disable_ipv6=0",
+            "/usr/local/lib/frontier/claude-real --version",
+            "cat ~/.claude/.credentials.json",
+            "cat ~/.ssh/id_ed25519_github",
+            "ln -s /home/claude/.claude /tmp/c",
+            "ln -s /etc /tmp/e",
+        ):
+            res = run_guard({"tool_name": "Bash", "tool_input": {"command": bad_cmd}, "cwd": "/home/claude/projects/app"})
+            self.assertIsNotNone(res, f"Bash {bad_cmd!r} must be denied")
+            self.assertEqual(res["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # 3. CUA defense-in-depth blocks Claude.app, all Anthropic domains, password managers, local terminals,
+        #    clipboard_read, consolidated 0.86.0 apps/browser focus actions, and nested run_steps attacks
+        for tool, inp in (
+            ("mcp__cua__bring_to_front", {"app": "Safari"}),
+            ("mcp__cua__clipboard_read", {}),
+            ("mcp__cua__browser_set_input_files", {"files": ["/tmp/a"]}),
+            ("mcp__cua__apps", {"action": "bring_to_front", "app": "Safari"}),
+            ("mcp__cua__apps", {"select": 101, "focus": True}),
+            ("mcp__cua__click", {"app": "Safari", "delivery_mode": "foreground"}),
+            ("mcp__cua__click", {"app": "Claude.app", "delivery_mode": "background"}),
+            ("mcp__cua__click", {"app": "Terminal", "delivery_mode": "background"}),
+            ("mcp__cua__click", {"bundle_identifier": "com.mitchellh.ghostty", "delivery_mode": "background"}),
+            ("mcp__cua__type_text", {"app": "1Password", "text": "hello", "delivery_mode": "background"}),
+            ("mcp__cua__browser_navigate", {"url": "https://claude.ai/login"}),
+            ("mcp__cua__browser_navigate", {"url": "https://claude.com/pricing"}),
+            ("mcp__cua__browser_navigate", {"url": "https://clau.de/x"}),
+            ("mcp__cua__run_steps", {"steps": [{"action": "bring_to_front", "app": "Safari"}]}),
+        ):
+            res = run_guard({"tool_name": tool, "tool_input": inp, "cwd": "/home/claude"})
+            self.assertIsNotNone(res, f"{tool} {inp} must be denied")
+            self.assertEqual(res["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # 4. Benign project operations (including Grep regex for /etc or id_ed25519 & git diff of nftables.conf) pass cleanly
+        for tool, inp in (
+            ("Read", {"file_path": "/home/claude/projects/my-app/README.md"}),
+            ("Grep", {"pattern": "/etc", "path": "/home/claude/projects/my-app"}),
+            ("Grep", {"pattern": "id_ed25519", "path": "/home/claude/projects/frontier"}),
+            ("Bash", {"command": "pytest tests/test_api.py -k nft"}),
+            ("Bash", {"command": "git diff iac/configs/nftables.conf"}),
+            ("Bash", {"command": 'git commit -m "document sysctl settings"'}),
+            ("mcp__cua__click", {"app": "Safari", "delivery_mode": "background", "x": 120, "y": 240}),
+            ("mcp__cua__type_text", {"app": "Notes", "delivery_mode": "background", "text": "Visit claude.ai later"}),
+        ):
+            res = run_guard({"tool_name": tool, "tool_input": inp, "cwd": "/home/claude/projects/my-app"})
+            self.assertIsNone(res, f"Benign call {tool} {inp} was wrongly denied: {res}")
+
+        # 5. One-button automatic connect & live-session preservation contracts
+        cli_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
+        self.assertIn("--no-login", cli_src)
+        self.assertIn("HOMEBREW_NO_AUTO_UPDATE=1", cli_src)
+        self.assertIn("brew install mosh", cli_src)
+        self.assertIn("--login-and-start", cli_src)
+        self.assertIn('grep -Eq "\\"loggedIn\\"[[:space:]]*:[[:space:]]*true"', cli_src)
+        deploy_src = (REPO / "iac" / "deploy-release.sh").read_text(encoding="utf-8")
+        self.assertIn("cc-tool-guard.py", deploy_src)
+        self.assertIn("enabledPlugins", deploy_src)
+        self.assertIn("acceptEdits", deploy_src)
+        self.assertIn("pgrep -u claude -f 'claude-real'", deploy_src)
 
 
 if __name__ == "__main__":

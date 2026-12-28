@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pushes an explicitly dropped/copied local file into VPS /home/claude/.frontier/inbox/
 # via direct stdin streaming over SSH (zero VPS pull access).
-# If the file is already inside a Mutagen-synced project registered in ~/.frontier/projects.json
+# If the file is already inside a registered project in ~/.frontier/projects.json
 # (and not in an ignored dir), returns its mapped remote path directly.
 # With --paste, also inserts the shell-quoted remote path straight into the active attached tmux pane.
 set -euo pipefail

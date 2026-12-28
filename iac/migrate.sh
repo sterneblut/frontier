@@ -88,14 +88,14 @@ if (( OFFLINE_OLD == 1 )); then
   echo "Verified existing local backup: $LATEST_PRE"
   echo "IMPORTANT: Keep the old server powered off or destroyed so it never reconnects to Anthropic from the old IP."
 else
-  echo "=== Step 1/5: Encrypted backup of transcripts & Architect state from ${OLD_HOST} ==="
+  echo "=== Step 1/5: Encrypted backup of transcripts from ${OLD_HOST} ==="
   if ! "$SCRIPT_DIR/backup-logs.sh" "$OLD_HOST"; then
     echo "HINT: If the old server is permanently offline and you already have a local backup, re-run with: frontier migrate --offline-old ${NEW_IP}" >&2
     exit 1
   fi
 
-  echo "=== Step 2/5: Stop old timers, Architect, tmux & clean Claude logout on ${OLD_HOST} ==="
-  ssh -o BatchMode=yes "$OLD_ADMIN" 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO="sudo"; $SUDO systemctl disable --now sapfir-architect.service sapfir-tg-proxy.service cc-hygiene-monitor.timer cc-hygiene-asn.timer' || {
+  echo "=== Step 2/5: Stop old timers, tmux & clean Claude logout on ${OLD_HOST} ==="
+  ssh -o BatchMode=yes "$OLD_ADMIN" 'SUDO=""; [ $(id -u) -eq 0 ] || SUDO="sudo"; $SUDO systemctl disable --now cc-hygiene-monitor.timer cc-hygiene-asn.timer' || {
     echo "ERROR: could not stop services on ${OLD_ADMIN}; aborting to avoid dual-IP overlap (or use --offline-old if old server is dead)." >&2
     exit 1
   }
@@ -131,15 +131,15 @@ if [[ -z "$NEW_LOC" || -z "$NEW_TZ" ]]; then
   done <<< "$RESOLVED"
 fi
 
-echo "=== Step 4/5: Restore encrypted transcripts & Architect state (excluding .claude.json & volatile PIDs) ==="
+echo "=== Step 4/5: Restore encrypted transcripts (excluding .claude.json & credentials) ==="
 LATEST_BACKUP="$(find_latest_backup)"
 if [[ -n "$LATEST_BACKUP" && -f "$LATEST_BACKUP" && -f "$KEY_FILE" ]]; then
   age -d -i "$KEY_FILE" "$LATEST_BACKUP" | \
     ssh "${NEW_SSH_OPTS[@]}" -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o StrictHostKeyChecking=yes -- "claude@${NEW_IP}" \
-      'tar -xzf - -C /home/claude --exclude=.claude.json --exclude=.claude/.credentials.json --exclude=.architect/state/host.pid --exclude=.architect/state/host.lock'
+      'tar -xzf - -C /home/claude --exclude=.claude.json --exclude=.claude/.credentials.json'
 fi
 
-echo "=== Step 5/5: Purge stale Frontier ControlMaster sockets, switch client, and re-sync projects ==="
+echo "=== Step 5/5: Purge stale Frontier ControlMaster sockets and switch client ==="
 ssh -O exit "$OLD_HOST" 2>/dev/null || true
 rm -f "$HOME"/.frontier/cm-* "$HOME/.frontier/mirrored-ports.json" 2>/dev/null || true
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -148,17 +148,4 @@ else
   "$REPO_ROOT/linux/setup-linux-client.sh" "$NEW_IP" "$NEW_LOC" "$NEW_TZ"
 fi
 
-if [[ -f "$HOME/.frontier/projects.json" ]] && command -v mutagen >/dev/null 2>&1; then
-  while IFS=$'\t' read -r p_name p_local p_remote; do
-    [[ -d "$p_local" && -n "$p_remote" && -n "$p_name" ]] && "$REPO_ROOT/bin/frontier" sync add "$p_local" --name "$p_name" --remote "$p_remote" || true
-  done < <(python3 - "$HOME/.frontier/projects.json" <<'PY'
-import json, sys
-for p in (json.load(open(sys.argv[1], encoding="utf-8")).get("projects") or []):
-    if p.get("name") and p.get("local") and p.get("remote"):
-        print(f"{p['name']}\t{p['local']}\t{p['remote']}")
-PY
-)
-fi
-
 echo "MIGRATION_DONE. Wait 15 minutes before signing in so the old and new IPs do not overlap, then run: frontier login"
-echo "If moving Telegram Architect, configure the bot on the new server: frontier telegram setup"

@@ -22,23 +22,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Install shellcheck, nftables, actionlint & hurl
+      - name: Install shellcheck, nftables & actionlint
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq shellcheck nftables
           curl -4 -fsSL "https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash" | bash -s -- latest /tmp
           sudo install -m 755 /tmp/actionlint /usr/local/bin/actionlint
-          if apt-cache show hurl >/dev/null 2>&1; then
-            sudo apt-get install -y -qq hurl
-          else
-            sudo apt-get install -y -qq libxml2 || true
-            HURL_TAG=$(curl -4 -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/Orange-OpenSource/hurl/releases/latest | awk -F/ '{print $NF}')
-            curl -4 -fsSL "https://github.com/Orange-OpenSource/hurl/releases/download/${HURL_TAG}/hurl-${HURL_TAG}-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/hurl.tar.gz
-            mkdir -p /tmp/hurl_ext && tar -xzf /tmp/hurl.tar.gz -C /tmp/hurl_ext
-            sudo install -m 755 "$(find /tmp/hurl_ext -type f -name hurl | head -n1)" /usr/local/bin/hurl
-          fi
 
       - name: Lint GitHub workflows (actionlint) & ShellCheck
         run: |
@@ -48,9 +37,9 @@ jobs:
             iac/*.sh iac/configs/*.sh \
             linux/setup-linux-client.sh \
             mac/setup-mac.sh mac/app/build-apps.sh mac/shell/init.bash \
-            mac/bin/claude-shim mac/bin/frontier-shell mac/bin/cc-auth-browser mac/bin/cc-dictate mac/bin/cc-smart-paste mac/bin/cc-mac-quarantine.sh \
+            mac/bin/claude-shim mac/bin/frontier-shell mac/bin/cc-auth-browser mac/bin/cc-smart-paste \
             mac/bin/cc-push-clip-image mac/bin/cc-push-drop-file \
-            vps/bin/pbpaste vps/bin/cc-visual-inspect vps/bin/cc-e2e-audit vps/bin/cc-whisper \
+            vps/bin/pbpaste vps/bin/cc-visual-inspect vps/bin/cc-e2e-audit \
             tests/verify_live_vps.sh
 
       - name: Validate nftables ruleset & systemd unit syntax
@@ -71,26 +60,13 @@ jobs:
           systemd-analyze verify --man=no "$UNIT_TMP"/*.service "$UNIT_TMP"/*.timer
           rm -rf "$UNIT_TMP"
 
-      - name: Python syntax & unit/security/race/hooks tests
+      - name: Python syntax & unit/security tests
         run: |
-          python3 -m py_compile mac/bin/cc-ssh-dial.py mac/bin/cc-mac-bridge.py mac/bin/cc-cua-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py mac/bin/cc-mlx-whisperd.py iac/configs/cc-safe-write.py vps/bin/cc-cua-mcp vps/bin/cc-x11-clip-sync.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py tests/contracts/run_hurl_contracts.py tests/check_repo_hygiene.py
+          python3 -m py_compile mac/bin/cc-ssh-dial.py mac/bin/cc-mac-bridge.py mac/bin/cc-cua-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py iac/configs/cc-safe-write.py vps/bin/cc-cua-mcp vps/bin/cc-x11-clip-sync.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py vps/bin/cc-tool-guard.py tests/check_repo_hygiene.py
           python3 mac/bin/cc-ssh-dial.py --self-test
           python3 mac/bin/cc-cua-bridge.py --self-test
           python3 vps/bin/cc-x11-clip-sync.py --self-test
-          python3 tests/test_stop_race.py
           python3 tests/test_hygiene_and_bridge.py
-          python3 vps-stack/owner-mechanisms/tests/test_hooks.py
-
-      - name: Bun Linux Architect typecheck & unit tests (all files, isolated)
-        run: |
-          (cd vps-stack/architect-linux && bun install --frozen-lockfile && bun run check)
-          for f in tests/*.test.ts; do
-            bun test "$f" || exit 1
-          done
-          (cd vps-stack/architect-linux && for f in test/*.test.ts; do bun test "$f" || exit 1; done)
-
-      - name: Deterministic Hurl HTTP/API contract suite
-        run: python3 tests/contracts/run_hurl_contracts.py
 
       - name: Validate Linux workstation setup & one-command installer (dry-run)
         run: |

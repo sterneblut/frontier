@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Fast shell & transparent Claude Code entry into the Linux VPS (`frontier-shell`)
 # Core invariant: Run Claude Code on a Linux server as if it were local.
-#   * Auto-syncs safe project/workspace directories transparently (interactive & piped)
-#   * Mirrors exact client $PWD (/Users/<you>/... or /home/<you>/...) so Cmd+Click links & Finder paths match 1:1
+#   * Independent server workspaces (/home/claude/projects/<slug> or /home/claude) — no risky two-way sync
 #   * Multi-tab aware: reattaches detached sessions after sleep/roaming, spawns independent sessions for parallel tabs
 #   * Normalizes Ghostty/Kitty/WezTerm/Alacritty TERM to xterm-256color with truecolor on Ubuntu/Debian servers
 #   * Fail-closed on server disconnect when invoked via `claude` wrapper (never falls back to local IP)
@@ -161,9 +160,9 @@ is_protected_port() {
 }
 
 resolve_project_context() {
-  python3 - "$HOME/.frontier/projects.json" "$PWD" "${EXPLICIT_PROJECT:-}" "$HOME" <<'PY'
-import hashlib, json, os, re, shlex, sys, unicodedata
-pf, raw_cwd, explicit_proj, home_s = sys.argv[1], sys.argv[2], sys.argv[3].strip(), os.path.realpath(sys.argv[4])
+  python3 - "$PWD" "${EXPLICIT_PROJECT:-}" "$HOME" <<'PY'
+import hashlib, os, re, shlex, sys, unicodedata
+raw_cwd, explicit_proj, home_s = sys.argv[1], sys.argv[2].strip(), os.path.realpath(sys.argv[3])
 
 CYR_MAP = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
@@ -200,90 +199,8 @@ def clean_slug(s: str) -> str:
 
 cwd = "" if explicit_proj else os.path.realpath(raw_cwd)
 default_name = clean_slug(explicit_proj) if explicit_proj else ("main" if cwd == home_s else clean_slug(os.path.basename(cwd)))
-name_out, rem_out, matched, mut_out, mirror_out = default_name, "/home/claude", "0", "", ""
-
-if os.path.isfile(pf):
-    try:
-        projs = json.load(open(pf, encoding="utf-8")).get("projects") or []
-        if explicit_proj:
-            for p in projs:
-                if p.get("name") == explicit_proj:
-                    loc = str(p.get("local") or "")
-                    rem = str(p.get("remote") or "")
-                    mut = str(p.get("mutagen") or f"frontier-{explicit_proj}")
-                    if rem:
-                        name_out, rem_out, matched, mut_out = explicit_proj, rem, "1", mut
-                        if loc.startswith("/Users/") or (loc.startswith("/home/") and loc != "/home/claude" and not loc.startswith("/home/claude/")):
-                            mirror_out = loc
-                    break
-        else:
-            projs.sort(key=lambda x: len(x.get("local", "")), reverse=True)
-            for p in projs:
-                loc = os.path.realpath(p.get("local", ""))
-                rem = p.get("remote", "")
-                name = p.get("name", "")
-                mut = p.get("mutagen") or (f"frontier-{name}" if name else "")
-                if not loc or not rem or not name:
-                    continue
-                if cwd == loc:
-                    name_out, rem_out, matched, mut_out = name, rem, "1", mut
-                    break
-                if cwd.startswith(loc + os.sep):
-                    rel = os.path.relpath(cwd, loc).replace(os.sep, "/")
-                    name_out, rem_out, matched, mut_out = name, f"{rem.rstrip('/')}/{rel}", "1", mut
-                    break
-            if matched == "1":
-                if cwd.startswith("/Users/") or (cwd.startswith("/home/") and cwd != "/home/claude" and not cwd.startswith("/home/claude/")):
-                    mirror_out = cwd
-    except Exception:
-        pass
-print(name_out)
-print(shlex.quote(rem_out))
-print(matched)
-print(mut_out)
-print(shlex.quote(mirror_out) if mirror_out else "")
-PY
-}
-
-should_auto_sync_dir() {
-  local target_dir="${1:-$PWD}"
-  python3 - "$HOME" "$target_dir" <<'PY'
-import os, sys
-from pathlib import Path
-
-home = Path(os.path.realpath(sys.argv[1]))
-cwd = Path(os.path.realpath(sys.argv[2]))
-
-if cwd == home or str(cwd) in ("/", "/Users", "/home", "/tmp", "/private/tmp", "/var", "/Applications", "/System"):
-    sys.exit(1)
-try:
-    rel = cwd.relative_to(home)
-except ValueError:
-    sys.exit(1)
-
-parts = rel.parts
-if not parts:
-    sys.exit(1)
-# Never auto-sync hidden dotfiles/folders (~/.ssh, ~/.claude, ~/.Trash, etc.), Library, or Applications
-if any(p.startswith(".") for p in parts) or parts[0] in ("Library", "Applications"):
-    sys.exit(1)
-# Never auto-sync top-level Desktop/Documents/Downloads/Media roots themselves
-if len(parts) == 1 and parts[0] in ("Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public"):
-    sys.exit(1)
-
-# Auto-sync dedicated workspace subfolders (depth >= 2, excluding Downloads/Documents/Media)
-# OR any folder containing a real project marker.
-if len(parts) >= 2 and parts[0] not in ("Downloads", "Documents", "Movies", "Music", "Pictures", "Public"):
-    sys.exit(0)
-
-PROJECT_MARKERS = (
-    ".git", "package.json", "pyproject.toml", "Cargo.toml", "go.mod",
-    "Makefile", "CLAUDE.md", "tsconfig.json", "Gemfile", "composer.json", "requirements.txt",
-)
-if any((cwd / m).exists() for m in PROJECT_MARKERS):
-    sys.exit(0)
-
-sys.exit(1)
+print(default_name)
+print(shlex.quote("/home/claude"))
 PY
 }
 
@@ -353,39 +270,6 @@ for name in candidates:
         sys.exit(0)
 print(f"attach {base}")
 ' "$1" "$2" "$3"
-}
-
-mutagen_daemon_live() {
-  local mut_dir="${MUTAGEN_DATA_DIRECTORY:-$HOME/.mutagen}"
-  [[ -S "$mut_dir/daemon/daemon.sock" ]]
-}
-
-flush_mutagen_soft() {
-  local mut_name="${1:-}"
-  [[ -n "$mut_name" ]] || return 0
-  command -v mutagen >/dev/null 2>&1 || return 0
-  mutagen_daemon_live || return 0
-  python3 - "$mut_name" <<'PY' 2>/dev/null || true
-import subprocess, sys
-try:
-    subprocess.run(
-        ["mutagen", "sync", "flush", sys.argv[1]],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=4,
-    )
-except Exception:
-    pass
-PY
-}
-
-flush_mutagen_bg() {
-  local mut_name="${1:-}"
-  [[ -n "$mut_name" ]] || return 0
-  command -v mutagen >/dev/null 2>&1 || return 0
-  mutagen_daemon_live || return 0
-  (mutagen sync flush "$mut_name" </dev/null >/dev/null 2>&1 &) || true
 }
 
 resolve_pty_wrapper() {
@@ -887,52 +771,6 @@ env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOS
   return "$login_rc"
 }
 
-ensure_dir_synced() {
-  local matched="$1" interactive_ok="$2"
-  [[ "$matched" == "0" ]] || return 1
-  local real_pwd sync_root frontier_bin
-  real_pwd="$(pwd -P)"
-  sync_root="$real_pwd"
-  if command -v git >/dev/null 2>&1; then
-    local git_top
-    git_top="$(git -C "$real_pwd" rev-parse --show-toplevel 2>/dev/null || true)"
-    if [[ -n "$git_top" && -d "$git_top" ]]; then
-      sync_root="$(cd "$git_top" && pwd -P)"
-    fi
-  fi
-  frontier_bin="$(command -v frontier 2>/dev/null || echo "$HOME/.local/bin/frontier")"
-  [[ -x "$frontier_bin" ]] && command -v mutagen >/dev/null 2>&1 || return 1
-
-  # Silent zero-prompt auto-sync for workspace subfolders & directories with project markers
-  if [[ "${FRONTIER_NO_AUTOSYNC:-0}" != "1" ]] && should_auto_sync_dir "$sync_root"; then
-    "$frontier_bin" sync add "$sync_root" </dev/null >/dev/null && return 0
-    return 1
-  fi
-
-  # For folders without project markers, ask once when interactive
-  [[ "$interactive_ok" == "1" && -t 0 && -t 1 ]] || return 1
-  local real_home proj_label ans
-  real_home="$(cd "$HOME" && pwd -P)"
-  case "$sync_root" in
-    "/"|"$real_home"|"/Users"|"/home"|"/tmp"|"/private/tmp"|"/var"|"/Applications"|"/System"|"$real_home/Desktop"|"$real_home/Downloads"|"$real_home/Documents")
-      return 1
-      ;;
-  esac
-  proj_label="$(basename -- "$sync_root")"
-  if [[ "${CLI_LANG:-$USER_OS_LANG}" == ru* || "${CLI_LANG:-$USER_OS_LANG}" == RU* ]]; then
-    printf 'Синхронизировать папку «%s» с сервером? [Д/н]: ' "$proj_label" >&2
-  else
-    printf 'Sync folder "%s" with your server? [Y/n]: ' "$proj_label" >&2
-  fi
-  IFS= read -r ans || ans="n"
-  case "$ans" in
-    ""|[Yy]*|Д*|д*)
-      "$frontier_bin" sync add "$sync_root" </dev/null && return 0
-      ;;
-  esac
-  return 1
-}
-
 case "${1:-}" in
   -h|--help)
     cat <<'HELP'
@@ -945,10 +783,6 @@ HELP
   --dry-run)
     echo "FRONTIER_SHELL_DRY_RUN_OK (alias=${SSH_ALIAS}, term=${REMOTE_TERM}, loc=${CF_LOC})"
     exit 0
-    ;;
-  --check-autosync)
-    should_auto_sync_dir "${2:-$PWD}"
-    exit $?
     ;;
   --pick-tmux-session)
     pick_tmux_session_from_list "${2:?Usage: --pick-tmux-session <base>}"
@@ -1113,17 +947,6 @@ try:
 
     run_quiet(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=14", alias, "true"], timeout=16.0)
 
-    mut_dir = Path(os.environ.get("MUTAGEN_DATA_DIRECTORY") or (home / ".mutagen"))
-    if shutil.which("mutagen") and (mut_dir / "daemon" / "daemon.sock").exists():
-        try:
-            subprocess.Popen(
-                ["mutagen", "sync", "flush", "--all"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except OSError:
-            pass
-
     if not no_watcher and watcher_py and os.path.isfile(watcher_py):
         run_quiet([sys.executable, watcher_py, "--once"], timeout=14.0)
 
@@ -1218,24 +1041,6 @@ load1 = f"{st['load1']}" if st.get("load1") is not None else "—"
 age_s = max(0, int(time.time()) - int(st.get("updatedEpoch") or time.time()))
 age_str = f"{st.get('updatedAt') or '--:--:--'} ({age_s}s)"
 
-def localize_sync(raw: str) -> str:
-    low = (raw or "").lower()
-    if not is_ru:
-        return raw or "—"
-    if "conflict" in low:
-        return "конфликт файлов"
-    if "watching" in low:
-        return "активна"
-    if "checking" in low:
-        return "проверка…"
-    if any(k in low for k in ("scanning", "staging", "reconcil", "saving")):
-        return "синхронизация…"
-    if "stopped" in low or "paused" in low:
-        return "остановлена"
-    if "disconnected" in low or "connecting" in low or "halted" in low:
-        return "переподключается"
-    return raw or "—"
-
 def localize_egress(st_obj: dict) -> str:
     if not is_ru:
         return st_obj.get("hygieneSummary") or "—"
@@ -1245,24 +1050,17 @@ def localize_egress(st_obj: dict) -> str:
         return f"единый IPv4 подтверждён ({ip} · {loc} · IPv6 выкл.)"
     return f"проверьте настройки сервера ({st_obj.get('hygieneSummary') or '—'})"
 
-def localize_bot(state_s: str) -> str:
-    if not is_ru:
-        return state_s or "—"
-    mapping = {"active": "активен", "inactive": "выключен", "offline": "не в сети", "unknown": "неизвестно"}
-    return mapping.get((state_s or "").lower(), state_s or "—")
-
 rows = [
     (t("Сервер", "Server"), f"{ip} ({loc}) — {state}"),
     (t("Выход", "Egress"), localize_egress(st)),
-    (t("Синхронизация", "Sync"), localize_sync(st.get("mutagenStatus") or "")),
     (t("Порты", "Ports"), ports_str),
-    (t("Окна", "Sessions"), f"{sess_str}{claude_part}  |  {t('Бот', 'Architect')}: {localize_bot(st.get('architectState') or '')}"),
+    (t("Окна", "Sessions"), f"{sess_str}{claude_part}"),
     (t("Ресурсы", "Resources"), f"{disk} · {t('нагрузка', 'load')} {load1} · {age_str}"),
 ]
 if not st.get("cuaBridgeEnabled", True):
-    rows.insert(3, (t("Computer Use", "Computer Use"), t("мост к этому компьютеру на паузе (frontier cua on)", "local desktop bridge paused (frontier cua on)")))
+    rows.insert(2, (t("Computer Use", "Computer Use"), t("мост к этому компьютеру на паузе (frontier cua on)", "local desktop bridge paused (frontier cua on)")))
 if st.get("localClaudeAppRunning"):
-    rows.insert(3, (t("Claude.app", "Claude.app"), t("запущен локально на этом компьютере", "running locally on this computer")))
+    rows.insert(2, (t("Claude.app", "Claude.app"), t("запущен локально на этом компьютере", "running locally on this computer")))
 for label, val in rows:
     print(f"{label:<14} : {val}")
 PY
@@ -1367,55 +1165,12 @@ PY
     ;;
 esac
 
-# Detect read-only/meta Claude subcommands BEFORE ensure_dir_synced so `claude --version` never auto-syncs folders
-SKIP_AUTOSYNC_FOR_META=0
-if (( CLAUDE_PASSTHROUGH == 1 && ${#CLAUDE_ARGS[@]} > 0 )); then
-  case "${CLAUDE_ARGS[0]}" in
-    auth|mcp|plugin|plugins|agents|doctor|logs|stop|kill|rm|update|upgrade|install|uninstall|setup-token|attach|remote-control|auto-mode|purge|ultrareview|import|gateway|respawn|-v|--version|-h|--help)
-      SKIP_AUTOSYNC_FOR_META=1
-      ;;
-  esac
-  for _ca in "${CLAUDE_ARGS[@]}"; do
-    case "$_ca" in
-      -v|--version|-h|--help)
-        SKIP_AUTOSYNC_FOR_META=1
-        break
-        ;;
-    esac
-  done
-fi
-
 CTX="$(resolve_project_context)"
 AUTO_SESSION="$(printf '%s\n' "$CTX" | sed -n '1p')"
 REMOTE_DIR_Q="$(printf '%s\n' "$CTX" | sed -n '2p')"
-MATCHED="$(printf '%s\n' "$CTX" | sed -n '3p')"
-MUT_NAME="$(printf '%s\n' "$CTX" | sed -n '4p')"
-MIRROR_DIR_Q="$(printf '%s\n' "$CTX" | sed -n '5p')"
 
-# Background two-way folder sync is strictly opt-in (`FRONTIER_AUTO_SYNC=1`) so remote work
-# never races with local Mac sessions or mutates local directories behind the user's back.
-JUST_SYNCED_NEW=0
-if [[ "${FRONTIER_AUTO_SYNC:-0}" == "1" && "$MATCHED" == "0" && -z "$EXPLICIT_SESSION" && -z "$EXPLICIT_PROJECT" && "$SKIP_AUTOSYNC_FOR_META" == "0" ]]; then
-  INTERACTIVE_OK=1
-  if (( CLAUDE_PASSTHROUGH == 1 )) && [[ ! -t 0 || ! -t 1 ]]; then
-    INTERACTIVE_OK=0
-  fi
-  if ensure_dir_synced "$MATCHED" "$INTERACTIVE_OK"; then
-    JUST_SYNCED_NEW=1
-    CTX="$(resolve_project_context)"
-    AUTO_SESSION="$(printf '%s\n' "$CTX" | sed -n '1p')"
-    REMOTE_DIR_Q="$(printf '%s\n' "$CTX" | sed -n '2p')"
-    MATCHED="$(printf '%s\n' "$CTX" | sed -n '3p')"
-    MUT_NAME="$(printf '%s\n' "$CTX" | sed -n '4p')"
-    MIRROR_DIR_Q="$(printf '%s\n' "$CTX" | sed -n '5p')"
-  fi
-fi
-
-# Prefer mirrored client path for explicitly synced projects; otherwise match an existing
-# independent server workspace (`/home/claude/projects/<slug>` or `/home/claude/<slug>`).
-if [[ -n "$MIRROR_DIR_Q" ]]; then
-  CD_CMD="{ cd -L ${MIRROR_DIR_Q} 2>/dev/null || cd ${REMOTE_DIR_Q} 2>/dev/null || cd /home/claude; }"
-elif [[ "$MATCHED" == "0" && -n "$AUTO_SESSION" && "$AUTO_SESSION" != "main" && "$AUTO_SESSION" =~ ^[A-Za-z0-9_-]+$ ]]; then
+# Match an existing independent server workspace (`/home/claude/projects/<slug>` or `/home/claude/<slug>`).
+if [[ -n "$AUTO_SESSION" && "$AUTO_SESSION" != "main" && "$AUTO_SESSION" =~ ^[A-Za-z0-9_-]+$ ]]; then
   CD_CMD="{ cd /home/claude/projects/${AUTO_SESSION} 2>/dev/null || cd /home/claude/${AUTO_SESSION} 2>/dev/null || cd /home/claude; }"
 else
   CD_CMD="{ cd ${REMOTE_DIR_Q} 2>/dev/null || cd /home/claude; }"
@@ -1467,9 +1222,8 @@ if (( CLAUDE_PASSTHROUGH == 1 )); then
 
   # Non-interactive pipes (-p, --version, stdin pipes) & management subcommands (auth, doctor, mcp)
   # run directly over SSH; interactive TUI launches (claude, claude -c, claude -r, claude "<prompt>")
-  # fall through into persistent tmux so lid-close, Wi-Fi switches, screenshots & dictation all work natively.
+  # fall through into persistent tmux so lid-close, Wi-Fi switches, screenshots & file drops all work natively.
   if (( NON_INTERACTIVE == 1 || ONE_SHOT_SUBCMD == 1 )); then
-    flush_mutagen_soft "$MUT_NAME"
     REMOTE_EXEC="${CD_CMD}; export COLORTERM=truecolor BROWSER=/usr/local/bin/xdg-open; exec /usr/local/bin/claude${QUOTED_CLAUDE_ARGS:+ ${QUOTED_CLAUDE_ARGS}}"
     set +e
     if (( NON_INTERACTIVE == 1 )); then
@@ -1501,23 +1255,13 @@ if (( CLAUDE_PASSTHROUGH == 1 )); then
       echo "Frontier FAIL-CLOSED: server (${CC_EXPECTED_IPV4:-$SSH_ALIAS}) is unreachable — refusing to run local claude. Run 'frontier reconnect' or 'FRONTIER_LOCAL=1 claude'." >&2
       exit 77
     fi
-    flush_mutagen_soft "$MUT_NAME"
     exit "$RC"
   fi
 fi
 
-# Non-TTY `frontier shell` / `cc --shell` runs bash directly over SSH without tmux or OSC title escapes on stdout
+# Non-TTY `frontier shell` runs bash directly over SSH without tmux or OSC title escapes on stdout
 if (( CLAUDE_PASSTHROUGH == 0 )) && [[ ! -t 0 || ! -t 1 ]]; then
-  flush_mutagen_soft "$MUT_NAME"
   exec env TERM="$REMOTE_TERM" ssh -o BatchMode=yes -o ConnectTimeout=14 "$SSH_ALIAS" "${CD_CMD}; exec bash -l"
-fi
-
-# Synchronize once on brand-new auto-synced folders so Claude sees CLAUDE.md/.git immediately;
-# otherwise run non-blocking background flush (zero startup stall).
-if (( JUST_SYNCED_NEW == 1 )); then
-  flush_mutagen_soft "$MUT_NAME"
-else
-  flush_mutagen_bg "$MUT_NAME"
 fi
 
 SESSION="${EXPLICIT_SESSION:-$AUTO_SESSION}"
@@ -1591,7 +1335,7 @@ if (( SHELL_ONLY == 1 )); then
 else
   WANT_MODE="claude"
   CLAUDE_INVOCATION="claude${QUOTED_CLAUDE_ARGS:+ ${QUOTED_CLAUDE_ARGS}}"
-  INNER_SCRIPT="export BROWSER=/usr/local/bin/xdg-open; source /opt/frontier/architect-linux/bin/claude-wrap.bash 2>/dev/null || true; _ft0=\$SECONDS; ${CLAUDE_INVOCATION}; _frc=\$?; _frdir=\"/run/user/\$(id -u)\"; [ -d \"\$_frdir\" ] || _frdir=\"/tmp/frontier-u\$(id -u)\"; mkdir -p \"\$_frdir\" 2>/dev/null || true; _frsess=\"\$(tmux display-message -p '#S' 2>/dev/null | tr -dc 'A-Za-z0-9_-' | head -c 64 || true)\"; [ -n \"\$_frsess\" ] && printf '%s\n' \"\$_frc\" > \"\$_frdir/frontier-rc-\${_frsess}\" 2>/dev/null || true; if [ \"\$_frc\" -ne 0 ] && [ \$(( SECONDS - _ft0 )) -lt 3 ] && [ -t 0 ]; then printf '\\n[claude exited with code %s — press Enter to close] ' \"\$_frc\"; read -r -t 15 _ || true; fi; exit \"\$_frc\""
+  INNER_SCRIPT="export BROWSER=/usr/local/bin/xdg-open; _ft0=\$SECONDS; ${CLAUDE_INVOCATION}; _frc=\$?; _frdir=\"/run/user/\$(id -u)\"; [ -d \"\$_frdir\" ] || _frdir=\"/tmp/frontier-u\$(id -u)\"; mkdir -p \"\$_frdir\" 2>/dev/null || true; _frsess=\"\$(tmux display-message -p '#S' 2>/dev/null | tr -dc 'A-Za-z0-9_-' | head -c 64 || true)\"; [ -n \"\$_frsess\" ] && printf '%s\n' \"\$_frc\" > \"\$_frdir/frontier-rc-\${_frsess}\" 2>/dev/null || true; if [ \"\$_frc\" -ne 0 ] && [ \$(( SECONDS - _ft0 )) -lt 3 ] && [ -t 0 ]; then printf '\\n[claude exited with code %s — press Enter to close] ' \"\$_frc\"; read -r -t 15 _ || true; fi; exit \"\$_frc\""
   INNER_SCRIPT_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$INNER_SCRIPT")"
   TMUX_INNER=" bash -lc ${INNER_SCRIPT_Q}"
 fi

@@ -30,8 +30,8 @@ struct FrontierStatus: Codable {
     var targetLoc: String
     var hygieneOk: Bool
     var hygieneSummary: String
-    var mutagenStatus: String
-    var quarantineActive: Bool
+    var mutagenStatus: String?
+    var quarantineActive: Bool?
     var localClaudeRunning: Bool?
     var localClaudeAppRunning: Bool?
     var localBrowserExtRunning: Bool?
@@ -46,23 +46,10 @@ struct FrontierStatus: Codable {
     var tmuxSessions: [String]?
     var tmuxSessionDetails: [TmuxSessionDetail]?
     var tmuxClientsCount: Int?
-    var architectState: String?
-    var tgProxyState: String?
     var diskFreeGb: Double?
     var load1: Double?
     var updatedAt: String
     var updatedEpoch: Int?
-}
-
-struct FrontierProject: Codable {
-    var name: String
-    var local: String
-    var remote: String
-    var mutagen: String?
-}
-
-struct FrontierProjectsFile: Codable {
-    var projects: [FrontierProject]
 }
 
 struct UISockMessage: Codable {
@@ -111,7 +98,6 @@ let FRONTIER_DIR = "\(HOME)/.frontier"
 let BIN_DIR = "\(FRONTIER_DIR)/bin"
 let PATH_ENV = "\(BIN_DIR):\(HOME)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 let RUNTIME_JSON = "\(FRONTIER_DIR)/runtime-status.json"
-let PROJECTS_JSON = "\(FRONTIER_DIR)/projects.json"
 let TARGET_ENV_FILE = "\(FRONTIER_DIR)/target.env"
 let UI_SOCK_PATH = "\(FRONTIER_DIR)/ui.sock"
 
@@ -151,14 +137,6 @@ func readTargetEnv() -> [String: String] {
         }
     }
     return out
-}
-
-func loadProjects() -> [FrontierProject] {
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: PROJECTS_JSON)),
-          let pf = try? JSONDecoder().decode(FrontierProjectsFile.self, from: data) else {
-        return []
-    }
-    return pf.projects
 }
 
 func isRu() -> Bool {
@@ -210,25 +188,12 @@ func displayTildePath(_ rawPath: String) -> String {
     return rawPath
 }
 
-func formatOpenWindowTitle(session s: TmuxSessionDetail, projects: [FrontierProject]) -> String {
+func formatOpenWindowTitle(session s: TmuxSessionDetail) -> String {
     let stateLabel = s.attached > 0 ? tr("открыто", "open") : tr("в фоне", "background")
     if s.cwd.isEmpty {
         return "\(s.name) · \(stateLabel)"
     }
-    var mappedPath = s.cwd
-    var bestLen = -1
-    for p in projects {
-        let rem = p.remote.hasSuffix("/") ? String(p.remote.dropLast()) : p.remote
-        guard !rem.isEmpty else { continue }
-        if s.cwd == rem && rem.count > bestLen {
-            mappedPath = p.local
-            bestLen = rem.count
-        } else if s.cwd.hasPrefix(rem + "/") && rem.count > bestLen {
-            mappedPath = p.local + String(s.cwd.dropFirst(rem.count))
-            bestLen = rem.count
-        }
-    }
-    let place = displayTildePath(mappedPath)
+    let place = displayTildePath(s.cwd)
     let folderName = (place as NSString).lastPathComponent
     if s.name.lowercased() == place.lowercased() || s.name.lowercased() == folderName.lowercased() {
         return "\(place) · \(stateLabel)"
@@ -238,12 +203,6 @@ func formatOpenWindowTitle(session s: TmuxSessionDetail, projects: [FrontierProj
 
 func humanErrorMessage(_ raw: String, fallbackRu: String, fallbackEn: String) -> String {
     let low = raw.lowercased()
-    if low.contains("overlaps already-synced") {
-        return tr(
-            "Эта папка уже входит в другую синхронизированную папку. Сначала отключите родительскую или вложенную папку.",
-            "This folder overlaps an already-synced folder. Stop syncing the overlapping folder first."
-        )
-    }
     if low.contains("missing or stale egress/proxy flags") || low.contains("already running with") {
         return tr(
             "Окно изолированного браузера уже открыто со старыми настройками прокси. Закройте его и попробуйте снова.",
@@ -256,40 +215,7 @@ func humanErrorMessage(_ raw: String, fallbackRu: String, fallbackEn: String) ->
             "The server tunnel is currently unreachable. Click Reconnect and try again."
         )
     }
-    if low.contains("mutagen is not installed") {
-        return tr(
-            "Не установлен Mutagen для синхронизации папок. Установите: brew install mutagen-io/mutagen/mutagen",
-            "Mutagen is not installed. Run: brew install mutagen-io/mutagen/mutagen"
-        )
-    }
     return tr(fallbackRu, fallbackEn)
-}
-
-func localizeSyncStatus(_ raw: String) -> String {
-    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    let low = s.lowercased()
-    if low.contains("[conflict]") || low.contains("conflict") {
-        return tr("Конфликт файлов", "Sync conflict")
-    }
-    if low.contains("checking") {
-        return tr("Проверка папок…", "Checking folders…")
-    }
-    if low.contains("watching") {
-        return tr("Папки синхронизируются", "Folders synced")
-    }
-    if low.contains("scanning") || low.contains("staging") || low.contains("reconcil") || low.contains("saving") {
-        return tr("Синхронизация папок…", "Syncing folders…")
-    }
-    if low.contains("stopped") || low.contains("paused") {
-        return tr("Синхронизация на паузе", "Sync paused")
-    }
-    if low.contains("disconnected") || low.contains("connecting") || low.contains("halted") {
-        return tr("Синхронизация переподключается", "Sync reconnecting")
-    }
-    if low.contains("no synced") || low.contains("not configured") || s.isEmpty || s == "—" {
-        return tr("Нет подключённых папок", "No synced folders")
-    }
-    return s
 }
 
 func shellQuote(_ s: String) -> String {
@@ -492,57 +418,6 @@ func appReadyToLaunch(_ name: String) -> Bool {
     return !isQuarantinedUnapproved(path)
 }
 
-func wezTermHasFrontierConfig() -> Bool {
-    let cfg = "\(HOME)/.config/wezterm/wezterm.lua"
-    guard let text = try? String(contentsOfFile: cfg, encoding: .utf8) else { return false }
-    return text.contains("managed-by: frontier")
-}
-
-func resolveCodeCLI() -> String? {
-    let fm = FileManager.default
-    let candidates = [
-        "\(HOME)/.local/bin/code",
-        "/usr/local/bin/code",
-        "/opt/homebrew/bin/code",
-        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
-        "\(HOME)/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
-        "\(HOME)/Downloads/Visual Studio Code.app/Contents/Resources/app/bin/code",
-    ]
-    for c in candidates where fm.isExecutableFile(atPath: c) {
-        return c
-    }
-    return nil
-}
-
-func resolveCursorCLI() -> String? {
-    let fm = FileManager.default
-    let candidates = [
-        "\(HOME)/.local/bin/cursor",
-        "/usr/local/bin/cursor",
-        "/opt/homebrew/bin/cursor",
-        "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
-        "\(HOME)/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
-    ]
-    for c in candidates where fm.isExecutableFile(atPath: c) {
-        return c
-    }
-    return nil
-}
-
-func hasVSCodeInstalled() -> Bool {
-    if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.microsoft.VSCode") != nil {
-        return true
-    }
-    return resolveCodeCLI() != nil
-}
-
-func hasCursorInstalled() -> Bool {
-    if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.todesktop.230313mzl4w4u92") != nil {
-        return true
-    }
-    return resolveCursorCLI() != nil
-}
-
 func spawnDetached(_ executable: String, args: [String]) -> Bool {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: executable)
@@ -562,23 +437,6 @@ func spawnDetached(_ executable: String, args: [String]) -> Bool {
     } catch {
         return false
     }
-}
-
-func openRemoteIDE(scheme: String, remotePath: String, fallbackCLI: () -> String?) -> Bool {
-    let cleanPath = remotePath.hasPrefix("/") ? remotePath : "/\(remotePath)"
-    var allowed = CharacterSet.urlPathAllowed
-    allowed.remove(charactersIn: "?#")
-    let encodedPath = cleanPath.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanPath
-    let uri = "\(scheme)://vscode-remote/ssh-remote+\(sshAlias())\(encodedPath)"
-    let (rc, _) = runProcess("/usr/bin/open", args: [uri], timeoutSec: 8.0)
-    if rc == 0 {
-        return true
-    }
-    if let bin = fallbackCLI() {
-        let (rc2, _) = runProcess(bin, args: ["--remote", "ssh-remote+\(sshAlias())", cleanPath], timeoutSec: 10.0)
-        return rc2 == 0
-    }
-    return false
 }
 
 func runningTerminalIds() -> Set<String> {
@@ -810,8 +668,8 @@ func loadOrProbeStatus() -> FrontierStatus {
         targetLoc: env["CC_EXPECTED_CF_LOC"] ?? "VPS",
         hygieneOk: false,
         hygieneSummary: tr("Сервер недоступен", "Server unreachable"),
-        mutagenStatus: tr("Нет данных", "No data"),
-        quarantineActive: false,
+        mutagenStatus: nil,
+        quarantineActive: nil,
         localClaudeRunning: false,
         localClaudeAppRunning: false,
         localBrowserExtRunning: false,
@@ -826,8 +684,6 @@ func loadOrProbeStatus() -> FrontierStatus {
         tmuxSessions: [],
         tmuxSessionDetails: [],
         tmuxClientsCount: 0,
-        architectState: "offline",
-        tgProxyState: "offline",
         diskFreeGb: nil,
         load1: nil,
         updatedAt: "--:--:--",
@@ -1419,11 +1275,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         let supported: Bool
         switch bid {
         case "com.apple.Terminal", "com.mitchellh.ghostty", "com.googlecode.iterm2",
-             "net.kovidgoyal.kitty", "org.alacritty", "dev.warp.Warp-Stable",
-             "com.raphaelamorim.rio", "org.tabby":
+             "com.github.wez.wezterm", "net.kovidgoyal.kitty", "org.alacritty",
+             "dev.warp.Warp-Stable", "com.raphaelamorim.rio", "org.tabby":
             supported = true
-        case "com.github.wez.wezterm":
-            supported = !wezTermHasFrontierConfig()
         default:
             supported = false
         }
@@ -1579,8 +1433,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
         if let st = latest {
             let country = localizedCountryName(st.targetLoc)
-            let hasConflict = st.mutagenStatus.lowercased().contains("conflict")
-            if st.online && st.hygieneOk && !hasConflict {
+            if st.online && st.hygieneOk {
                 btn.image = symbolImage(st.claudeLoggedIn == false ? "terminal" : "terminal.fill")
                 let label = st.claudeLoggedIn == false
                     ? tr("Frontier · \(country) · нужен вход", "Frontier · \(country) · Sign in required")
@@ -1589,9 +1442,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 btn.setAccessibilityLabel(label)
             } else if st.online {
                 btn.image = symbolImage("exclamationmark.triangle.fill", tinted: .systemOrange)
-                let label = hasConflict
-                    ? tr("Frontier · конфликт синхронизации", "Frontier · Sync conflict")
-                    : tr("Frontier · проверьте сервер", "Frontier · Check server")
+                let label = tr("Frontier · проверьте сервер", "Frontier · Check server")
                 btn.toolTip = label
                 btn.setAccessibilityLabel(label)
             } else {
@@ -1677,68 +1528,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     // MARK: - Self-Evident 5-State Native macOS Menu (`menuNeedsUpdate`)
 
-    func buildFoldersSubmenu(status st: FrontierStatus?, projects: [FrontierProject]) -> NSMenu {
-        let projMenu = NSMenu()
-        let hasVSCode = hasVSCodeInstalled()
-        let hasCursor = hasCursorInstalled()
-        for proj in projects {
-            let itemSub = NSMenu()
-
-            let openClaudeIt = makeItem(tr("Открыть в Claude", "Open in Claude"), action: #selector(openProjectInClaude(_:)))
-            openClaudeIt.representedObject = [proj.local, proj.name]
-            itemSub.addItem(openClaudeIt)
-
-            let finderIt = makeItem(tr("Показать в Finder", "Reveal in Finder"), action: #selector(openProjectFinder(_:)))
-            finderIt.representedObject = proj.local
-            itemSub.addItem(finderIt)
-
-            if hasVSCode {
-                let vIt = makeItem(tr("Открыть в VS Code", "Open in VS Code"), action: #selector(openProjectVSCode(_:)))
-                vIt.representedObject = proj.remote
-                itemSub.addItem(vIt)
-            }
-            if hasCursor {
-                let cIt = makeItem(tr("Открыть в Cursor", "Open in Cursor"), action: #selector(openProjectCursor(_:)))
-                cIt.representedObject = proj.remote
-                itemSub.addItem(cIt)
-            }
-            itemSub.addItem(NSMenuItem.separator())
-            let rmIt = makeItem(tr("Отключить синхронизацию", "Stop Syncing"), action: #selector(removeProjectSync(_:)))
-            rmIt.representedObject = proj.name
-            itemSub.addItem(rmIt)
-
-            let folderParent = NSMenuItem(
-                title: displayTildePath(proj.local),
-                action: nil,
-                keyEquivalent: ""
-            )
-            folderParent.submenu = itemSub
-            projMenu.addItem(folderParent)
-        }
-        return projMenu
-    }
-
-    func addDiagnosticsSection(to menu: NSMenu, status st: FrontierStatus?, projects: [FrontierProject], allDetails: [TmuxSessionDetail]) {
+    func addDiagnosticsSection(to menu: NSMenu, status st: FrontierStatus?, allDetails: [TmuxSessionDetail]) {
         menu.addItem(NSMenuItem.separator())
         if let st = st {
             let hygShort = st.hygieneOk ? tr("только IPv4", "IPv4 only") : tr("проверить сервер", "check server")
             addDisabled(menu, "\(st.targetIp) · \(hygShort)")
         }
 
-        if !projects.isEmpty {
-            let projParent = NSMenuItem(
-                title: "\(tr("Папки", "Folders")) (\(projects.count))",
-                action: nil,
-                keyEquivalent: ""
-            )
-            projParent.submenu = buildFoldersSubmenu(status: st, projects: projects)
-            menu.addItem(projParent)
-        }
-
         if !allDetails.isEmpty {
             let sessMenu = NSMenu()
             for s in allDetails {
-                let title = formatOpenWindowTitle(session: s, projects: projects)
+                let title = formatOpenWindowTitle(session: s)
                 let openIt = makeItem(title, action: #selector(openTmuxSession(_:)))
                 openIt.representedObject = s.name
                 sessMenu.addItem(openIt)
@@ -1811,7 +1611,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         updateStatusBarAppearance()
 
         let showDiagnostics = NSEvent.modifierFlags.contains(.option)
-        let projects = loadProjects()
         let country = localizedCountryName(st?.targetLoc ?? readTargetEnv()["CC_EXPECTED_CF_LOC"] ?? "VPS")
         let allDetails: [TmuxSessionDetail] = {
             guard let st = st, st.online else { return [] }
@@ -1829,7 +1628,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             menu.addItem(NSMenuItem.separator())
             menu.addItem(makeItem(tr("Переподключить", "Reconnect"), action: #selector(forceReconnect)))
             if showDiagnostics {
-                addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
+                addDiagnosticsSection(to: menu, status: st, allDetails: allDetails)
             }
             menu.addItem(NSMenuItem.separator())
             menu.addItem(makeItem(tr("Выключить", "Turn Off"), action: #selector(toggleServerRouting)))
@@ -1847,7 +1646,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             menu.addItem(makeItem(tr("Войти в Claude…", "Sign in to Claude…"), action: #selector(openLoginInTerminal)))
             menu.addItem(makeItem("claude.ai", action: #selector(openAuthBrowser)))
             if showDiagnostics {
-                addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
+                addDiagnosticsSection(to: menu, status: st, allDetails: allDetails)
             }
             menu.addItem(NSMenuItem.separator())
             menu.addItem(makeItem(tr("Выключить", "Turn Off"), action: #selector(toggleServerRouting)))
@@ -1862,11 +1661,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             addDisabled(menu, country)
         }
 
-        let hasConflict = st.mutagenStatus.lowercased().contains("conflict")
         if !st.hygieneOk {
             menu.addItem(makeItem(tr("Проверить сервер…", "Check Server…"), action: #selector(openHygieneCheck)))
-        } else if hasConflict {
-            menu.addItem(makeItem(tr("Конфликт синхронизации…", "Sync Conflict…"), action: #selector(openSyncConflicts)))
         }
 
         menu.addItem(NSMenuItem.separator())
@@ -1900,7 +1696,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
 
         if showDiagnostics {
-            addDiagnosticsSection(to: menu, status: st, projects: projects, allDetails: allDetails)
+            addDiagnosticsSection(to: menu, status: st, allDetails: allDetails)
         }
 
         menu.addItem(NSMenuItem.separator())
@@ -2098,130 +1894,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         }
     }
 
-    @objc func openFolderInClaude() {
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSOpenPanel()
-        panel.title = tr("Выберите папку проекта", "Choose a Project Folder")
-        panel.prompt = tr("Открыть", "Open")
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-
-        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
-        let folderPath = folderURL.path
-        setTransientBadge("arrow.triangle.2.circlepath")
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let matchedProj = loadProjects().first { proj in
-                let base = proj.local.hasSuffix("/") ? String(proj.local.dropLast()) : proj.local
-                return folderPath == base || folderPath.hasPrefix(base + "/")
-            }
-            if matchedProj == nil {
-                let (rc, out) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folderPath], timeoutSec: 40.0)
-                if rc != 0 {
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.clearTransientBadge()
-                        let msg = humanErrorMessage(out, fallbackRu: "Не удалось подключить папку к синхронизации.", fallbackEn: "Could not sync this folder.")
-                        self.showNativeErrorAlert(tr("Не удалось подключить папку", "Could Not Sync Folder"), msg)
-                    }
-                    return
-                }
-            }
-            if let mp = matchedProj {
-                let base = mp.local.hasSuffix("/") ? String(mp.local.dropLast()) : mp.local
-                let normFolder = folderPath.hasSuffix("/") ? String(folderPath.dropLast()) : folderPath
-                if normFolder == base && self?.focusExistingSessionTerminal(mp.name, exactOnly: false) == true {
-                    DispatchQueue.main.async {
-                        self?.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.0)
-                    }
-                    return
-                }
-            }
-            let cmd = "cd \(shellQuote(folderPath)) && { clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))); }"
-            let ok = openCommandInTerminal(cmd)
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if ok {
-                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
-                    self.manualRefresh()
-                } else {
-                    self.clearTransientBadge()
-                    self.showNativeErrorAlert(
-                        tr("Не удалось открыть терминал", "Could Not Open Terminal"),
-                        tr("Перейдите в папку в терминале и выполните: claude", "Open the folder in Terminal and run: claude")
-                    )
-                }
-            }
-        }
-    }
-
-    @objc func addProjectFolder() {
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSOpenPanel()
-        panel.title = tr("Выберите папку проекта для синхронизации", "Choose a Project Folder to Sync")
-        panel.prompt = tr("Подключить", "Sync Folder")
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-
-        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
-        let folderPath = folderURL.path
-        setTransientBadge("arrow.triangle.2.circlepath")
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (rc, out) = runProcess(resolveHelper("frontier"), args: ["sync", "add", folderPath], timeoutSec: 40.0)
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
-                    self.manualRefresh()
-                } else {
-                    self.clearTransientBadge()
-                    let msg = humanErrorMessage(out, fallbackRu: "Не удалось подключить папку к синхронизации.", fallbackEn: "Could not sync this folder.")
-                    self.showNativeErrorAlert(tr("Не удалось подключить папку", "Could Not Sync Folder"), msg)
-                }
-            }
-        }
-    }
-
-    @objc func removeProjectSync(_ sender: NSMenuItem) {
-        guard let projName = sender.representedObject as? String, !projName.isEmpty else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = tr("Остановить синхронизацию «\(projName)»?", "Stop syncing “\(projName)”?")
-        alert.informativeText = tr(
-            "Файлы останутся и на Mac, и на сервере, но изменения перестанут синхронизироваться.",
-            "Files remain on both your Mac and the server, but changes will stop syncing."
-        )
-        let cancelBtn = alert.addButton(withTitle: tr("Отмена", "Cancel"))
-        cancelBtn.keyEquivalent = "\u{1b}"
-        alert.addButton(withTitle: tr("Остановить", "Stop Syncing"))
-
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
-        setTransientBadge("arrow.triangle.2.circlepath")
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (rc, _) = runProcess(resolveHelper("frontier"), args: ["sync", "rm", projName], timeoutSec: 20.0)
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if rc == 0 {
-                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen)
-                    self.manualRefresh()
-                } else {
-                    self.clearTransientBadge()
-                    self.showNativeErrorAlert(
-                        tr("Не удалось остановить синхронизацию", "Could Not Stop Syncing"),
-                        projName
-                    )
-                }
-            }
-        }
-    }
-
     @objc func toggleCuaBridge() {
         let currentlyEnabled = latest?.cuaBridgeEnabled ?? true
         let action = currentlyEnabled ? "off" : "on"
@@ -2249,11 +1921,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
     @objc func openHygieneCheck() {
         let cmd = "\(shellQuote(resolveHelper("frontier"))) hygiene; read -r -p 'Enter…' _"
-        DispatchQueue.global(qos: .userInitiated).async { _ = openCommandInTerminal(cmd) }
-    }
-
-    @objc func openSyncConflicts() {
-        let cmd = "\(shellQuote(resolveHelper("frontier"))) sync conflicts; read -r -p 'Enter…' _"
         DispatchQueue.global(qos: .userInitiated).async { _ = openCommandInTerminal(cmd) }
     }
 
@@ -2424,24 +2091,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         return false
     }
 
-    @objc func openProjectInClaude(_ sender: NSMenuItem) {
-        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
-        let folderPath = pair[0]
-        let projName = pair[1]
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if self?.focusExistingSessionTerminal(projName, exactOnly: false) == true {
-                return
-            }
-            let cmd = "cd \(shellQuote(folderPath)) && { clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))); }"
-            if !openCommandInTerminal(cmd) {
-                self?.showNativeErrorAlert(
-                    tr("Не удалось открыть терминал", "Could Not Open Terminal"),
-                    tr("Перейдите в папку в терминале и выполните: claude", "Open the folder in Terminal and run: claude")
-                )
-            }
-        }
-    }
-
     @objc func openTmuxSession(_ sender: NSMenuItem) {
         guard let sessionName = sender.representedObject as? String, isValidSessionName(sessionName) else { return }
         let cmd = "clear 2>/dev/null || true; exec \(shellQuote(resolveHelper("frontier-shell"))) -- \(shellQuote(sessionName))"
@@ -2472,43 +2121,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 }
             }
         }
-    }
-
-    @objc func openProjectVSCode(_ sender: NSMenuItem) {
-        guard let remote = sender.representedObject as? String else { return }
-        setTransientBadge("arrow.triangle.2.circlepath")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let ok = openRemoteIDE(scheme: "vscode", remotePath: remote, fallbackCLI: resolveCodeCLI)
-            DispatchQueue.main.async {
-                if ok {
-                    self?.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.2)
-                } else {
-                    self?.clearTransientBadge()
-                    self?.showNativeErrorAlert(tr("VS Code не открылся", "Could Not Open VS Code"), tr("Убедитесь, что установлен VS Code с расширением Remote-SSH.", "Make sure VS Code and the Remote-SSH extension are installed."))
-                }
-            }
-        }
-    }
-
-    @objc func openProjectCursor(_ sender: NSMenuItem) {
-        guard let remote = sender.representedObject as? String else { return }
-        setTransientBadge("arrow.triangle.2.circlepath")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let ok = openRemoteIDE(scheme: "cursor", remotePath: remote, fallbackCLI: resolveCursorCLI)
-            DispatchQueue.main.async {
-                if ok {
-                    self?.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.2)
-                } else {
-                    self?.clearTransientBadge()
-                    self?.showNativeErrorAlert(tr("Cursor не открылся", "Could Not Open Cursor"), tr("Убедитесь, что установлен Cursor с поддержкой Remote-SSH.", "Make sure Cursor and Remote-SSH are installed."))
-                }
-            }
-        }
-    }
-
-    @objc func openProjectFinder(_ sender: NSMenuItem) {
-        guard let dir = sender.representedObject as? String else { return }
-        DispatchQueue.global().async { _ = runProcess("/usr/bin/open", args: [dir]) }
     }
 
     @objc func openAuthBrowser() {

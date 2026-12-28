@@ -18,5 +18,5 @@ This Linux server is the single IPv4 host for Claude Code.
 
 ## Boundaries
 - Do not set `ANTHROPIC_BASE_URL`, `HTTP_PROXY`, `HTTPS_PROXY`, `ANTHROPIC_API_KEY`, or `CLAUDE_CONFIG_DIR` (`cc-hygiene` exits with code `77`).
-- Do not copy `~/.claude.json` from a laptop onto the server, and do not modify `/usr/local/bin/cc-hygiene`, `/etc/nftables.conf`, `/etc/architect-secrets/`, or `/home/claude/.claude/settings.json`.
+- Do not copy `~/.claude.json` from a laptop onto the server, and do not modify `/usr/local/bin/cc-hygiene`, `/etc/nftables.conf`, `/etc/claude-code/`, or `/home/claude/.claude/settings.json`.
 - Keep secrets, tokens, and `Co-Authored-By: Claude` trailers out of Git commits.

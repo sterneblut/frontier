@@ -168,8 +168,6 @@ cleanup_deploy() {
     prev_t=$(readlink -f /opt/frontier/previous 2>/dev/null || true)
     if [[ -n "$prev_t" && -d "$prev_t" ]]; then
       ln -sfnT "$prev_t" /opt/frontier/current 2>/dev/null || true
-      ln -sfnT /opt/frontier/current/vps-stack/owner-mechanisms /opt/frontier/owner-mechanisms 2>/dev/null || true
-      ln -sfnT /opt/frontier/current/vps-stack/architect-linux /opt/frontier/architect-linux 2>/dev/null || true
     fi
     exit 86
   fi
@@ -183,8 +181,7 @@ install -d -m 755 /opt/frontier/releases "$REL_DIR"
 tar -xzf "$REMOTE_TAR" -C "$REL_DIR"
 find "/home/${ADMIN_USER}" /root -maxdepth 1 -type f -name '.frontier-rel.*.tar.gz' -mmin +60 -delete 2>/dev/null || true
 
-chmod 755 "$REL_DIR"/vps-stack/owner-mechanisms/hooks/*.py "$REL_DIR"/vps-stack/architect-linux/bin/arch "$REL_DIR"/vps/bin/* "$REL_DIR"/iac/cc-hygiene.sh
-(cd "$REL_DIR/vps-stack/architect-linux" && /usr/local/bin/bun install --production --frozen-lockfile --ignore-scripts) >/dev/null
+chmod 755 "$REL_DIR"/vps/bin/* "$REL_DIR"/iac/cc-hygiene.sh
 chown -R root:root "$REL_DIR"
 
 python3 - "$REL_DIR/RELEASE.json" "$SHA" "$SHORT_SHA" "$CI_URL" "$TREE_SHA256" <<'PY'
@@ -202,6 +199,7 @@ with open(out, "w", encoding="utf-8") as f:
 PY
 chmod 644 "$REL_DIR/RELEASE.json"
 
+PREV_TARGET=""
 if [[ -L /opt/frontier/current ]]; then
   PREV_TARGET=$(readlink -f /opt/frontier/current || true)
   if [[ -n "$PREV_TARGET" && "$PREV_TARGET" != "$REL_DIR" && -d "$PREV_TARGET" ]]; then
@@ -211,13 +209,15 @@ fi
 
 ln -sfnT "$REL_DIR" /opt/frontier/current
 SWAPPED=1
-for _link_pair in "owner-mechanisms:vps-stack/owner-mechanisms" "architect-linux:vps-stack/architect-linux"; do
-  _lname="${_link_pair%%:*}"
-  _lrel="${_link_pair#*:}"
-  [[ -e "/opt/frontier/${_lname}" && ! -L "/opt/frontier/${_lname}" ]] && rm -rf "/opt/frontier/${_lname}"
-  ln -sfnT "/opt/frontier/current/${_lrel}" "/opt/frontier/${_lname}"
-done
-ln -sfn /opt/frontier/architect-linux/bin/arch /usr/local/bin/archi
+# Keep legacy hook symlinks alive only while a pre-upgrade claude-real session is still running in memory
+if pgrep -u claude -f 'claude-real' >/dev/null 2>&1; then
+  if [[ -n "$PREV_TARGET" && -d "$PREV_TARGET/vps-stack" ]]; then
+    [[ -d "$PREV_TARGET/vps-stack/owner-mechanisms" ]] && ln -sfnT "$PREV_TARGET/vps-stack/owner-mechanisms" /opt/frontier/owner-mechanisms
+    [[ -d "$PREV_TARGET/vps-stack/architect-linux" ]] && ln -sfnT "$PREV_TARGET/vps-stack/architect-linux" /opt/frontier/architect-linux
+  fi
+else
+  rm -f /opt/frontier/owner-mechanisms /opt/frontier/architect-linux /usr/local/bin/archi /usr/local/bin/cc-whisper /usr/local/libexec/cc-hygiene-alert
+fi
 
 chown root:root /usr/local/bin /usr/local/lib 2>/dev/null || true
 chmod 755 /usr/local/bin /usr/local/lib 2>/dev/null || true
@@ -248,13 +248,12 @@ install -m 755 "$REL_DIR/vps/bin/pbcopy" /usr/local/bin/pbcopy
 [[ -f "$REL_DIR/vps/bin/pbpaste" ]] && install -m 755 "$REL_DIR/vps/bin/pbpaste" /usr/local/bin/pbpaste
 install -m 755 "$REL_DIR/vps/bin/cc-notify" /usr/local/bin/cc-notify
 install -m 755 "$REL_DIR/vps/bin/cc-prompt-guard.py" /usr/local/bin/cc-prompt-guard.py
+[[ -f "$REL_DIR/vps/bin/cc-tool-guard.py" ]] && install -m 755 "$REL_DIR/vps/bin/cc-tool-guard.py" /usr/local/bin/cc-tool-guard.py
 install -m 755 "$REL_DIR/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-inspect
 install -m 755 "$REL_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
-install -m 755 "$REL_DIR/vps/bin/cc-whisper" /usr/local/bin/cc-whisper
 [[ -f "$REL_DIR/vps/bin/cc-cua-mcp" ]] && install -m 755 "$REL_DIR/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
 [[ -f "$REL_DIR/vps/bin/cc-x11-clip-sync.py" ]] && install -m 755 "$REL_DIR/vps/bin/cc-x11-clip-sync.py" /usr/local/bin/cc-x11-clip-sync
 install -m 755 "$REL_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
-[[ -f "$REL_DIR/iac/configs/cc-hygiene-alert.sh" ]] && install -m 750 -o root -g architect "$REL_DIR/iac/configs/cc-hygiene-alert.sh" /usr/local/libexec/cc-hygiene-alert
 [[ -f "$REL_DIR/iac/configs/cc-safe-write.py" ]] && install -m 755 -o root -g root "$REL_DIR/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
 
 # Ensure 24/7 VPS Computer Use desktop packages (openbox + AT-SPI + cua-driver) & user units
@@ -425,14 +424,8 @@ fi
 [[ -f "$REL_DIR/iac/configs/cc-hygiene-monitor.timer" ]] && install -m 644 "$REL_DIR/iac/configs/cc-hygiene-monitor.timer" /etc/systemd/system/cc-hygiene-monitor.timer
 [[ -f "$REL_DIR/iac/configs/cc-hygiene-asn.service" ]] && install -m 644 "$REL_DIR/iac/configs/cc-hygiene-asn.service" /etc/systemd/system/cc-hygiene-asn.service
 [[ -f "$REL_DIR/iac/configs/cc-hygiene-asn.timer" ]] && install -m 644 "$REL_DIR/iac/configs/cc-hygiene-asn.timer" /etc/systemd/system/cc-hygiene-asn.timer
-[[ -f "$REL_DIR/iac/configs/sapfir-tg-proxy.service" ]] && install -m 644 "$REL_DIR/iac/configs/sapfir-tg-proxy.service" /etc/systemd/system/sapfir-tg-proxy.service
-if [[ -f "$REL_DIR/iac/configs/sapfir-architect.service" ]]; then
-  sed \
-    -e "s|__EXPECTED_TZ__|${CUR_TZ}|g" \
-    -e "s|__VPS_LOCALE__|${VPS_LOCALE}|g" \
-    "$REL_DIR/iac/configs/sapfir-architect.service" > /etc/systemd/system/sapfir-architect.service
-  chmod 644 /etc/systemd/system/sapfir-architect.service
-fi
+systemctl disable --now sapfir-architect.service sapfir-tg-proxy.service 2>/dev/null || true
+rm -f /etc/systemd/system/sapfir-architect.service /etc/systemd/system/sapfir-tg-proxy.service
 SSH_PORT_443=1
 if ss -H -tlnp 'sport = :443' 2>/dev/null | grep -vqE 'sshd|systemd'; then
   SSH_PORT_443=0
@@ -468,24 +461,7 @@ chmod 644 "$HOME/.config/user-tmpfiles.d/frontier-inbox.conf"
   sudo -u claude XDG_RUNTIME_DIR="/run/user/${CLAUDE_UID}" systemctl --user enable --now systemd-tmpfiles-clean.timer 2>/dev/null || true
 fi
 
-# Migrate Architect config & legacy owner-voice into root-owned /etc directories safely
-if [[ ! -f /etc/architect-secrets/config.local.json ]]; then
-  if [[ -f /home/claude/.architect/config.local.json && ! -L /home/claude/.architect && ! -L /home/claude/.architect/config.local.json && "$(stat -c %u /home/claude/.architect/config.local.json 2>/dev/null || echo 9999)" == "0" ]]; then
-    install -m 640 -o root -g claude /home/claude/.architect/config.local.json /etc/architect-secrets/config.local.json
-  elif [[ -f "$REL_DIR/iac/configs/architect-vps.config.json" ]]; then
-    install -m 640 -o root -g claude "$REL_DIR/iac/configs/architect-vps.config.json" /etc/architect-secrets/config.local.json
-  fi
-fi
-if [[ -x /usr/local/libexec/cc-safe-write ]]; then
-  /usr/bin/python3 -I /usr/local/libexec/cc-safe-write --unlink /home/claude ".architect/config.local.json" || true
-fi
-install -d -m 755 -o root -g root /etc/claude-code /etc/claude-code/owner-voice
-if [[ ! -f /etc/claude-code/owner-voice/APPROACH.md && -f /home/claude/owner-voice/APPROACH.md && ! -L /home/claude && ! -L /home/claude/owner-voice && ! -L /home/claude/owner-voice/APPROACH.md && "$(stat -c %u /home/claude/owner-voice/APPROACH.md 2>/dev/null || echo 9999)" == "0" ]]; then
-  install -m 644 -o root -g claude /home/claude/owner-voice/APPROACH.md /etc/claude-code/owner-voice/APPROACH.md
-  if [[ -f /home/claude/owner-voice/PYRAMID.md && ! -L /home/claude/owner-voice/PYRAMID.md && "$(stat -c %u /home/claude/owner-voice/PYRAMID.md 2>/dev/null || echo 9999)" == "0" ]]; then
-    install -m 644 -o root -g claude /home/claude/owner-voice/PYRAMID.md /etc/claude-code/owner-voice/PYRAMID.md
-  fi
-fi
+install -d -m 755 -o root -g root /etc/claude-code
 
 if [[ -f "$REL_DIR/iac/configs/nftables.conf" ]] && nft -c -f "$REL_DIR/iac/configs/nftables.conf" >/dev/null 2>&1; then
   install -m 644 "$REL_DIR/iac/configs/nftables.conf" /etc/nftables.conf
@@ -567,10 +543,6 @@ PY
 install -d -m 755 /etc/claude-code
 MANAGED_TMPL="$REL_DIR/iac/configs/managed-settings-vps.json"
 SETTINGS_TMPL="$REL_DIR/iac/configs/claude-settings-vps.json"
-if [[ -f /etc/claude-code/owner-voice/APPROACH.md ]]; then
-  [[ -f "$REL_DIR/iac/configs/managed-settings-owner.json" ]] && MANAGED_TMPL="$REL_DIR/iac/configs/managed-settings-owner.json"
-  [[ -f "$REL_DIR/iac/configs/claude-settings-owner.json" ]] && SETTINGS_TMPL="$REL_DIR/iac/configs/claude-settings-owner.json"
-fi
 NEW_MANAGED_SHA=""
 if [[ -f "$MANAGED_TMPL" ]]; then
   python3 - "$MANAGED_TMPL" "$STAGE_DIR/managed-settings.json" "$CUR_TZ" <<'PY'
@@ -583,14 +555,10 @@ open(dst, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=Fals
 PY
   NEW_MANAGED_SHA=$(sha256sum "$STAGE_DIR/managed-settings.json" | awk '{print $1}')
   install -m 644 -o root -g root "$STAGE_DIR/managed-settings.json" /etc/claude-code/managed-settings.json
-  printf '{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"'\''/usr/local/bin/bun'\'' '\''/opt/frontier/architect-linux/src/hook.ts'\''","timeout":15}]}]}}\n' > "$STAGE_DIR/worker-settings.json"
-  install -m 644 -o root -g root "$STAGE_DIR/worker-settings.json" /etc/claude-code/worker-settings.json
+  rm -f /etc/claude-code/worker-settings.json
 fi
 
 cp "$REL_DIR/iac/configs/CLAUDE-vps.md" "$STAGE_DIR/CLAUDE.md"
-if [[ -f /etc/claude-code/owner-voice/APPROACH.md ]]; then
-  printf '\n- Follow `/etc/claude-code/owner-voice/APPROACH.md` (and `PYRAMID.md` if installed); managed hooks in `/etc/claude-code/managed-settings.json` enforce review gates automatically.\n' >> "$STAGE_DIR/CLAUDE.md"
-fi
 /usr/bin/python3 -I /usr/local/libexec/cc-safe-write "$STAGE_DIR/CLAUDE.md" /home/claude ".claude/CLAUDE.md" 644 root:claude --dir-uid-gid claude:claude --immutable
 
 if [[ -f "$SETTINGS_TMPL" && -r /etc/cc-hygiene/config.env ]]; then
@@ -665,8 +633,17 @@ try:
             if isinstance(old_env, dict) and old_env.get("CLAUDE_CODE_EFFORT_LEVEL") in ("low", "medium", "high", "max"):
                 preserved["effort"] = old_env["CLAUDE_CODE_EFFORT_LEVEL"]
             old_perms = old.get("permissions")
-            if isinstance(old_perms, dict) and old_perms.get("defaultMode") in ("plan", "auto"):
+            if isinstance(old_perms, dict) and old_perms.get("defaultMode") in ("acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"):
                 preserved["mode"] = old_perms["defaultMode"]
+            old_plugins = old.get("enabledPlugins")
+            if isinstance(old_plugins, dict):
+                clean_p = {str(k): bool(v) for k, v in old_plugins.items() if str(k) != "ponytail@ponytail"}
+                if clean_p:
+                    preserved["enabledPlugins"] = clean_p
+            if isinstance(old.get("skipAutoPermissionPrompt"), bool):
+                preserved["skipAutoPermissionPrompt"] = old["skipAutoPermissionPrompt"]
+            if isinstance(old.get("autoContinueAtUsageLimit"), bool):
+                preserved["autoContinueAtUsageLimit"] = old["autoContinueAtUsageLimit"]
 except Exception:
     pass
 
@@ -681,6 +658,12 @@ if "effort" in preserved:
     d.setdefault("env", {})["CLAUDE_CODE_EFFORT_LEVEL"] = preserved["effort"]
 if "mode" in preserved:
     d.setdefault("permissions", {})["defaultMode"] = preserved["mode"]
+if "enabledPlugins" in preserved:
+    d["enabledPlugins"] = preserved["enabledPlugins"]
+if "skipAutoPermissionPrompt" in preserved:
+    d["skipAutoPermissionPrompt"] = preserved["skipAutoPermissionPrompt"]
+if "autoContinueAtUsageLimit" in preserved:
+    d["autoContinueAtUsageLimit"] = preserved["autoContinueAtUsageLimit"]
 
 open(dst_p, "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 PY
@@ -703,6 +686,8 @@ for line in lines:
     elif line.startswith("EXPECTED_MANAGED_SETTINGS_SHA256="):
         out.append(f'EXPECTED_MANAGED_SETTINGS_SHA256="{m_sha}"\n')
         seen_ms = True
+    elif line.startswith("ALERT_HELPER="):
+        out.append('ALERT_HELPER=""\n')
     else:
         out.append(line)
 if not seen_s:
@@ -725,13 +710,20 @@ except Exception:
 PY
 fi
 
-# Prune old releases (keep newest 5, never deleting current or previous)
+# Prune old releases (keep newest 5, never deleting current, previous, or active legacy hook target)
 CUR_REAL=$(readlink -f /opt/frontier/current 2>/dev/null || true)
 PREV_REAL=$(readlink -f /opt/frontier/previous 2>/dev/null || true)
 python3 - "$CUR_REAL" "$PREV_REAL" <<'PY'
 import os, shutil, sys
 keep = {p for p in sys.argv[1:3] if p}
 rel_root = "/opt/frontier/releases"
+for legacy in ("/opt/frontier/owner-mechanisms", "/opt/frontier/architect-linux"):
+    if os.path.islink(legacy):
+        rp = os.path.realpath(legacy)
+        if rp.startswith(rel_root + "/"):
+            parts = rp[len(rel_root) + 1:].split("/", 1)
+            if parts and parts[0]:
+                keep.add(os.path.join(rel_root, parts[0]))
 entries = []
 for name in os.listdir(rel_root):
     p = os.path.join(rel_root, name)
@@ -743,18 +735,11 @@ for _, p in entries[5:]:
         shutil.rmtree(p, ignore_errors=True)
 PY
 
-if systemctl is-active --quiet sapfir-tg-proxy.service; then
-  systemctl restart sapfir-tg-proxy.service
-fi
-if systemctl is-active --quiet sapfir-architect.service; then
-  systemctl restart sapfir-architect.service
-fi
-
 /usr/local/bin/cc-hygiene verify
 sudo -u claude -H bash -lc '
   set -euo pipefail
-  OUT=$(printf "{\"hook_event_name\":\"SessionStart\",\"source\":\"compact\",\"cwd\":\"/home/claude\",\"session_id\":\"deploy-smoke\"}" | python3 -I /opt/frontier/owner-mechanisms/hooks/session_memory.py)
-  python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"hookSpecificOutput\"][\"additionalContext\"]" "$OUT"
+  OUT=$(printf "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"/etc/cc-hygiene/config.env\"},\"cwd\":\"/home/claude\"}" | python3 -I /usr/local/bin/cc-tool-guard.py)
+  python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"hookSpecificOutput\"][\"permissionDecision\"] == \"deny\"" "$OUT"
 '
 cat /opt/frontier/current/RELEASE.json
 echo "DEPLOY_ATOMIC_OK (${SHORT_SHA})"
