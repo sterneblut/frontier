@@ -17,7 +17,7 @@ Sessions stay alive on one static IPv4 server while your computer keeps native c
 
 You move Claude Code to a Linux server so every request to Anthropic leaves from one static IPv4 and long runs survive closing the lid. Plain SSH breaks the feel right away: terminals freeze after Wi-Fi switches, screenshots do not paste, `open report.pdf` fails, `localhost:3000` stays stuck on the server, and signing into `claude.ai` or running local `Claude.app` mixes a second IP into the account.
 
-Frontier wires the server and your computer together using the official native Claude Code binary and standard SSH, Mosh, `tmux`, Mutagen and `nftables`.
+Frontier wires the server and your computer together using the official native Claude Code binary and standard SSH, Mosh, `tmux`, `rsync` and `nftables`.
 
 ## What you get
 
@@ -28,7 +28,7 @@ Frontier wires the server and your computer together using the official native C
 - **Clipboard, screenshots, files and dictation.** `Cmd+V` / `Ctrl+V` pastes screenshots on demand in `Terminal.app`, Ghostty, iTerm2, WezTerm, Kitty, Alacritty and Warp. Drag 1–20 files or folders from Finder straight into the terminal or onto the menu bar icon to upload one-way and rewrite paths automatically. Server `pbcopy` and `tmux` copy back to your clipboard even in `Terminal.app`. macOS Dictation (`Fn Fn`) works inline, and `frontier dictate` runs offline Whisper.
 - **`open`, `to-mac`, `code .` and `localhost` work locally.** `open report.pdf` previews safe files and URLs locally; `to-mac <file_or_dir>` (or `open -R`) delivers any file or folder of any size straight to `~/Downloads` and reveals it in Finder; `code src/app.ts:42` and `cursor .` open locally over Remote-SSH. Server dev ports appear on `localhost:<port>` automatically, with a QR code for your phone over local Wi-Fi.
 - **Quiet macOS menu bar app.** `Frontier.app` sits as a clean icon showing server location and latency, with `New Terminal`, `claude.ai`, live `localhost:<port>` links when a dev server is running, and `Turn Off` (drop files or folders onto the icon to upload; hold `Option` for IP, sessions, Computer Use and reconnect).
-- **Optional 24/7 Telegram control.** Linux port of [Architect](https://github.com/sternblut/architect) with the bot token isolated under a separate system user behind a local proxy.
+- **Optional 24/7 Telegram control.** Linux port of [Architect](https://github.com/sterneblut/architect) with the bot token isolated under a separate system user behind a local proxy.
 - **Safe updates, rollback and server moves.** `frontier update` deploys CI-verified commits atomically, `frontier rollback` reverts cleanly, and `frontier migrate <new-ip>` backs up transcripts with `age`, signs out on the old host and rebuilds on the new server.
 
 ## Quick start

@@ -2757,7 +2757,7 @@ EXPECTED_SETTINGS_SHA256=""
             cases = [
                 ("my_api", "my-api"),
                 ("next.js-app", "next-js-app"),
-                ("лендос сапфир", "lendos-sapfir"),
+                ("мой проект", "moy-proekt"),
                 ("日本語プロジェクト", None),
             ]
             for folder_name, expected_slug in cases:
@@ -2772,7 +2772,7 @@ EXPECTED_SETTINGS_SHA256=""
                 self.assertEqual(p_ok.returncode, 0, f"{folder_name}: {p_ok.stderr}")
             projs = json.loads(pf.read_text(encoding="utf-8"))["projects"]
             names = [p["name"] for p in projs]
-            self.assertEqual(names[:3], ["my-api", "next-js-app", "lendos-sapfir"])
+            self.assertEqual(names[:3], ["my-api", "next-js-app", "moy-proekt"])
             self.assertTrue(names[3].startswith("proj-"), names[3])
             for p_entry in projs:
                 self.assertRegex(p_entry["mutagen"], r"^frontier-[A-Za-z0-9-]+$")
@@ -3805,7 +3805,7 @@ elif args and args[0] == "kill-session":
                 self.assertTrue(r_f.get("ok"), r_f)
                 self.assertEqual(r_f.get("route"), "pull-downloads")
 
-                r_d = mod2.handle_payload({"action": "pull_to_downloads", "remote_path": "/home/claude/projects/dashbord", "is_dir": True})
+                r_d = mod2.handle_payload({"action": "pull_to_downloads", "remote_path": "/home/claude/projects/webapp", "is_dir": True})
                 self.assertTrue(r_d.get("ok"), r_d)
                 self.assertTrue(r_d.get("is_dir"))
 

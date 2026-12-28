@@ -57,7 +57,7 @@ claude
 
 ## 5. Бот-архитектор в Telegram (по желанию)
 
-В комплект входит Linux-порт [Архитектора](https://github.com/sternblut/architect): токен бота хранится отдельно в `/etc/architect-secrets/private/telegram-bot.token` (`architect:architect 0600`) за локальным прокси (`127.0.0.1:47301`).
+В комплект входит Linux-порт [Архитектора](https://github.com/sterneblut/architect): токен бота хранится отдельно в `/etc/architect-secrets/private/telegram-bot.token` (`architect:architect 0600`) за локальным прокси (`127.0.0.1:47301`).
 
 ```sh
 frontier telegram setup

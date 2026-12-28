@@ -57,7 +57,7 @@ By default, server workspaces under `/home/claude` are **independent** of local 
 
 ## 5. Optional 24/7 Telegram bot (Architect)
 
-Frontier includes a Linux port of [Architect](https://github.com/sternblut/architect) with the bot token isolated in `/etc/architect-secrets/private/telegram-bot.token` (`architect:architect 0600`) behind a local proxy (`127.0.0.1:47301`).
+Frontier includes a Linux port of [Architect](https://github.com/sterneblut/architect) with the bot token isolated in `/etc/architect-secrets/private/telegram-bot.token` (`architect:architect 0600`) behind a local proxy (`127.0.0.1:47301`).
 
 ```sh
 frontier telegram setup
