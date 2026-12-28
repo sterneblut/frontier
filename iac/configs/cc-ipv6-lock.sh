@@ -89,7 +89,7 @@ while IFS= read -r raw_iface; do
   iface="${raw_iface%%@*}"
   [[ -n "$iface" && "$iface" != "lo" ]] || continue
   # sysctl treats '.' as path separator; VLAN names like eth0.100 require '/'
-  sysctl_iface="${iface//./\/}"
+  sysctl_iface="${iface//.//}"
   sysctl -w "net.ipv6.conf.${sysctl_iface}.disable_ipv6=1" >/dev/null 2>&1 || true
   sysctl -w "net.ipv6.conf.${sysctl_iface}.accept_ra=0" >/dev/null 2>&1 || true
   ip -6 addr flush dev "$iface" scope global 2>/dev/null || true
