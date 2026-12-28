@@ -3910,6 +3910,213 @@ elif args and args[0] == "kill-session":
         self.assertIn('_ORIG_UMASK="$(umask)"\numask 077', fs_src)
         self.assertIn('( umask "${{_ORIG_UMASK:-022}}"; tmux new-session', fs_src)
 
+    def test_wave95_pull_req_id_coalescing_rsync_resume_and_reconnect_grace(self) -> None:
+        import importlib.util
+        import socket
+        import threading
+        import time
+        from unittest import mock
+
+        push_src = (REPO / "mac" / "bin" / "cc-push-drop-file").read_text(encoding="utf-8")
+        cli_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
+        fs_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        xdg_src = (REPO / "vps" / "bin" / "xdg-open").read_text(encoding="utf-8")
+        self.assertIn("--partial", push_src)
+        self.assertIn("RS_RC == 12 || RS_RC == 30 || RS_RC == 255", push_src)
+        self.assertIn("PULL_RC == 12 || PULL_RC == 30 || PULL_RC == 255", cli_src)
+        self.assertIn("for _ in range(5):", fs_src)
+        self.assertIn('"req_id": secrets.token_hex(16)', xdg_src)
+        self.assertIn("CC_BRIDGE_RETRY_SEC", xdg_src)
+        self.assertNotIn("CC_MAC_BRIDGE_RETRY_SEC", xdg_src)
+
+        spec = importlib.util.spec_from_file_location("cc_mac_bridge_w95", REPO / "mac" / "bin" / "cc-mac-bridge.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            dl_dir = Path(td) / "Downloads"
+            dl_dir.mkdir()
+            old_env = {k: os.environ.get(k) for k in ("CC_BRIDGE_DRY_RUN", "CC_BRIDGE_DOWNLOADS_DIR")}
+            os.environ["CC_BRIDGE_DRY_RUN"] = "0"
+            os.environ["CC_BRIDGE_DOWNLOADS_DIR"] = str(dl_dir)
+            try:
+                # 1. Concurrent pull_to_downloads calls with identical req_id coalesce into ONE rsync,
+                #    supersede prior dead-socket waiters immediately, AND survive rsync exit 255 -> 0!
+                rsync_calls = []
+                started_ev = threading.Event()
+                release_ev = threading.Event()
+
+                def fake_run(cmd, **kwargs):
+                    if cmd and cmd[0] == "rsync":
+                        rsync_calls.append(cmd)
+                        started_ev.set()
+                        if len(rsync_calls) == 1:
+                            release_ev.wait(timeout=3.0)
+                            return subprocess.CompletedProcess(cmd, 255, "", "Broken pipe")
+                        dst = Path(cmd[-1].rstrip("/"))
+                        (dst / "ok.txt").write_text("hello", encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                req_id = "0123456789abcdef0123456789abcdef"
+                results: list[dict] = []
+                with mock.patch.object(mod.subprocess, "run", side_effect=fake_run), \
+                     mock.patch.object(mod.subprocess, "check_output", return_value="rsync version 3.2.7"), \
+                     mock.patch.object(mod.shutil, "which", return_value="/usr/bin/rsync"), \
+                     mock.patch.object(mod, "spawn_detached"), \
+                     mock.patch.object(mod.time, "sleep"):
+                    t1 = threading.Thread(
+                        target=lambda: results.append(mod.handle_payload({"action": "pull_to_downloads", "remote_path": "/tmp/bigdir", "is_dir": True, "req_id": req_id}))
+                    )
+                    t1.start()
+                    self.assertTrue(started_ev.wait(timeout=2.0))
+                    # Second call (dead-socket waiter) joins mid-flight
+                    res2_box: list[dict] = []
+                    t2 = threading.Thread(
+                        target=lambda: res2_box.append(mod.handle_payload({"action": "pull_to_downloads", "remote_path": "/tmp/bigdir", "is_dir": True, "req_id": req_id}))
+                    )
+                    t2.start()
+                    time.sleep(0.05)
+                    # Third call (newer reconnect) must supersede t2 immediately so pool threads are never starved
+                    res3_box: list[dict] = []
+                    t3 = threading.Thread(
+                        target=lambda: res3_box.append(mod.handle_payload({"action": "pull_to_downloads", "remote_path": "/tmp/bigdir", "is_dir": True, "req_id": req_id}))
+                    )
+                    t3.start()
+                    t2.join(timeout=1.5)
+                    self.assertFalse(t2.is_alive(), "superseded waiter must wake immediately instead of blocking pool")
+                    self.assertEqual(len(res2_box), 1)
+                    self.assertFalse(res2_box[0].get("ok"))
+                    self.assertIn("superseded", res2_box[0].get("error", ""))
+                    # Conflicting path with the same req_id must be rejected
+                    bad = mod.handle_payload({"action": "pull_to_downloads", "remote_path": "/tmp/otherdir", "is_dir": True, "req_id": req_id})
+                    self.assertFalse(bad.get("ok"))
+                    release_ev.set()
+                    t1.join(timeout=5.0)
+                    t3.join(timeout=5.0)
+
+                self.assertEqual(len(results), 1)
+                self.assertEqual(len(res3_box), 1)
+                self.assertTrue(results[0].get("ok"), results[0])
+                self.assertEqual(results[0], res3_box[0])
+                # Exactly 2 rsync invocations (attempt 1=255 + attempt 2=0), NOT duplicate downloads!
+                self.assertEqual(len(rsync_calls), 2)
+                self.assertIn("--partial", rsync_calls[0])
+                self.assertEqual(sorted(p.name for p in dl_dir.iterdir()), ["bigdir"])
+                self.assertTrue((dl_dir / "bigdir" / "ok.txt").is_file())
+
+                # 1b. Post-rsync sanitization/xattr exception must clean up dest so unquarantined dirs are never left behind
+                def fake_run_ok_then_xattr_fail(cmd, **kwargs):
+                    if cmd and cmd[0] == "rsync":
+                        dst = Path(cmd[-1].rstrip("/"))
+                        (dst / "bad.txt").write_text("x", encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    raise subprocess.TimeoutExpired(cmd, 45)
+
+                with mock.patch.object(mod.subprocess, "run", side_effect=fake_run_ok_then_xattr_fail), \
+                     mock.patch.object(mod.subprocess, "check_output", return_value="rsync version 3.2.7"), \
+                     mock.patch.object(mod.shutil, "which", return_value="/usr/bin/rsync"), \
+                     mock.patch.object(mod.os.path, "exists", return_value=True), \
+                     mock.patch.object(mod, "spawn_detached"):
+                    r_fail = mod.handle_payload({"action": "pull_to_downloads", "remote_path": "/tmp/faildir", "is_dir": True, "req_id": "fedcba9876543210fedcba9876543210"})
+                self.assertFalse(r_fail.get("ok"))
+                self.assertFalse((dl_dir / "faildir").exists(), "unquarantined dest must be cleaned up on post-rsync error")
+
+                # 2. xdg-open send_request survives mid-flight EOF & truncated JSON disconnect and reconnects with same req_id
+                sock_p = Path(td) / "bridge.sock"
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(str(sock_p))
+                srv.listen(4)
+                seen_req_ids: list[str] = []
+
+                def fake_bridge_srv() -> None:
+                    try:
+                        # Attempt 1: drop socket with EOF (vps-link reset before reply)
+                        c1, _ = srv.accept()
+                        data1 = b""
+                        while not data1.endswith(b"\n"):
+                            ch = c1.recv(4096)
+                            if not ch:
+                                break
+                            data1 += ch
+                        seen_req_ids.append(json.loads(data1.decode())["req_id"])
+                        c1.close()
+                        # Attempt 2: truncated JSON reply (vps-link reset mid-reply)
+                        c2, _ = srv.accept()
+                        data2 = b""
+                        while not data2.endswith(b"\n"):
+                            ch = c2.recv(4096)
+                            if not ch:
+                                break
+                            data2 += ch
+                        seen_req_ids.append(json.loads(data2.decode())["req_id"])
+                        c2.sendall(b'{"ok": tr')
+                        c2.close()
+                        # Attempt 3: clean JSON reply
+                        c3, _ = srv.accept()
+                        data3 = b""
+                        while not data3.endswith(b"\n"):
+                            ch = c3.recv(4096)
+                            if not ch:
+                                break
+                            data3 += ch
+                        seen_req_ids.append(json.loads(data3.decode())["req_id"])
+                        c3.sendall(b'{"ok": true, "path": "/tmp/Downloads/bigdir"}\n')
+                        c3.close()
+                    finally:
+                        srv.close()
+
+                st = threading.Thread(target=fake_bridge_srv, daemon=True)
+                st.start()
+                test_dir = Path(td) / "srcdir"
+                test_dir.mkdir()
+                (test_dir / "a.txt").write_text("hi", encoding="utf-8")
+                env_x = os.environ.copy()
+                env_x["CC_MAC_BRIDGE_SOCK"] = str(sock_p)
+                env_x["CC_BRIDGE_RETRY_SEC"] = "5"
+                r_xdg = subprocess.run(
+                    [sys.executable, str(REPO / "vps" / "bin" / "xdg-open"), "-R", str(test_dir)],
+                    capture_output=True, text=True, env=env_x, timeout=10,
+                )
+                st.join(timeout=3.0)
+                self.assertEqual(r_xdg.returncode, 0, r_xdg.stderr)
+                self.assertIn("/tmp/Downloads/bigdir", r_xdg.stdout)
+                self.assertEqual(len(seen_req_ids), 3)
+                self.assertEqual(len(set(seen_req_ids)), 1)
+
+                # 2b. CC_BRIDGE_RETRY_SEC=0 must disable reconnect immediately
+                sock_p0 = Path(td) / "bridge0.sock"
+                srv0 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv0.bind(str(sock_p0))
+                srv0.listen(2)
+                def drop_once() -> None:
+                    try:
+                        c, _ = srv0.accept()
+                        c.recv(4096)
+                        c.close()
+                    finally:
+                        srv0.close()
+                st0 = threading.Thread(target=drop_once, daemon=True)
+                st0.start()
+                env_x0 = os.environ.copy()
+                env_x0["CC_MAC_BRIDGE_SOCK"] = str(sock_p0)
+                env_x0["CC_BRIDGE_RETRY_SEC"] = "0"
+                t0 = time.monotonic()
+                r_xdg0 = subprocess.run(
+                    [sys.executable, str(REPO / "vps" / "bin" / "xdg-open"), "-R", str(test_dir)],
+                    capture_output=True, text=True, env=env_x0, timeout=5,
+                )
+                st0.join(timeout=2.0)
+                self.assertNotEqual(r_xdg0.returncode, 0)
+                self.assertLess(time.monotonic() - t0, 2.5)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

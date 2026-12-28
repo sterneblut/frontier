@@ -11,6 +11,7 @@ import base64
 import io
 import json
 import os
+import secrets
 import socket
 import sys
 import time
@@ -69,17 +70,27 @@ def _retry_budget_s() -> float:
 
 def send_request(payload: dict, *, timeout_s: float = 40.0) -> dict:
     raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    deadline = time.monotonic() + _retry_budget_s()
+    has_req_id = bool(payload.get("req_id"))
+    base_budget = _retry_budget_s()
+    has_custom_retry = os.environ.get("CC_BRIDGE_RETRY_SEC") is not None
+    idempotent_reconnect = has_req_id and base_budget > 0.0 and (SOCK_PATH.startswith("/run/user/") or has_custom_retry)
+    reconnect_window = max(base_budget, 12.0) if (idempotent_reconnect and not has_custom_retry) else base_budget
+    overall_deadline = time.monotonic() + (max(timeout_s + 20.0, reconnect_window) if idempotent_reconnect else max(base_budget, 0.1))
+    attempt_deadline = time.monotonic() + reconnect_window
+    reconnect_cycles = 0
     last_err: Exception | None = None
     while True:
+        sent_ok = False
         try:
             if not os.path.exists(SOCK_PATH):
                 raise FileNotFoundError(f"Client bridge socket unavailable at {SOCK_PATH} (check com.frontier.vps-link)")
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(timeout_s)
+                eff_timeout = max(1.0, min(timeout_s, overall_deadline - time.monotonic())) if idempotent_reconnect else timeout_s
+                s.settimeout(eff_timeout)
                 s.connect(SOCK_PATH)
                 s.sendall(raw)
                 s.shutdown(socket.SHUT_WR)
+                sent_ok = True
                 chunks = []
                 while True:
                     buf = s.recv(65536)
@@ -89,10 +100,22 @@ def send_request(payload: dict, *, timeout_s: float = 40.0) -> dict:
             resp_text = b"".join(chunks).decode("utf-8", errors="replace").strip()
             if not resp_text:
                 raise ConnectionResetError("empty response from client bridge")
-            return json.loads(resp_text)
+            try:
+                return json.loads(resp_text)
+            except json.JSONDecodeError as dec_exc:
+                raise ConnectionResetError("truncated response from client bridge") from dec_exc
         except OSError as exc:
             last_err = exc
-            if time.monotonic() >= deadline:
+            if isinstance(exc, (TimeoutError, socket.timeout)) and sent_ok:
+                break
+            now = time.monotonic()
+            if idempotent_reconnect and sent_ok and reconnect_cycles < 6 and now < overall_deadline:
+                # vps-link reset mid-download: start a fresh reconnect window to re-join the same req_id
+                reconnect_cycles += 1
+                attempt_deadline = min(overall_deadline, now + reconnect_window)
+                time.sleep(0.4)
+                continue
+            if now >= attempt_deadline or now >= overall_deadline:
                 break
             time.sleep(0.25)
     raise RuntimeError(str(last_err or f"Client bridge socket unavailable at {SOCK_PATH}"))
@@ -192,7 +215,7 @@ def handle_target(arg: str, *, reveal: bool = False, force_downloads: bool = Fal
                     continue
         if force_downloads or reveal:
             res = send_request(
-                {"action": "pull_to_downloads", "remote_path": str(p), "is_dir": True},
+                {"action": "pull_to_downloads", "remote_path": str(p), "is_dir": True, "req_id": secrets.token_hex(16)},
                 timeout_s=300.0,
             )
             if not res.get("ok"):
@@ -244,7 +267,7 @@ def handle_target(arg: str, *, reveal: bool = False, force_downloads: bool = Fal
     if force_downloads or reveal:
         if size > 20 * 1024 * 1024:
             res = send_request(
-                {"action": "pull_to_downloads", "remote_path": str(p), "is_dir": False},
+                {"action": "pull_to_downloads", "remote_path": str(p), "is_dir": False, "req_id": secrets.token_hex(16)},
                 timeout_s=300.0,
             )
         else:

@@ -1052,6 +1052,13 @@ try:
     cm_ok = False if force else check_cm()
     bridge_socks_ok = False if force else check_port(socks_port)
     up_socks_ok = False if force else check_port(up_port)
+    # Give launchd's ThrottleInterval=1 auto-restart time to finish SSH KEX (~1.2s) before double-kicking vps-link
+    if not force and not up_socks_ok:
+        for _ in range(5):
+            time.sleep(0.5)
+            if check_port(up_port):
+                up_socks_ok = True
+                break
     if cm_ok and bridge_socks_ok and up_socks_ok:
         print("TUNNEL_HEALTHY")
         sys.exit(0)

@@ -1361,12 +1361,33 @@ case "$cmd" in
       PULL_DEST="./${PULL_DEST}"
     fi
     if command -v rsync >/dev/null 2>&1; then
-      if rsync --version 2>&1 | grep -qi "openrsync"; then
+      PULL_IS_OPEN=0
+      PULL_RS_VER="$(rsync --version 2>&1 || true)"
+      if printf '%s' "$PULL_RS_VER" | grep -qi "openrsync"; then
+        PULL_IS_OPEN=1
         PULL_REMOTE_ARG="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$PULL_REMOTE")"
-        rsync -azP --safe-links --no-devices --no-specials -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "${PULL_HOST}:${PULL_REMOTE_ARG}" "$PULL_DEST"
       else
-        rsync -azsP --safe-links --no-devices --no-specials -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "${PULL_HOST}:${PULL_REMOTE}" "$PULL_DEST"
+        PULL_REMOTE_ARG=""
       fi
+      PULL_RC=0
+      for _att in 1 2 3 4; do
+        set +e
+        if (( PULL_IS_OPEN == 1 )); then
+          rsync -azP --safe-links --no-devices --no-specials -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "${PULL_HOST}:${PULL_REMOTE_ARG}" "$PULL_DEST"
+        else
+          rsync -azsP --safe-links --no-devices --no-specials -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "${PULL_HOST}:${PULL_REMOTE}" "$PULL_DEST"
+        fi
+        PULL_RC=$?
+        set -e
+        if (( PULL_RC == 0 )); then
+          break
+        fi
+        if (( PULL_RC == 12 || PULL_RC == 30 || PULL_RC == 255 )) && (( _att < 4 )); then
+          sleep 1
+          continue
+        fi
+        exit "$PULL_RC"
+      done
     else
       scp -r -o BatchMode=yes -o ConnectTimeout=14 -- "${PULL_HOST}:${PULL_REMOTE}" "$PULL_DEST"
     fi

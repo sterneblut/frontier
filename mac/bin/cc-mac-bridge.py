@@ -61,6 +61,9 @@ CONFIRM_PUSH_LOCK = threading.Lock()
 CONFIRM_COOLDOWN_SEC = 3.0
 _LAST_CONFIRM_DENY_TS = -1e9
 
+PULL_REQ_LOCK = threading.Lock()
+_PULL_REQ_STATES: dict[str, dict] = {}
+
 # Strictly non-active document/media/text formats (no .html/.htm/.svg, no legacy macro .doc/.xls/.ppt)
 SAFE_OPEN_EXTS = {
     ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
@@ -824,89 +827,174 @@ def handle_payload(req: dict) -> dict:
         all_dl_exts = {s.lower() for s in assembled_p.suffixes} | ({raw_ext} if raw_ext else set())
         if not is_dir and (raw_ext in UNSAFE_DOWNLOAD_EXTS or (all_dl_exts & UNSAFE_DOWNLOAD_EXTS)):
             return {"ok": False, "error": f"extension '{assembled_p.suffix.lower() or raw_ext}' is refused for safety"}
-        dl_dir = Path(os.environ.get("CC_BRIDGE_DOWNLOADS_DIR") or str(DOWNLOADS_DIR))
-        if dl_dir.is_symlink():
-            return {"ok": False, "error": "downloads directory is a symlink"}
-        dl_dir.mkdir(parents=True, exist_ok=True)
-        dest = None
-        for idx in range(1, 200):
-            cand_name = f"{raw_stem}{raw_ext}" if idx == 1 else f"{raw_stem} ({idx}){raw_ext}"
-            cand = dl_dir / cand_name
-            try:
-                if is_dir:
-                    os.mkdir(str(cand), 0o700)
+        raw_req_id = str(req.get("req_id") or "").strip()
+        req_id = raw_req_id if re.fullmatch(r"[0-9a-f]{16,64}", raw_req_id) else ""
+        pull_entry: dict | None = None
+        if req_id and not dry_run:
+            now_m = time.monotonic()
+            with PULL_REQ_LOCK:
+                stale = [
+                    k for k, v in _PULL_REQ_STATES.items()
+                    if v.get("done_ts") is not None and (now_m - float(v["done_ts"])) > 300.0
+                ]
+                for k in stale:
+                    _PULL_REQ_STATES.pop(k, None)
+                if len(_PULL_REQ_STATES) > 128:
+                    done_items = sorted(
+                        ((float(v["done_ts"]), k) for k, v in _PULL_REQ_STATES.items() if v.get("done_ts") is not None)
+                    )
+                    for _, k in done_items[: max(0, len(_PULL_REQ_STATES) - 96)]:
+                        _PULL_REQ_STATES.pop(k, None)
+                existing = _PULL_REQ_STATES.get(req_id)
+                if existing is not None:
+                    if existing.get("key") != (norm_rem, is_dir):
+                        return {"ok": False, "error": "conflicting req_id"}
+                    if existing.get("done_ts") is not None:
+                        cached_res = existing.get("result")
+                        if isinstance(cached_res, dict):
+                            return dict(cached_res)
+                        return {"ok": False, "error": "in-flight download failed"}
+                    # Supersede any prior dead-socket waiter so flapping tunnels never pin >1 waiter per req_id
+                    existing["waiter_gen"] += 1
+                    my_gen = existing["waiter_gen"]
+                    cond = existing["cond"]
+                    cond.notify_all()
+                    deadline_w = time.monotonic() + 290.0
+                    while existing.get("done_ts") is None:
+                        if existing["waiter_gen"] != my_gen:
+                            return {"ok": False, "error": "superseded by reconnect"}
+                        rem_w = deadline_w - time.monotonic()
+                        if rem_w <= 0:
+                            return {"ok": False, "error": "timed out waiting for in-flight download"}
+                        cond.wait(timeout=rem_w)
+                    cached_res = existing.get("result")
+                    if isinstance(cached_res, dict):
+                        return dict(cached_res)
+                    return {"ok": False, "error": "timed out waiting for in-flight download"}
                 else:
-                    fd = os.open(str(cand), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    os.close(fd)
-                dest = cand
-                break
-            except FileExistsError:
-                continue
-        if dest is None:
-            return {"ok": False, "error": "could not allocate unique destination in Downloads"}
-        if dry_run:
-            try:
-                if is_dir:
-                    dest.rmdir()
-                else:
-                    dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return {"ok": True, "route": "pull-downloads", "path": str(dest), "remote_path": norm_rem, "is_dir": is_dir}
-        if not shutil.which("rsync"):
-            try:
-                dest.rmdir() if is_dir else dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return {"ok": False, "error": "rsync is not installed on client"}
-        sync_host = SSH_ALIAS
-        try:
-            g_out = subprocess.check_output(["ssh", "-G", "frontier-vps-sync"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, timeout=3)
-            for ln in g_out.splitlines():
-                ps = ln.split(None, 1)
-                if len(ps) == 2 and ps[0].lower() == "hostname" and ps[1].strip() and ps[1].strip() != "frontier-vps-sync":
-                    sync_host = "frontier-vps-sync"
+                    pull_entry = {
+                        "key": (norm_rem, is_dir),
+                        "cond": threading.Condition(PULL_REQ_LOCK),
+                        "waiter_gen": 0,
+                        "result": None,
+                        "done_ts": None,
+                    }
+                    _PULL_REQ_STATES[req_id] = pull_entry
+
+        def _exec_pull() -> dict:
+            dl_dir = Path(os.environ.get("CC_BRIDGE_DOWNLOADS_DIR") or str(DOWNLOADS_DIR))
+            if dl_dir.is_symlink():
+                return {"ok": False, "error": "downloads directory is a symlink"}
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            dest = None
+            for idx in range(1, 200):
+                cand_name = f"{raw_stem}{raw_ext}" if idx == 1 else f"{raw_stem} ({idx}){raw_ext}"
+                cand = dl_dir / cand_name
+                try:
+                    if is_dir:
+                        os.mkdir(str(cand), 0o700)
+                    else:
+                        fd = os.open(str(cand), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        os.close(fd)
+                    dest = cand
                     break
-        except Exception:
-            pass
-        is_openrsync = False
+                except FileExistsError:
+                    continue
+            if dest is None:
+                return {"ok": False, "error": "could not allocate unique destination in Downloads"}
+            if dry_run:
+                try:
+                    if is_dir:
+                        dest.rmdir()
+                    else:
+                        dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return {"ok": True, "route": "pull-downloads", "path": str(dest), "remote_path": norm_rem, "is_dir": is_dir}
+            if not shutil.which("rsync"):
+                try:
+                    dest.rmdir() if is_dir else dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return {"ok": False, "error": "rsync is not installed on client"}
+            sync_host = SSH_ALIAS
+            try:
+                g_out = subprocess.check_output(["ssh", "-G", "frontier-vps-sync"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, timeout=3)
+                for ln in g_out.splitlines():
+                    ps = ln.split(None, 1)
+                    if len(ps) == 2 and ps[0].lower() == "hostname" and ps[1].strip() and ps[1].strip() != "frontier-vps-sync":
+                        sync_host = "frontier-vps-sync"
+                        break
+            except Exception:
+                pass
+            is_openrsync = False
+            try:
+                v_out = subprocess.check_output(["rsync", "--version"], stderr=subprocess.STDOUT, text=True, timeout=3)
+                is_openrsync = "openrsync" in v_out.lower()
+            except Exception:
+                pass
+            rem_src_raw = f"{norm_rem}/" if is_dir else norm_rem
+            rem_spec = f"{sync_host}:{shlex.quote(rem_src_raw)}" if is_openrsync else f"{sync_host}:{rem_src_raw}"
+            prot = [] if is_openrsync else ["-s"]
+            dst_arg = f"{str(dest)}/" if is_dir else str(dest)
+            cmd = [
+                "rsync", "-rltz", "--partial", "--no-perms", *prot, "--safe-links", "--no-devices", "--no-specials",
+                "-e", "ssh -o BatchMode=yes -o ConnectTimeout=14",
+                "--", rem_spec, dst_arg,
+            ]
+            pull_deadline = time.monotonic() + 280.0
+            r = None
+            ok_codes = (0, 23, 24) if is_dir else (0,)
+            for attempt in range(4):
+                rem_s = int(pull_deadline - time.monotonic())
+                if rem_s < 10:
+                    shutil.rmtree(dest, ignore_errors=True) if is_dir else dest.unlink(missing_ok=True)
+                    return {"ok": False, "error": "download timed out — run 'frontier pull' directly for multi-GB transfers"}
+                try:
+                    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=rem_s)
+                except subprocess.TimeoutExpired:
+                    shutil.rmtree(dest, ignore_errors=True) if is_dir else dest.unlink(missing_ok=True)
+                    return {"ok": False, "error": "download timed out — run 'frontier pull' directly for multi-GB transfers"}
+                if r.returncode in ok_codes:
+                    break
+                if r.returncode in (12, 30, 255) and attempt < 3 and (time.monotonic() + 12.0) < pull_deadline:
+                    time.sleep(1.0)
+                    continue
+                break
+            if r is None or r.returncode not in ok_codes:
+                shutil.rmtree(dest, ignore_errors=True) if is_dir else dest.unlink(missing_ok=True)
+                err_s = ((r.stderr or r.stdout) if r is not None else "rsync failed").strip().splitlines()
+                return {"ok": False, "error": (err_s[-1] if err_s else f"rsync exited {r.returncode if r is not None else 1}")[:200]}
+            try:
+                if is_dir:
+                    sanitize_pulled_directory(dest, bundle_exts)
+                    if os.path.exists("/usr/bin/xattr"):
+                        subprocess.run(
+                            ["/usr/bin/xattr", "-r", "-w", "com.apple.quarantine", "0081;00000000;FrontierBridge;", str(dest)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False,
+                        )
+                else:
+                    quarantine_and_strip_exec(dest)
+            except Exception as post_exc:
+                shutil.rmtree(dest, ignore_errors=True) if is_dir else dest.unlink(missing_ok=True)
+                return {"ok": False, "error": f"post-download sanitization failed: {post_exc}"[:200]}
+            if sys.platform == "darwin":
+                spawn_detached(["/usr/bin/open", "-R", str(dest)])
+            else:
+                spawn_detached([open_cmd(), str(dl_dir)])
+            return {"ok": True, "route": "pull-downloads", "path": str(dest), "is_dir": is_dir}
+
+        if pull_entry is None:
+            return _exec_pull()
+        final_res: dict = {"ok": False, "error": "internal pull error"}
         try:
-            v_out = subprocess.check_output(["rsync", "--version"], stderr=subprocess.STDOUT, text=True, timeout=3)
-            is_openrsync = "openrsync" in v_out.lower()
-        except Exception:
-            pass
-        rem_src_raw = f"{norm_rem}/" if is_dir else norm_rem
-        rem_spec = f"{sync_host}:{shlex.quote(rem_src_raw)}" if is_openrsync else f"{sync_host}:{rem_src_raw}"
-        prot = [] if is_openrsync else ["-s"]
-        dst_arg = f"{str(dest)}/" if is_dir else str(dest)
-        cmd = [
-            "rsync", "-rltz", "--no-perms", *prot, "--safe-links", "--no-devices", "--no-specials",
-            "-e", "ssh -o BatchMode=yes -o ConnectTimeout=14",
-            "--", rem_spec, dst_arg,
-        ]
-        try:
-            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=280)
-        except subprocess.TimeoutExpired:
-            shutil.rmtree(dest, ignore_errors=True) if is_dir else dest.unlink(missing_ok=True)
-            return {"ok": False, "error": "download timed out — run 'frontier pull' directly for multi-GB transfers"}
-        if r.returncode not in (0, 23, 24):
-            shutil.rmtree(dest, ignore_errors=True) if is_dir else dest.unlink(missing_ok=True)
-            err_s = (r.stderr or r.stdout or f"rsync exited {r.returncode}").strip().splitlines()[-1][:200]
-            return {"ok": False, "error": err_s}
-        if is_dir:
-            sanitize_pulled_directory(dest, bundle_exts)
-            if os.path.exists("/usr/bin/xattr"):
-                subprocess.run(
-                    ["/usr/bin/xattr", "-r", "-w", "com.apple.quarantine", "0081;00000000;FrontierBridge;", str(dest)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
-                )
-        else:
-            quarantine_and_strip_exec(dest)
-        if sys.platform == "darwin":
-            spawn_detached(["/usr/bin/open", "-R", str(dest)])
-        else:
-            spawn_detached([open_cmd(), str(dl_dir)])
-        return {"ok": True, "route": "pull-downloads", "path": str(dest), "is_dir": is_dir}
+            final_res = _exec_pull()
+            return final_res
+        finally:
+            with PULL_REQ_LOCK:
+                pull_entry["result"] = final_res
+                pull_entry["done_ts"] = time.monotonic()
+                pull_entry["cond"].notify_all()
 
     if action == "open_push_file":
         norm_filename = unicodedata.normalize("NFC", str(req.get("filename") or "file.bin"))
@@ -1643,7 +1731,7 @@ def serve() -> None:
     srv.listen(16)
     print(f"cc-mac-bridge listening on {SOCK_PATH}", flush=True)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         while True:
             conn, _ = srv.accept()
             pool.submit(handle_connection, conn)

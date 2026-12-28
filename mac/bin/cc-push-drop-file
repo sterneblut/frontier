@@ -108,14 +108,29 @@ else
     REMOTE_RAW_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$REMOTE_RAW")"
     REMOTE_PARENT_Q="$(python3 -c 'import os,shlex,sys; print(shlex.quote(os.path.dirname(sys.argv[1].rstrip("/")) or "/home/claude/.frontier/inbox"))' "$REMOTE_RAW")"
     if [[ -d "$SRC" ]]; then
-      ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" "umask 077 && mkdir -p ${REMOTE_RAW_Q}" </dev/null
+      MKDIR_TARGET_Q="$REMOTE_RAW_Q"
       RS_SRC="${SRC%/}/"
       RS_DST_RAW="${REMOTE_RAW%/}/"
     else
-      ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" "umask 077 && mkdir -p ${REMOTE_PARENT_Q}" </dev/null
+      MKDIR_TARGET_Q="$REMOTE_PARENT_Q"
       RS_SRC="$SRC"
       RS_DST_RAW="$REMOTE_RAW"
     fi
+    MK_RC=0
+    for _att in 1 2; do
+      set +e
+      ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" "umask 077 && mkdir -p ${MKDIR_TARGET_Q}" </dev/null
+      MK_RC=$?
+      set -e
+      if (( MK_RC == 0 )); then
+        break
+      fi
+      if (( MK_RC == 255 && _att < 2 )); then
+        sleep 1
+        continue
+      fi
+      exit "$MK_RC"
+    done
     if [[ "$RS_SRC" == *:* && "$RS_SRC" != /* && "$RS_SRC" != ./* ]]; then
       RS_SRC="./${RS_SRC}"
     fi
@@ -124,17 +139,53 @@ else
       --exclude=.DS_Store --exclude=.git/index.lock --exclude=.git/HEAD.lock
       --exclude=.git/fsmonitor--daemon*
     )
-    if rsync --version 2>&1 | grep -qi "openrsync"; then
+    RS_IS_OPEN=0
+    RS_VER="$(rsync --version 2>&1 || true)"
+    if printf '%s' "$RS_VER" | grep -qi "openrsync"; then
+      RS_IS_OPEN=1
       RS_DST_ARG="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$RS_DST_RAW")"
-      rsync -az --safe-links --no-devices --no-specials "${RS_EXCLUDES[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "$RS_SRC" "${SYNC_HOST}:${RS_DST_ARG}"
     else
-      rsync -azs --safe-links --no-devices --no-specials "${RS_EXCLUDES[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "$RS_SRC" "${SYNC_HOST}:${RS_DST_RAW}"
+      RS_DST_ARG=""
     fi
+    RS_RC=0
+    for _att in 1 2 3 4; do
+      set +e
+      if (( RS_IS_OPEN == 1 )); then
+        rsync -az --partial --safe-links --no-devices --no-specials "${RS_EXCLUDES[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "$RS_SRC" "${SYNC_HOST}:${RS_DST_ARG}"
+      else
+        rsync -azs --partial --safe-links --no-devices --no-specials "${RS_EXCLUDES[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "$RS_SRC" "${SYNC_HOST}:${RS_DST_RAW}"
+      fi
+      RS_RC=$?
+      set -e
+      if (( RS_RC == 0 )); then
+        break
+      fi
+      if (( RS_RC == 12 || RS_RC == 30 || RS_RC == 255 )) && (( _att < 4 )); then
+        sleep 1
+        continue
+      fi
+      exit "$RS_RC"
+    done
   else
     REMOTE_RAW_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$REMOTE_RAW")"
+    REMOTE_PART_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1] + ".frontier.part"))' "$REMOTE_RAW")"
     REMOTE_PARENT_Q="$(python3 -c 'import os,shlex,sys; print(shlex.quote(os.path.dirname(sys.argv[1]) or "/home/claude/.frontier/inbox"))' "$REMOTE_RAW")"
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" \
-      "umask 077 && mkdir -p ${REMOTE_PARENT_Q} && cat > ${REMOTE_RAW_Q}" < "$SRC"
+    SSH_RC=0
+    for _att in 1 2; do
+      set +e
+      ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" \
+        "umask 077 && mkdir -p ${REMOTE_PARENT_Q} && { cat > ${REMOTE_PART_Q} && mv -f ${REMOTE_PART_Q} ${REMOTE_RAW_Q} || { rm -f ${REMOTE_PART_Q}; exit 1; }; }" < "$SRC"
+      SSH_RC=$?
+      set -e
+      if (( SSH_RC == 0 )); then
+        break
+      fi
+      if (( SSH_RC == 255 && _att < 2 )); then
+        sleep 1
+        continue
+      fi
+      exit "$SSH_RC"
+    done
   fi
 fi
 
