@@ -5332,7 +5332,14 @@ elif args and args[0] == "kill-session":
         self.assertIn('[[ "$_out" == *"state = running"* ]]', mac_setup_src)
         for token in ("BRIDGE_BIN_CHANGED", "CUA_BIN_CHANGED", "LINK_BIN_CHANGED", "PORT_BIN_CHANGED", "MENU_BIN_CHANGED", "is_agent_running"):
             self.assertIn(token, mac_setup_src)
-        r_dry = subprocess.run(["/bin/bash", str(REPO / "mac" / "setup-mac.sh"), "--dry-run"], capture_output=True, text=True, timeout=10)
+        with tempfile.TemporaryDirectory() as td_dry:
+            r_dry = subprocess.run(
+                ["/bin/bash", str(REPO / "mac" / "setup-mac.sh"), "--dry-run", "203.0.113.10", "SG", "Asia/Singapore"],
+                env={**os.environ, "HOME": td_dry},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
         self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
         for doc_rel in ("README.md", "README.ru.md", "docs/cheatsheet.md", "docs/cheatsheet.ru.md"):
             txt = (REPO / doc_rel).read_text(encoding="utf-8")
