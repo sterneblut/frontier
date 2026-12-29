@@ -219,11 +219,26 @@ def classify_dropped_files(
             return None
 
         # Always allow already-synced project files (mapped to remote path without upload);
-        # for unsynced local paths, strictly block secrets, dotfiles, bundles, and macOS Library.
+        # for unsynced local paths, strictly block secrets, dotfiles, bundles, and sensitive macOS Library dirs
+        # while allowing iCloud Drive (`Mobile Documents`), FileProvider (`CloudStorage`), and Telegram `chatexport`.
         if not (is_f and is_inside_any_root(real_p, roots)):
-            if parts[0] in ("Library", "Applications"):
+            if parts[0] == "Applications":
                 return None
-            if any(seg in FORBIDDEN_DIR_SEGMENTS for seg in parts):
+            if parts[0] == "Library":
+                safe_lib = False
+                if len(parts) >= 3 and parts[1] in ("Mobile Documents", "CloudStorage"):
+                    if not (is_d and len(parts) == 3):
+                        safe_lib = True
+                elif (
+                    len(parts) >= 4
+                    and parts[1] == "Application Support"
+                    and parts[2] == "Telegram Desktop"
+                    and parts[3] == "chatexport"
+                ):
+                    safe_lib = True
+                if not safe_lib:
+                    return None
+            if any(seg in FORBIDDEN_DIR_SEGMENTS or seg.lower() in ("keychains", "tdata") for seg in parts):
                 return None
             if len(parts) >= 2 and parts[0] == ".config" and parts[1] == "gh":
                 return None

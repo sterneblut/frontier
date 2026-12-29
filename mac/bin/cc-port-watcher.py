@@ -89,7 +89,7 @@ while _i < len(args):
         except ValueError:
             stream_interval = 5.0
         _i += 2
-    elif args[_i] == "--reap-tab" and _i + 1 < len(args):
+    elif args[_i] in ("--detach-tab", "--reap-tab") and _i + 1 < len(args):
         _tok = args[_i + 1]
         if 8 <= len(_tok) <= 64 and all(c.isalnum() or c in "_-" for c in _tok):
             reap_tabs.append(_tok)
@@ -98,12 +98,13 @@ while _i < len(args):
         reap_args.append(args[_i])
         _i += 1
 
-# Reap closed/crashed client tabs before scanning tmux so runtime-status.json reflects clean state immediately
+# Detach orphaned relay daemons for closed/crashed client tabs BEFORE scanning tmux
+# (flips session_attached 1 -> 0 so reopen reattaches 1:1 without killing 24/7 sessions!)
 if reap_tabs and os.path.isfile("/usr/local/bin/cc-session-relay") and os.access("/usr/local/bin/cc-session-relay", os.X_OK):
     for _tok in reap_tabs[:32]:
         try:
             subprocess.run(
-                ["/usr/local/bin/cc-session-relay", "--reap-tab", _tok],
+                ["/usr/local/bin/cc-session-relay", "--detach-tab", _tok],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1143,7 +1144,7 @@ def run_remote_probe() -> tuple[bool, int | None, dict]:
         cmd_parts.extend(sorted({sp for _, sp in tombstones}))
     if dead_tabs:
         for tok in sorted({t for _, t in dead_tabs}):
-            cmd_parts.extend(["--reap-tab", tok])
+            cmd_parts.extend(["--detach-tab", tok])
     remote_cmd = " ".join(cmd_parts)
     t0 = time.perf_counter()
     try:

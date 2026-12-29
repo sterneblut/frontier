@@ -19,7 +19,7 @@ STAGE_BUNDLE=""
 trap 'rm -rf "$STAGE_DIR" "${STAGE_BUNDLE:-}"' EXIT
 
 echo "=== Compiling ~/.local/bin/cc-pasteboard & ~/.frontier/bin/cc-pasteboard (Swift/AppKit) ==="
-swiftc -O -framework AppKit -framework Foundation \
+swiftc -O -framework AppKit -framework CoreGraphics -framework Foundation \
   "$APP_SRC/PasteboardHelper.swift" -o "$STAGE_DIR/cc-pasteboard"
 chmod 755 "$STAGE_DIR/cc-pasteboard"
 codesign --force --sign - "$STAGE_DIR/cc-pasteboard"

@@ -103,7 +103,7 @@ if [[ -f "$HOME/.frontier/bin/cc-mac-bridge.py" ]] && cmp -s "$INSTALL_ROOT/mac/
 if [[ -f "$HOME/.frontier/bin/cc-cua-bridge.py" ]] && cmp -s "$INSTALL_ROOT/mac/bin/cc-cua-bridge.py" "$HOME/.frontier/bin/cc-cua-bridge.py"; then CUA_BIN_CHANGED=0; fi
 if [[ -f "$HOME/.frontier/bin/cc-vps-link" ]] && cmp -s "$INSTALL_ROOT/mac/bin/cc-vps-link" "$HOME/.frontier/bin/cc-vps-link"; then LINK_BIN_CHANGED=0; fi
 if [[ -f "$HOME/.frontier/bin/cc-port-watcher.py" ]] && cmp -s "$INSTALL_ROOT/mac/bin/cc-port-watcher.py" "$HOME/.frontier/bin/cc-port-watcher.py"; then PORT_BIN_CHANGED=0; fi
-for f in frontier-shell cc-ssh-dial.py cc-vps-link cc-pty-wrap.py cc-auth-browser cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-port-watcher.py; do
+for f in frontier-shell cc-ssh-dial.py cc-vps-link cc-pty-wrap.py cc-folder-upload.py cc-auth-browser cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-port-watcher.py; do
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
 done

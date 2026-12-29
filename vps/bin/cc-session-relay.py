@@ -59,7 +59,7 @@ FT_SUPERSEDED = 0x09
 FT_CLOSE = 0x0A
 
 TAB_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
-SESS_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SESS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 ENTRY_NAME_RE = re.compile(r"^frontier-entry-[A-Za-z0-9_-]{1,64}\.sh$")
 
@@ -545,7 +545,10 @@ def run_daemon(sock_path_str: str, tab_tok: str, rdir_str: str) -> int:
                         except OSError:
                             pass
         elif ftype == FT_CLOSE:
-            # Explicit local window close (`Cmd+W` / red X / SIGHUP): detach & close server session natively
+            # Explicit local window close (`Cmd+W` / red X / SIGHUP):
+            # Always detach the tmux client cleanly (`session_attached -> 0`), then auto-close ONLY
+            # genuinely unused <60s scratch sessions with 0 prompts and 0 working jobs. Any real
+            # session (started conversation, running agent/workflow, or >=60s) stays alive 24/7 in background.
             closed_by_client = True
             pty_tx_buf.clear()
             if pty_fd >= 0:
@@ -580,12 +583,11 @@ def run_daemon(sock_path_str: str, tab_tok: str, rdir_str: str) -> int:
                             child_proc.wait(timeout=0.5)
                         except Exception:
                             pass
-            terminate_tab_session(
+            handle_window_close_tab(
                 rdir,
                 tab_tok,
                 self_daemon_pid=os.getpid(),
                 child_pid=child_pid,
-                skip_if_keep_bg=True,
             )
             if child_exit_code is None:
                 child_exit_code = 0
@@ -1221,6 +1223,302 @@ def _kill_tmux_session_clean(
         return False
 
 
+_IDLE_SCAFFOLD_COMMS = {
+    "bash",
+    "zsh",
+    "sh",
+    "dash",
+    "fish",
+    "claude",
+    "claude-real",
+    "cc-cua-mcp",
+    "cua-driver",
+    "npm",
+    "playwright-mcp",
+}
+
+
+def _pane_has_working_descendants(pane_pids: list[int]) -> bool:
+    """Return True if any tmux pane has active non-MCP child jobs (or if proc scan is unavailable)."""
+    if not pane_pids:
+        return False
+    uid = os.getuid()
+    children_by_ppid: dict[int, list[int]] = {}
+    info_by_pid: dict[int, tuple[str, str]] = {}
+    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+        try:
+            for ent in os.listdir("/proc"):
+                if not ent.isdigit():
+                    continue
+                p_i = int(ent)
+                pdir = f"/proc/{ent}"
+                try:
+                    if os.stat(pdir).st_uid != uid:
+                        continue
+                    stat_txt = open(f"{pdir}/stat", encoding="utf-8", errors="ignore").read()
+                    rp = stat_txt.rfind(")")
+                    if rp == -1:
+                        continue
+                    fields = stat_txt[rp + 2 :].split()
+                    if len(fields) < 2 or not fields[1].isdigit():
+                        continue
+                    ppid = int(fields[1])
+                    comm = open(f"{pdir}/comm", encoding="utf-8", errors="ignore").read().strip()
+                    cmd = open(f"{pdir}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+                    children_by_ppid.setdefault(ppid, []).append(p_i)
+                    info_by_pid[p_i] = (comm, cmd)
+                except OSError:
+                    continue
+        except OSError:
+            return True
+    else:
+        try:
+            r = subprocess.run(
+                ["ps", "-ww", "-eo", "pid=,ppid=,uid=,comm=,args="],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if r.returncode != 0:
+                return True
+            for ln in r.stdout.splitlines():
+                parts = ln.strip().split(None, 4)
+                if len(parts) < 5 or not parts[0].isdigit() or not parts[1].isdigit() or not parts[2].isdigit():
+                    continue
+                p_i, pp_i, p_u, comm, cmd = int(parts[0]), int(parts[1]), int(parts[2]), parts[3], parts[4]
+                if p_u != uid:
+                    continue
+                children_by_ppid.setdefault(pp_i, []).append(p_i)
+                info_by_pid[p_i] = (os.path.basename(comm), cmd)
+        except Exception:
+            return True
+
+    pane_set = set(pane_pids)
+    for root_pid in pane_pids:
+        stack: list[tuple[int, int]] = [(c, root_pid) for c in children_by_ppid.get(root_pid, ())]
+        seen: set[int] = {root_pid}
+        while stack:
+            cur, parent_pid = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            comm, cmd = info_by_pid.get(cur, ("", ""))
+            parent_comm = info_by_pid.get(parent_pid, ("", ""))[0]
+            cl = comm.lower()
+            # A subshell spawned directly under claude-real is an active Bash tool / background task
+            if parent_comm.lower() in ("claude", "claude-real") and cl in ("bash", "sh", "zsh", "dash"):
+                if "playwright-mcp" not in cmd:
+                    return True
+            if cl == "node" and "playwright-mcp" in cmd:
+                pass
+            elif cl == "sh" and "playwright-mcp" in cmd:
+                pass
+            elif cl not in _IDLE_SCAFFOLD_COMMS:
+                return True
+            elif cl in ("bash", "sh", "zsh", "dash") and cur not in pane_set and parent_pid not in pane_set:
+                if "playwright-mcp" not in cmd:
+                    return True
+            for ch in children_by_ppid.get(cur, ()):
+                stack.append((ch, cur))
+    return False
+
+
+def _has_recent_claude_user_turn(pane_cwds: list[str], created_ts: float) -> bool:
+    """Return True if any Claude Code transcript for `pane_cwds` recorded a user turn since `created_ts - 2`."""
+    proj_base = Path.home() / ".claude" / "projects"
+    if not proj_base.is_dir():
+        return False
+    norm_cwds: set[str] = set()
+    cand_dirs: set[Path] = set()
+    for raw_cwd in pane_cwds:
+        if not raw_cwd:
+            continue
+        try:
+            rc = os.path.realpath(raw_cwd)
+        except OSError:
+            rc = raw_cwd
+        norm_cwds.add(rc)
+        norm_cwds.add(raw_cwd)
+        enc = re.sub(r"[^A-Za-z0-9]", "-", rc)
+        d = proj_base / enc
+        if d.is_dir():
+            cand_dirs.add(d)
+    cutoff = created_ts - 2.0
+    try:
+        search_dirs = list(cand_dirs) if cand_dirs else [p for p in proj_base.iterdir() if p.is_dir()]
+    except OSError:
+        return True
+    for d in search_dirs:
+        try:
+            for jf in d.glob("*.jsonl"):
+                try:
+                    st = jf.stat()
+                except OSError:
+                    continue
+                if st.st_mtime < cutoff:
+                    continue
+                with open(jf, "r", encoding="utf-8", errors="ignore") as f:
+                    head = f.read(131072)
+                if cand_dirs or not norm_cwds or any(c in head for c in norm_cwds):
+                    if '"type":"user"' in head or '"type": "user"' in head:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def is_unused_scratch_session(
+    tgt: str,
+    *,
+    ignore_client_pids: set[int] | None = None,
+    max_scratch_age_s: float = 60.0,
+) -> bool:
+    """Return True ONLY when `tgt` is a <60s unused scratch tab with zero prompts, jobs, or other viewers.
+
+    Fail-safe: returns False (keeps session alive 24/7 in background) on any ambiguity or error.
+    """
+    if not SESS_RE.fullmatch(tgt):
+        return False
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        return False
+    try:
+        bg = subprocess.run(
+            [tmux_bin, "show-options", "-t", f"={tgt}", "-qv", "@frontier_keep_bg"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if bg.returncode == 0 and bg.stdout.strip() == "1":
+            return False
+
+        ignore = ignore_client_pids or set()
+        cli_r = subprocess.run(
+            [tmux_bin, "list-clients", "-t", f"={tgt}", "-F", "#{client_pid}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if cli_r.returncode != 0:
+            return False
+        for ln in cli_r.stdout.splitlines():
+            s = ln.strip()
+            if not s.isdigit():
+                continue
+            cpid = int(s)
+            if cpid <= 1 or cpid in ignore:
+                continue
+            try:
+                os.kill(cpid, 0)
+                return False
+            except OSError:
+                pass
+
+        age_r = subprocess.run(
+            [tmux_bin, "display-message", "-p", "-t", f"={tgt}", "#{session_created}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if age_r.returncode != 0 or not age_r.stdout.strip().isdigit():
+            return False
+        created_ts = float(int(age_r.stdout.strip()))
+        if (time.time() - created_ts) >= max_scratch_age_s:
+            return False
+
+        panes_r = subprocess.run(
+            [tmux_bin, "list-panes", "-t", f"={tgt}", "-F", "#{pane_pid}\t#{pane_current_path}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if panes_r.returncode != 0:
+            return False
+        pane_pids: list[int] = []
+        pane_cwds: list[str] = []
+        for ln in panes_r.stdout.splitlines():
+            cols = ln.split("\t")
+            if cols and cols[0].strip().isdigit() and int(cols[0].strip()) > 1:
+                pane_pids.append(int(cols[0].strip()))
+            if len(cols) >= 2 and cols[1].strip():
+                pane_cwds.append(cols[1].strip())
+        if len(pane_pids) > 1:
+            return False
+        if _pane_has_working_descendants(pane_pids):
+            return False
+        if _has_recent_claude_user_turn(pane_cwds, created_ts):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def detach_tab_relay(rdir: Path, tab_tok: str) -> bool:
+    """Detach orphaned relay daemon for `tab_tok` (`session_attached -> 0`) WITHOUT killing the tmux session."""
+    if not TAB_RE.fullmatch(tab_tok):
+        return False
+    sock_p, _ = _relay_paths(rdir, tab_tok)
+    daemons = _find_daemon_pids_for_tab(tab_tok)
+    if daemons:
+        _stop_pids_gracefully(daemons, wait_s=0.35)
+    for aux in (sock_p, rdir / f"frontier-tab-{tab_tok}", rdir / f"frontier-tabrc-{tab_tok}"):
+        try:
+            aux.unlink()
+        except OSError:
+            pass
+    _gc_stale_locks(rdir)
+    return True
+
+
+def handle_window_close_tab(
+    rdir: Path,
+    tab_tok: str,
+    *,
+    self_daemon_pid: int = -1,
+    child_pid: int = -1,
+) -> bool:
+    """Smart native window close (`FT_CLOSE`): keep real 24/7 sessions alive in background, discard unused <60s scratch tabs."""
+    if not TAB_RE.fullmatch(tab_tok):
+        return False
+    uid = os.getuid()
+    tab_file = rdir / f"frontier-tab-{tab_tok}"
+    tabrc_file = rdir / f"frontier-tabrc-{tab_tok}"
+    tgt = ""
+    try:
+        st = os.lstat(tab_file)
+        if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == uid:
+            raw = tab_file.read_text(encoding="utf-8", errors="ignore").strip()
+            tgt = re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64]
+    except OSError:
+        tgt = ""
+
+    for aux in (tab_file, tabrc_file):
+        try:
+            aux.unlink()
+        except OSError:
+            pass
+
+    if tgt:
+        ignore = {p for p in (self_daemon_pid, child_pid) if p > 1}
+        if is_unused_scratch_session(tgt, ignore_client_pids=ignore):
+            _kill_tmux_session_clean(
+                rdir,
+                tgt,
+                skip_if_keep_bg=True,
+                skip_if_other_clients=True,
+                wait_for_detach_s=0.15,
+                ignore_client_pids=ignore,
+            )
+
+    _gc_stale_locks(rdir)
+    return True
+
+
 def terminate_tab_session(
     rdir: Path,
     tab_tok: str,
@@ -1850,49 +2148,48 @@ def self_test() -> int:
 
 
 def main() -> int:
-    if hasattr(signal, "SIGHUP") and "--daemon" not in sys.argv:
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    if hasattr(signal, "SIGHUP") and cmd != "--daemon":
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     if args == ["--self-test"]:
         return self_test()
-    if "--connect" in args:
+    if cmd == "--connect":
         rdir = None
-        if "--rdir" in args:
-            idx = args.index("--rdir")
+        if "--rdir" in args[1:]:
+            idx = args.index("--rdir", 1)
             if idx + 1 < len(args):
                 rdir = args[idx + 1]
         return run_connector(rdir)
-    if "--reap-tab" in args:
-        try:
-            tab_tok = args[args.index("--reap-tab") + 1]
-        except IndexError:
+    if cmd in ("--detach-tab", "--reap-tab"):
+        if len(args) < 2:
             return 2
+        tab_tok = args[1]
         rdir = None
-        if "--rdir" in args:
-            idx = args.index("--rdir")
+        if "--rdir" in args[2:]:
+            idx = args.index("--rdir", 2)
             if idx + 1 < len(args):
                 rdir = args[idx + 1]
-        return 0 if terminate_tab_session(_runtime_dir(rdir), tab_tok, skip_if_keep_bg=True) else 2
-    if "--kill-session" in args:
-        try:
-            sess_name = args[args.index("--kill-session") + 1]
-        except IndexError:
+        return 0 if detach_tab_relay(_runtime_dir(rdir), tab_tok) else 2
+    if cmd == "--kill-session":
+        if len(args) < 2:
             return 2
+        sess_name = args[1]
         rdir = None
-        if "--rdir" in args:
-            idx = args.index("--rdir")
+        if "--rdir" in args[2:]:
+            idx = args.index("--rdir", 2)
             if idx + 1 < len(args):
                 rdir = args[idx + 1]
         return 0 if kill_named_session(_runtime_dir(rdir), sess_name) else 2
-    if "--daemon" in args:
+    if cmd == "--daemon":
         try:
-            sock_p = args[args.index("--daemon") + 1]
-            tab = args[args.index("--tab") + 1]
-            rdir = args[args.index("--rdir") + 1]
+            sock_p = args[1]
+            tab = args[args.index("--tab", 2) + 1]
+            rdir = args[args.index("--rdir", 2) + 1]
         except (ValueError, IndexError):
             return 2
         return run_daemon(sock_p, tab, rdir)
-    sys.stderr.write("Usage: cc-session-relay [--connect | --reap-tab <tok> | --kill-session <name> | --self-test]\n")
+    sys.stderr.write("Usage: cc-session-relay [--connect | --detach-tab <tok> | --kill-session <name> | --self-test]\n")
     return 2
 
 

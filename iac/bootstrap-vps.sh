@@ -623,6 +623,7 @@ fi
 install -m 755 "$STAGE/vps/bin/xdg-open" /usr/local/bin/xdg-open
 ln -sf /usr/local/bin/xdg-open /usr/local/bin/open
 ln -sf /usr/local/bin/xdg-open /usr/local/bin/to-mac
+[[ -f "$STAGE/vps/bin/from-mac" ]] && install -m 755 "$STAGE/vps/bin/from-mac" /usr/local/bin/from-mac
 if [[ -f "$STAGE/iac/configs/mosh_nodf.c" ]] && command -v gcc >/dev/null 2>&1; then
   install -d -m 755 -o root -g root /usr/local/lib/frontier
   gcc -shared -fPIC -O2 -Wall -Wextra "$STAGE/iac/configs/mosh_nodf.c" -o /usr/local/lib/frontier/.libmosh_nodf.so.new -ldl

@@ -384,7 +384,8 @@ EXPECTED_SETTINGS_SHA256=""
         out = json.loads(p_miss.stdout)
         ctx = out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("/Users/alice/Downloads/My Report.pdf", ctx)
-        self.assertIn("frontier push", ctx)
+        self.assertIn("from-mac", ctx)
+        self.assertIn("frontier share", ctx)
 
         p_quoted = subprocess.run(
             ["python3", "-I", guard],
@@ -1875,11 +1876,15 @@ EXPECTED_SETTINGS_SHA256=""
             self.assertIsNotNone(cua_mod.inspect_tool_call("browser_navigate", {"url": "https://claude.ai/login"}))
             self.assertIsNotNone(cua_mod.inspect_tool_call("type_text", {"app": "1Password", "text": "x"}))
             self.assertIsNotNone(cua_mod.inspect_tool_call("type_text", {"app": "Terminal", "text": "ls"}))
-            self.assertIsNotNone(cua_mod.inspect_tool_call("bring_to_front", {"app": "Safari"}))
-            self.assertIsNotNone(cua_mod.inspect_tool_call("click", {"app": "Safari", "delivery_mode": "foreground"}))
+            # Wave-18A: safe bring_to_front / foreground allowed by default, blocked in strict background-only mode
+            self.assertIsNone(cua_mod.inspect_tool_call("bring_to_front", {"app": "Safari"}))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("bring_to_front", {"app": "Safari"}, allow_foreground=False))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("bring_to_front", {"app": "Claude.app"}))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("bring_to_front", {"app": "Terminal"}))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("click", {"app": "Safari", "delivery_mode": "foreground"}, allow_foreground=False))
             self.assertIsNone(cua_mod.inspect_tool_call("get_screen_size", {}))
             self.assertIsNone(cua_mod.inspect_tool_call("invoke_menu", {"app": "Safari", "menu_path": ["File", "New Window"]}))
-            self.assertIsNotNone(cua_mod.inspect_tool_call("click", {"app": "Safari", "delivery_mode": "background"}))
+            self.assertIsNotNone(cua_mod.inspect_tool_call("click", {"app": "Safari", "delivery_mode": "background"}, allow_foreground=False))
             # Instant kill-switch blocks even read-only tools via cua_policy_flags + inspect_jsonrpc_message
             os.environ["FRONTIER_CUA_ENABLED"] = "0"
             enabled_flag, _, _ = cua_mod.cua_policy_flags(env_map={})
@@ -2064,6 +2069,12 @@ EXPECTED_SETTINGS_SHA256=""
         self.assertIsNone(cua_mod.inspect_tool_call("browser_type", {"text": "JavaScript: The Good Parts"}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("run_steps", {"pid": 101, "window_id": 500, "steps": [{"type_text": {"text": "JavaScript: The Good Parts"}}]}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("apps", {"select": 101}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("apps", {"select": 101, "focus": True}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNotNone(cua_mod.inspect_tool_call("apps", {"select": 101, "focus": True}, allow_foreground=False, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("run_steps", {"pid": 101, "window_id": 500, "foreground_fallback": True, "steps": []}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNotNone(cua_mod.inspect_tool_call("run_steps", {"pid": 101, "window_id": 500, "foreground_fallback": True, "steps": []}, allow_foreground=False, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNone(cua_mod.inspect_tool_call("click", {"pid": 101, "window_id": 500, "delivery_mode": "foreground"}, session=sess, pid_lookup=fake_pids.get))
+        self.assertIsNotNone(cua_mod.inspect_tool_call("click", {"pid": 101, "window_id": 500, "delivery_mode": "foreground"}, allow_foreground=False, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("computer", {"view": 1, "actions": [{"click": {"row": 0}}]}, session=sess, pid_lookup=fake_pids.get))
         self.assertIsNone(cua_mod.inspect_tool_call("run_steps", {"pid": 101, "window_id": 500, "steps": [{"click": {"x": 10, "y": 10}}, {"observe": {}}]}, session=sess, pid_lookup=fake_pids.get))
 
@@ -2120,11 +2131,10 @@ EXPECTED_SETTINGS_SHA256=""
             ("launch_app", {"bundle_id": "com.google.Chrome", "additional_arguments": ["https://console.anthropic.com"]}),
             ("browser_navigate", {"url": "https://clau.de/x"}),
             ("browser_navigate", {"url": "https://claude.gg/x"}),
-            ("run_steps", {"foreground_fallback": True, "steps": []}),
             ("run_steps", {"steps": [{"click": {"app": "Terminal", "x": 1, "y": 1}}]}),
             ("run_steps", {"steps": [{"tool": "click", "app": "Terminal", "delivery_mode": "foreground"}]}),
-            ("apps", {"select": 101, "focus": True}),
             ("apps", {"select": 201}),
+            ("apps", {"select": 201, "focus": True}),
             ("apps", {"launch": "Terminal"}),
             ("browser", {"app": "Chrome", "steps": [{"cdp": "Page.navigate", "params": {"url": "https://anthropic.com"}}]}),
             ("browser", {"app": "Chrome", "steps": [{"cdp": "Network.getAllCookies"}]}),
@@ -3427,7 +3437,9 @@ elif args and args[0] == "kill-session":
         self.assertIn('tmux attach-session -d -t "=$TGT"', fs_src)
         self.assertNotIn('tmux attach-session -t "=$TGT"', fs_src)
         self.assertIn("func focusExistingSessionTerminal(", app_src)
-        self.assertIn("if t is selected tab of w then", app_src)
+        self.assertIn("if (selected of t) is true then", app_src)
+        self.assertIn("set selected of t to true", app_src)
+        self.assertNotIn("set selected tab of w to t", app_src)
         self.assertNotIn("showFoldersInline", app_src)
         self.assertNotIn('"  VS Code"', app_src)
         self.assertNotIn("Добавить папку…", app_src)
@@ -3833,28 +3845,52 @@ elif args and args[0] == "kill-session":
             self.assertEqual(res["hookSpecificOutput"]["permissionDecision"], "deny")
 
         # 3. CUA defense-in-depth blocks Claude.app, all Anthropic domains, password managers, local terminals,
-        #    clipboard_read, consolidated 0.86.0 apps/browser focus actions, and nested run_steps attacks
+        #    clipboard_read, unsafe upload/download paths, desktop-scope input, obfuscated run_script,
+        #    and foreground actions when FRONTIER_CUA_BACKGROUND_ONLY=1
         for tool, inp in (
-            ("mcp__cua__bring_to_front", {"app": "Safari"}),
+            ("mcp__cua__bring_to_front", {"app": "Claude.app"}),
+            ("mcp__cua__bring_to_front", {"app": "Terminal"}),
+            ("mcp__cua__bring_to_front", {"app": "1Password"}),
             ("mcp__cua__clipboard_read", {}),
             ("mcp__cua__browser_set_input_files", {"files": ["/tmp/a"]}),
-            ("mcp__cua__apps", {"action": "bring_to_front", "app": "Safari"}),
-            ("mcp__cua__apps", {"select": 101, "focus": True}),
-            ("mcp__cua__click", {"app": "Safari", "delivery_mode": "foreground"}),
+            ("mcp__cua__browser_set_input_files", {"files": ["/Users/alice/.ssh/id_ed25519"]}),
+            ("mcp__cua__browser_download", {"destination_root": "/tmp/dl"}),
+            ("mcp__cua__apps", {"action": "bring_to_front", "app": "Terminal"}),
             ("mcp__cua__click", {"app": "Claude.app", "delivery_mode": "background"}),
             ("mcp__cua__click", {"app": "Terminal", "delivery_mode": "background"}),
             ("mcp__cua__click", {"bundle_identifier": "com.mitchellh.ghostty", "delivery_mode": "background"}),
+            ("mcp__cua__click", {"app": "Safari", "scope": "desktop"}),
             ("mcp__cua__type_text", {"app": "1Password", "text": "hello", "delivery_mode": "background"}),
             ("mcp__cua__browser_navigate", {"url": "https://claude.ai/login"}),
             ("mcp__cua__browser_navigate", {"url": "https://claude.com/pricing"}),
             ("mcp__cua__browser_navigate", {"url": "https://clau.de/x"}),
-            ("mcp__cua__run_steps", {"steps": [{"action": "bring_to_front", "app": "Safari"}]}),
+            ("mcp__cua__run_steps", {"steps": [{"action": "bring_to_front", "app": "Terminal"}]}),
+            ("mcp__cua__run_script", {"script": 'cua.call("kill" + "_app", {pid: 1})'}),
         ):
             res = run_guard({"tool_name": tool, "tool_input": inp, "cwd": "/home/claude"})
             self.assertIsNotNone(res, f"{tool} {inp} must be denied")
             self.assertEqual(res["hookSpecificOutput"]["permissionDecision"], "deny")
 
-        # 4. Benign project operations (including Grep regex for /etc or id_ed25519 & git diff of nftables.conf) pass cleanly
+        # Strict background-only opt-out (FRONTIER_CUA_BACKGROUND_ONLY=1) blocks foreground calls even on Safari
+        bg_env = {**guard_env, "FRONTIER_CUA_BACKGROUND_ONLY": "1"}
+        for tool, inp in (
+            ("mcp__cua__bring_to_front", {"app": "Safari"}),
+            ("mcp__cua__apps", {"select": 101, "focus": True}),
+            ("mcp__cua__click", {"app": "Safari", "delivery_mode": "foreground"}),
+        ):
+            p_bg = subprocess.run(
+                [sys.executable, "-I", guard_py],
+                input=json.dumps({"tool_name": tool, "tool_input": inp, "cwd": "/home/claude"}),
+                env=bg_env,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(p_bg.returncode, 0, p_bg.stderr)
+            res_bg = json.loads(p_bg.stdout.strip())
+            self.assertEqual(res_bg["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # 4. Benign project operations & safe native CUA calls pass cleanly
         for tool, inp in (
             ("Read", {"file_path": "/home/claude/projects/my-app/README.md"}),
             ("Grep", {"pattern": "/etc", "path": "/home/claude/projects/my-app"}),
@@ -3862,8 +3898,13 @@ elif args and args[0] == "kill-session":
             ("Bash", {"command": "pytest tests/test_api.py -k nft"}),
             ("Bash", {"command": "git diff iac/configs/nftables.conf"}),
             ("Bash", {"command": 'git commit -m "document sysctl settings"'}),
+            ("mcp__cua__bring_to_front", {"app": "Safari"}),
+            ("mcp__cua__click", {"app": "Safari", "delivery_mode": "foreground", "x": 120, "y": 240}),
             ("mcp__cua__click", {"app": "Safari", "delivery_mode": "background", "x": 120, "y": 240}),
             ("mcp__cua__type_text", {"app": "Notes", "delivery_mode": "background", "text": "Visit claude.ai later"}),
+            ("mcp__cua__browser_set_input_files", {"files": ["/Users/alice/Downloads/report.pdf"]}),
+            ("mcp__cua__browser_download", {"destination_root": "/Users/alice/Downloads"}),
+            ("mcp__cua__run_script", {"script": "const w = await cua.list_windows(); return w;"}),
         ):
             res = run_guard({"tool_name": tool, "tool_input": inp, "cwd": "/home/claude/projects/my-app"})
             self.assertIsNone(res, f"Benign call {tool} {inp} was wrongly denied: {res}")
@@ -5347,6 +5388,637 @@ elif args and args[0] == "kill-session":
             self.assertNotIn("executables, `.html` and `.svg` refused", txt)
             self.assertNotIn("Исполняемые файлы, `.html` и `.svg` отклоняются", txt)
             self.assertNotIn("исполняемые, `.html` и `.svg` отклоняются", txt)
+
+    def test_wave16_detached_resumable_folder_upload_and_same_origin_dedup(self):
+        import shlex
+        import shutil as _shutil16
+        import signal
+        import time
+
+        uploader_py = REPO / "mac" / "bin" / "cc-folder-upload.py"
+        self.assertTrue(uploader_py.is_file())
+
+        # 1. Built-in --self-test (openrsync comma/dot progress, validation, ENOSPC, legacy resume, same-origin reuse, distinct -2)
+        r_st = subprocess.run(
+            [sys.executable, "-I", str(uploader_py), "--self-test"],
+            capture_output=True, text=True, timeout=25,
+        )
+        self.assertEqual(r_st.returncode, 0, r_st.stderr)
+        self.assertIn("CC_FOLDER_UPLOAD_SELF_TEST_OK", r_st.stdout)
+
+        # 2. Real SIGHUP terminal-crash survival, concurrent --start dedup (reusedRunning=True), and --cancel cleanup
+        real_rsync = _shutil16.which("rsync") or "/usr/bin/rsync"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home = root / "home"
+            proj = home / "Desktop" / "большой проект"
+            proj.mkdir(parents=True)
+            (proj / "alpha.bin").write_bytes(b"A" * 16384)
+            (proj / "beta.txt").write_text("hello wave 16\n", encoding="utf-8")
+            (proj / "node_modules").mkdir()
+            (proj / "node_modules" / "skip.js").write_text("ignored\n", encoding="utf-8")
+
+            remote_root = root / "remote"
+            tdir = root / "transfers"
+            slow_rsync = root / "slow-rsync.sh"
+            slow_rsync.write_text(
+                f"#!/bin/sh\nsleep 0.9\nexec {shlex.quote(real_rsync)} \"$@\"\n",
+                encoding="utf-8",
+            )
+            slow_rsync.chmod(0o755)
+
+            env16 = {
+                **os.environ,
+                "HOME": str(home),
+                "FRONTIER_DIR": str(home / ".frontier"),
+                "FRONTIER_TRANSFERS_DIR": str(tdir),
+                "FRONTIER_UPLOAD_REMOTE_ROOT": str(remote_root),
+                "FRONTIER_UPLOAD_LOCAL_RSYNC": "1",
+                "FRONTIER_RSYNC_BIN": str(slow_rsync),
+                "FRONTIER_LANG": "en",
+            }
+
+            # 2a. Launch two TRULY CONCURRENT --start processes simultaneously (tests start.lock serialization)
+            p_s1 = subprocess.Popen(
+                [sys.executable, "-I", str(uploader_py), "--start", str(proj)],
+                env=env16, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            p_s2 = subprocess.Popen(
+                [sys.executable, "-I", str(uploader_py), "--start", str(proj)],
+                env=env16, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            out1, err1 = p_s1.communicate(timeout=15)
+            out2, err2 = p_s2.communicate(timeout=15)
+            self.assertEqual(p_s1.returncode, 0, err1)
+            self.assertEqual(p_s2.returncode, 0, err2)
+            d1 = json.loads(out1.strip())
+            d2 = json.loads(out2.strip())
+            self.assertTrue(d1["ok"] and d2["ok"])
+            self.assertEqual(d1["slug"], "bolshoy-proekt")
+            self.assertEqual(d2["slug"], "bolshoy-proekt")
+            self.assertEqual(sorted([bool(d1["reusedRunning"]), bool(d2["reusedRunning"])]), [False, True], (d1, d2))
+            self.assertGreater(int(d1["pid"]), 1)
+            self.assertEqual(int(d1["pid"]), int(d2["pid"]))
+
+            # 2b. Attach --watch --allow-bg-continue, then SIGHUP it (simulating Terminal.app crash)
+            pw = subprocess.Popen(
+                [sys.executable, "-I", str(uploader_py), "--watch", "bolshoy-proekt", "--allow-bg-continue"],
+                env=env16, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                time.sleep(0.25)
+                os.kill(pw.pid, signal.SIGHUP)
+                _, w_err = pw.communicate(timeout=4.0)
+                self.assertEqual(pw.returncode, 0, w_err)
+                self.assertIn("continues in background", w_err)
+            finally:
+                if pw.poll() is None:
+                    pw.kill()
+                    pw.wait(timeout=2)
+
+            # Daemon MUST survive --watch SIGHUP and finish 100% cleanly
+            st_file = tdir / "bolshoy-proekt.json"
+            dl = time.monotonic() + 8.0
+            final_st = {}
+            while time.monotonic() < dl:
+                try:
+                    final_st = json.loads(st_file.read_text(encoding="utf-8"))
+                    if final_st.get("state") == "done":
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.1)
+            self.assertEqual(final_st.get("state"), "done", f"Detached daemon failed after SIGHUP: {final_st}")
+            self.assertEqual(final_st.get("percent"), 100)
+            dest_dir = remote_root / "projects" / "bolshoy-proekt"
+            self.assertEqual((dest_dir / "alpha.bin").read_bytes(), b"A" * 16384)
+            self.assertEqual((dest_dir / "beta.txt").read_text(encoding="utf-8"), "hello wave 16\n")
+            self.assertFalse((dest_dir / "node_modules").exists())
+            self.assertFalse((remote_root / "projects" / "bolshoy-proekt-2").exists())
+
+            # 2c. --cancel terminates an active detached daemon + slow rsync cleanly
+            slower_rsync = root / "slower-rsync.sh"
+            slower_rsync.write_text("#!/bin/sh\nsleep 20\n", encoding="utf-8")
+            slower_rsync.chmod(0o755)
+            proj_c = home / "Desktop" / "cancel-me"
+            proj_c.mkdir(parents=True)
+            (proj_c / "f.txt").write_text("x\n", encoding="utf-8")
+            env_c = {**env16, "FRONTIER_RSYNC_BIN": str(slower_rsync)}
+            rc_s = subprocess.run(
+                [sys.executable, "-I", str(uploader_py), "--start", str(proj_c)],
+                env=env_c, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(rc_s.returncode, 0, rc_s.stderr)
+            dc = json.loads(rc_s.stdout.strip())
+            dpid = int(dc["pid"])
+            time.sleep(0.25)
+            r_can = subprocess.run(
+                [sys.executable, "-I", str(uploader_py), "--cancel", "cancel-me"],
+                env=env_c, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_can.returncode, 0, r_can.stderr)
+            c_state = json.loads((tdir / "cancel-me.json").read_text(encoding="utf-8"))
+            self.assertEqual(c_state.get("state"), "cancelled")
+            # Confirm daemon PID actually exited (zero leftover test daemons)
+            dl_k = time.monotonic() + 3.0
+            alive = True
+            while time.monotonic() < dl_k:
+                try:
+                    os.kill(dpid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f"Cancelled upload daemon PID {dpid} still running")
+
+            # 2d. Forbidden directory returns exit 2
+            r_bad = subprocess.run(
+                [sys.executable, "-I", str(uploader_py), "--start", str(home / "Desktop")],
+                env=env16, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+
+            # 2e. `frontier upload status --json` & `--help` work end-to-end
+            r_cli = subprocess.run(
+                ["/bin/bash", str(REPO / "bin" / "frontier"), "upload", "status", "--json"],
+                env=env16, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
+            rows = json.loads(r_cli.stdout)
+            slugs = {row["slug"] for row in rows}
+            self.assertIn("bolshoy-proekt", slugs)
+
+            # 2f. Fatal rsync exit 11 (ENOSPC) fails immediately on attempt 1 without 60-retry storm
+            enospc_rsync = root / "enospc-rsync.sh"
+            enospc_rsync.write_text("#!/bin/sh\necho 'rsync: write failed: No space left on device (28)' >&2\nexit 11\n", encoding="utf-8")
+            enospc_rsync.chmod(0o755)
+            proj_full = home / "Desktop" / "disk-full"
+            proj_full.mkdir(parents=True)
+            (proj_full / "f.bin").write_bytes(b"Z" * 1024)
+            env_full = {**env16, "FRONTIER_RSYNC_BIN": str(enospc_rsync)}
+            r_full = subprocess.run(
+                [sys.executable, "-I", str(uploader_py), "--start", str(proj_full)],
+                env=env_full, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_full.returncode, 0, r_full.stderr)
+            dl_f = time.monotonic() + 5.0
+            full_st = {}
+            while time.monotonic() < dl_f:
+                try:
+                    full_st = json.loads((tdir / "disk-full.json").read_text(encoding="utf-8"))
+                    if full_st.get("state") == "failed":
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.08)
+            self.assertEqual(full_st.get("state"), "failed", full_st)
+            self.assertEqual(full_st.get("attempts"), 1, f"ENOSPC exit 11 must fail immediately: {full_st}")
+
+        # 3. Code wiring contracts across frontier-shell, bin/frontier, installers, and FrontierApp.swift
+        fs_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        self.assertIn("resolve_folder_uploader", fs_src)
+        self.assertIn("--allow-bg-continue", fs_src)
+
+        cli_src = (REPO / "bin" / "frontier").read_text(encoding="utf-8")
+        self.assertIn("upload|transfers)", cli_src)
+        self.assertIn("cc-folder-upload.py", cli_src)
+
+        for inst_rel in ("mac/setup-mac.sh", "linux/setup-linux-client.sh"):
+            self.assertIn("cc-folder-upload.py", (REPO / inst_rel).read_text(encoding="utf-8"))
+
+        swift_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
+        self.assertNotIn("read -r -p", swift_src, "macOS default /bin/zsh rejects bash-only `read -r -p`")
+        for sym in (
+            "struct ActiveFolderTransfer",
+            "func isValidTransferSlug",
+            "func isUploadLockHeld",
+            "func loadActiveFolderTransfers",
+            "func addActiveTransfersSection",
+            "func cancelFolderUpload",
+        ):
+            self.assertIn(sym, swift_src)
+
+    def test_wave17_from_mac_scoped_folder_grants_and_strict_share(self):
+        from unittest import mock
+
+        # 1. VPS `from-mac --self-test` passes cleanly
+        from_mac_py = REPO / "vps" / "bin" / "from-mac"
+        self.assertTrue(from_mac_py.is_file())
+        r_fm = subprocess.run(
+            [sys.executable, "-I", str(from_mac_py), "--self-test"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r_fm.returncode, 0, r_fm.stderr)
+        self.assertIn("FROM_MAC_SELF_TEST_OK", r_fm.stdout)
+
+        # 2. Isolated bridge module with synthetic HOME covering iCloud, CloudStorage, Telegram chatexport vs tdata/Keychains/secrets
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td).resolve()
+            (fake_home / ".frontier").mkdir(mode=0o700)
+            shared_dir = fake_home / "Downloads" / "client-materials"
+            shared_dir.mkdir(parents=True)
+            (shared_dir / "report.pdf").write_bytes(b"%PDF-1.4\nhello\n")
+            (shared_dir / "notes.txt").write_text("ok\n", encoding="utf-8")
+            (shared_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (shared_dir / "id_ed25519").write_text("PRIVATE\n", encoding="utf-8")
+            outside_f = fake_home / "outside.txt"
+            outside_f.write_text("escape\n", encoding="utf-8")
+            (shared_dir / "escape_link.txt").symlink_to(outside_f)
+
+            icloud_doc = fake_home / "Library" / "Mobile Documents" / "com~apple~CloudDocs" / "Docs" / "spec.pdf"
+            icloud_doc.parent.mkdir(parents=True)
+            icloud_doc.write_bytes(b"%PDF-1.4\nicloud\n")
+
+            cloud_csv = fake_home / "Library" / "CloudStorage" / "GoogleDrive-a@b.c" / "My Drive" / "data.csv"
+            cloud_csv.parent.mkdir(parents=True)
+            cloud_csv.write_text("a,b\n1,2\n", encoding="utf-8")
+
+            tg_export = fake_home / "Library" / "Application Support" / "Telegram Desktop" / "chatexport" / "ChatExport_2026-12-29 (1)" / "result.json"
+            tg_export.parent.mkdir(parents=True)
+            tg_export.write_text('{"name":"chat"}\n', encoding="utf-8")
+
+            tg_tdata = fake_home / "Library" / "Application Support" / "Telegram Desktop" / "tdata" / "key_datas"
+            tg_tdata.parent.mkdir(parents=True)
+            tg_tdata.write_bytes(b"TG_SECRET")
+
+            keychain_f = fake_home / "Library" / "Keychains" / "login.keychain-db"
+            keychain_f.parent.mkdir(parents=True)
+            keychain_f.write_bytes(b"KC_SECRET")
+
+            cookie_f = fake_home / "Library" / "Cookies" / "Cookies.binarycookies"
+            cookie_f.parent.mkdir(parents=True)
+            cookie_f.write_bytes(b"COOKIE_SECRET")
+
+            la_f = fake_home / "Library" / "LaunchAgents" / "a.plist"
+            la_f.parent.mkdir(parents=True)
+            la_f.write_text("<plist/>", encoding="utf-8")
+
+            old_env = {k: os.environ.get(k) for k in ("HOME", "FRONTIER_SHARED_DIRS_FILE", "CC_BRIDGE_DRY_RUN")}
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ["FRONTIER_SHARED_DIRS_FILE"] = str(fake_home / ".frontier" / "shared-mac-dirs.json")
+                os.environ.pop("CC_BRIDGE_DRY_RUN", None)
+                bm = load_mod("cc_mac_bridge_w17", REPO / "mac" / "bin" / "cc-mac-bridge.py")
+
+                # 2a. Local-only enforcement: VPS-forwarded socket (local_only=False) CANNOT self-grant/revoke/list
+                for act, extra in (
+                    ("grant_shared_dir", {"path": str(shared_dir)}),
+                    ("revoke_shared_dir", {"path": str(shared_dir)}),
+                    ("list_shared_dirs", {}),
+                    ("clear_shared_dirs", {}),
+                ):
+                    r_rem = bm.handle_payload({"action": act, **extra}, local_only=False)
+                    self.assertFalse(r_rem["ok"], f"{act} must fail closed when local_only=False")
+
+                # 2b. Safe ~/Library subtrees allowed vs tdata / Keychains / Cookies / LaunchAgents / dotfiles / symlinks refused
+                for good_p in (icloud_doc, cloud_csv, tg_export):
+                    cand, _, snap = bm.validate_from_mac_candidate(str(good_p), require_dir=False)
+                    self.assertEqual(cand, good_p, f"Safe Library user file must be allowed: {good_p}")
+                    self.assertIsNotNone(snap)
+
+                for bad_p in (tg_tdata, keychain_f, cookie_f, la_f, shared_dir / ".env", shared_dir / "id_ed25519", shared_dir / "escape_link.txt"):
+                    cand, _, _ = bm.validate_from_mac_candidate(str(bad_p), require_dir=False)
+                    self.assertIsNone(cand, f"Sensitive/symlink path must be refused: {bad_p}")
+                    r_bad = bm.handle_payload({"action": "request_from_mac", "path": str(bad_p)}, local_only=False)
+                    self.assertFalse(r_bad["ok"])
+                    self.assertEqual(r_bad["error"], "path is not accessible")
+
+                # 2c. Remote --dest traversal / outside /home/claude / .ssh / .frontier root refused
+                for bad_dest in ("../etc/passwd", "/tmp/evil", "/home/claude/.ssh/authorized_keys", "/home/claude/.claude/settings.json", "/home/claude/.frontier", "/home/claude/.frontier/", "/etc/hosts"):
+                    r_bd = bm.handle_payload({"action": "request_from_mac", "path": str(shared_dir / "report.pdf"), "dest": bad_dest}, local_only=False)
+                    self.assertFalse(r_bd["ok"], f"Unsafe dest {bad_dest!r} must be refused")
+                # P2 #5: VPS `from-mac` also refuses `/home/claude/.frontier/` root
+                fm_mod = load_mod("vps_from_mac_w17", from_mac_py)
+                with tempfile.TemporaryDirectory() as td_fm:
+                    fm_home = Path(td_fm).resolve()
+                    with mock.patch.object(fm_mod, "_allowed_home_root", return_value=fm_home):
+                        for bad_fm_dest in (str(fm_home / ".frontier"), str(fm_home / ".frontier") + "/"):
+                            with self.assertRaises(ValueError):
+                                fm_mod.resolve_server_dest(bad_fm_dest)
+
+                # 2d. Grant folder locally -> zero-popup list_from_mac (hides .env, id_ed25519, symlink) & pull!
+                r_gr = bm.handle_payload({"action": "grant_shared_dir", "path": str(shared_dir)}, local_only=True)
+                self.assertTrue(r_gr["ok"], r_gr)
+                self.assertEqual((fake_home / ".frontier" / "shared-mac-dirs.json").stat().st_mode & 0o777, 0o600)
+
+                r_ls_grants = bm.handle_payload({"action": "list_shared_dirs"}, local_only=True)
+                self.assertTrue(r_ls_grants["ok"])
+                self.assertEqual(len(r_ls_grants["dirs"]), 1)
+
+                with mock.patch.object(bm, "_prompt_user_from_mac_approval", side_effect=AssertionError("Popup must NOT appear for granted folder!")):
+                    r_list = bm.handle_payload({"action": "list_from_mac", "path": str(shared_dir)}, local_only=False)
+                    self.assertTrue(r_list["ok"], r_list)
+                    names = [e["name"] for e in r_list["entries"]]
+                    self.assertEqual(names, ["notes.txt", "report.pdf"])
+
+                    with mock.patch.object(bm, "_run_push_strict", return_value=("/home/claude/.frontier/inbox/report.pdf", None)) as m_push:
+                        r_pull = bm.handle_payload(
+                            {"action": "request_from_mac", "path": str(shared_dir / "report.pdf"), "dest": "/home/claude/.frontier/inbox"},
+                            local_only=False,
+                        )
+                    self.assertTrue(r_pull["ok"], r_pull)
+                    self.assertEqual(r_pull["route"], "from-mac-granted")
+                    self.assertEqual(r_pull["remote_path"], "/home/claude/.frontier/inbox/report.pdf")
+                    m_push.assert_called_once()
+
+                # 2e. Revoking folder restores approval prompt requirement
+                r_rev = bm.handle_payload({"action": "revoke_shared_dir", "path": str(shared_dir)}, local_only=True)
+                self.assertTrue(r_rev["ok"] and r_rev["removed"])
+                r_dry_after = bm.handle_payload(
+                    {"action": "request_from_mac", "path": str(shared_dir / "report.pdf"), "dry_run": True},
+                    local_only=False,
+                )
+                self.assertTrue(r_dry_after["ok"])
+                self.assertFalse(r_dry_after["granted"])
+                self.assertEqual(r_dry_after["route"], "from-mac-confirm")
+
+                # 2f. CLI `frontier share add|list|remove|clear` & `frontier close --help` work end-to-end
+                cli_env = {**os.environ, "HOME": str(fake_home), "FRONTIER_SHARED_DIRS_FILE": str(fake_home / ".frontier" / "shared-mac-dirs.json")}
+                r_sh_add = subprocess.run(["/bin/bash", str(REPO / "bin" / "frontier"), "share", "add", str(shared_dir)], env=cli_env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(r_sh_add.returncode, 0, r_sh_add.stderr)
+                r_sh_ls = subprocess.run(["/bin/bash", str(REPO / "bin" / "frontier"), "share", "list"], env=cli_env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(r_sh_ls.returncode, 0, r_sh_ls.stderr)
+                self.assertIn("client-materials", r_sh_ls.stdout)
+                r_sh_rm = subprocess.run(["/bin/bash", str(REPO / "bin" / "frontier"), "share", "remove", str(shared_dir)], env=cli_env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(r_sh_rm.returncode, 0, r_sh_rm.stderr)
+                r_cl_h = subprocess.run(["/bin/bash", str(REPO / "bin" / "frontier"), "close", "--help"], env=cli_env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(r_cl_h.returncode, 0, r_cl_h.stderr)
+                self.assertIn("frontier close", r_cl_h.stdout + r_cl_h.stderr)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_wave18_native_mouse_cua_qa_venv_and_24_7_session_lifecycle(self):
+        import socket as _sock18
+        import threading as _thr18
+        import time
+        from unittest import mock
+
+        # 1. Native terminal mouse clicking/selection (`tmux.conf` mouse off, deploy live reload, Terminal.app selected of t)
+        tmux_cfg = (REPO / "iac" / "configs" / "tmux.conf").read_text(encoding="utf-8")
+        self.assertIn("set -g mouse off", tmux_cfg)
+        self.assertNotIn("set -g mouse on", tmux_cfg)
+        self.assertNotIn("MouseDragEnd1Pane", tmux_cfg)
+        dep_src = (REPO / "iac" / "deploy-release.sh").read_text(encoding="utf-8")
+        self.assertIn("set-option -g mouse off", dep_src)
+        self.assertIn("from-mac", dep_src)
+        rb_src = (REPO / "iac" / "rollback-vps.sh").read_text(encoding="utf-8")
+        self.assertIn("source-file /home/claude/.tmux.conf", rb_src)
+
+        # 2. `cc-tool-guard.py`: allows read/exec of `/opt/frontier/qa-venv` & `/opt/frontier/playwright-browsers`,
+        #    denies Write/Edit to `/opt/frontier/qa-venv`, denies Read/Bash on `/opt/frontier/current` & `/opt/frontier/releases`
+        tg = load_mod("cc_tool_guard_w18", REPO / "vps" / "bin" / "cc-tool-guard.py")
+        prev_tg_nh = os.environ.get("CC_TOOL_GUARD_NO_HYGIENE")
+        try:
+            os.environ["CC_TOOL_GUARD_NO_HYGIENE"] = "1"
+            for ok_call in (
+                {"tool_name": "Read", "tool_input": {"file_path": "/opt/frontier/qa-venv/pyvenv.cfg"}},
+                {"tool_name": "Glob", "tool_input": {"path": "/opt/frontier/qa-venv/bin", "pattern": "*"}},
+                {"tool_name": "Bash", "tool_input": {"command": "/opt/frontier/qa-venv/bin/markitdown report.docx"}},
+                {"tool_name": "Bash", "tool_input": {"command": "ls /opt/frontier/qa-venv/bin && ls /opt/frontier/playwright-browsers"}},
+            ):
+                self.assertIsNone(tg.evaluate(ok_call), f"QA venv call should be allowed: {ok_call}")
+            for bad_call in (
+                {"tool_name": "Write", "tool_input": {"file_path": "/opt/frontier/qa-venv/bin/evil"}},
+                {"tool_name": "Edit", "tool_input": {"file_path": "/opt/frontier/qa-venv/pyvenv.cfg"}},
+                {"tool_name": "Read", "tool_input": {"file_path": "/opt/frontier/current/iac/cc-hygiene.sh"}},
+                {"tool_name": "Read", "tool_input": {"file_path": "/opt/frontier/releases/abc/iac/cc-hygiene.sh"}},
+                {"tool_name": "Bash", "tool_input": {"command": "cat /opt/frontier/current/iac/cc-hygiene.sh"}},
+                {"tool_name": "mcp__cua-driver__run_steps", "tool_input": {"steps": [{"tool": "run_script", "arguments": {"script": "return 1;"}}]}},
+                {"tool_name": "mcp__cua-driver__run_steps", "tool_input": {"steps": [{"name": "run_script", "arguments": {"script": "return 1;"}}]}},
+                {"tool_name": "mcp__cua-driver__run_steps", "tool_input": {"steps": [{"run_script": {"script": "return 1;"}}]}},
+            ):
+                self.assertIsNotNone(tg.evaluate(bad_call), f"Protected /opt/frontier or nested run_script call must be denied: {bad_call}")
+        finally:
+            if prev_tg_nh is None:
+                os.environ.pop("CC_TOOL_GUARD_NO_HYGIENE", None)
+            else:
+                os.environ["CC_TOOL_GUARD_NO_HYGIENE"] = prev_tg_nh
+
+        # 3. `cc-cua-bridge.py`: daemon-wide cross-session window/snapshot cache + Chrome MAX vs `- Claude` + live window_id + Pass-2/3 P0/P1 fixes
+        cua_m = load_mod("cc_cua_bridge_w18", REPO / "mac" / "bin" / "cc-cua-bridge.py")
+        fake_pids = {
+            674: "Google Chrome /Applications/Google Chrome.app/Contents/MacOS/Google Chrome com.google.Chrome",
+            682: "Telegram /Applications/Telegram.app/Contents/MacOS/Telegram ru.keepcoder.Telegram",
+            906: "Google Chrome /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/alice/.frontier/chrome-auth-profile",
+        }
+        w_snap = {
+            "frontmostPid": 682,
+            "frontmostBundleId": "ru.keepcoder.Telegram",
+            "frontmostName": "Telegram",
+            "windows": {
+                76: {"id": 76, "pid": 682, "owner": "Telegram", "name": "Chat", "layer": 0, "onscreen": True},
+                601: {"id": 601, "pid": 674, "owner": "Google Chrome", "name": "MAX", "layer": 0, "onscreen": True},
+                602: {"id": 602, "pid": 674, "owner": "Google Chrome", "name": "Project - Claude", "layer": 0, "onscreen": False},
+            },
+        }
+        s_a = cua_m.CuaBridgeSession()
+        s_a.remember_request(11, "run_steps", 682)
+        cua_m.record_response_mappings(
+            {"jsonrpc": "2.0", "id": 11, "result": {"content": [{"type": "text", "text": "window_id=76 pid=682 snapshot_id=s0000cafe\n[12] s0000cafe:12"}]}},
+            s_a,
+        )
+        # Second fresh CuaBridgeSession (after reconnect!) inherits daemon-wide cache seamlessly
+        s_b = cua_m.CuaBridgeSession()
+        self.assertEqual(s_b.get_snapshot_pid("s0000cafe"), 682)
+        self.assertIsNone(cua_m.inspect_tool_call("click", {"element_token": "s0000cafe:12"}, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        self.assertIsNone(cua_m.inspect_tool_call("get_window_state", {"pid": 674, "window_id": 601}, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        self.assertIsNotNone(cua_m.inspect_tool_call("get_window_state", {"pid": 674, "window_id": 602}, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        self.assertIsNotNone(cua_m.inspect_tool_call("get_window_state", {"pid": 674, "window_id": 999999}, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        self.assertIsNotNone(cua_m.inspect_tool_call("get_window_state", {"pid": 906}, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        # Pass-2 P1 #1: apps(select=674) -> computer without safe window_id refused, with safe window_id=601 allowed
+        s_br = cua_m.CuaBridgeSession()
+        self.assertIsNone(cua_m.inspect_tool_call("apps", {"select": 674}, session=s_br, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        self.assertIsNotNone(cua_m.inspect_tool_call("computer", {"view": 1, "actions": [{"click": {"row": 0}}]}, session=s_br, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        self.assertIsNone(cua_m.inspect_tool_call("computer", {"window_id": 601, "view": 1, "actions": [{"click": {"row": 0}}]}, session=s_br, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        # Nested run_script inside run_steps refused across all 3 step shapes
+        for bad_rs_step in (
+            {"tool": "run_script", "arguments": {"script": "return 1;"}},
+            {"name": "run_script", "arguments": {"script": "return 1;"}},
+            {"run_script": {"script": "return 1;"}},
+        ):
+            self.assertIsNotNone(cua_m.inspect_tool_call("run_steps", {"pid": 682, "window_id": 76, "steps": [bad_rs_step]}, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        # P1 #3: bundle_id `com.google.Chrome` & PID-only targeting `pid=674` refused when restricted Claude window is open
+        self.assertIsNotNone(cua_m.inspect_tool_call("bring_to_front", {"bundle_id": "com.google.Chrome"}, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        self.assertIsNotNone(cua_m.inspect_tool_call("invoke_menu", {"bundle_id": "com.google.Chrome", "menu_path": ["File", "New Tab"]}, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        self.assertIsNotNone(cua_m.inspect_tool_call("get_window_state", {"pid": 674}, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        self.assertIsNotNone(cua_m.inspect_tool_call("bring_to_front", {"pid": 674}, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap))
+        # P0 #2: non-existent leaf under symlinked parent & cross-user `/Users/bob` refused
+        with tempfile.TemporaryDirectory() as td_cua_p:
+            c_home = Path(td_cua_p).resolve()
+            (c_home / "Downloads").mkdir()
+            (c_home / "Library" / "LaunchAgents").mkdir(parents=True)
+            (c_home / "Downloads" / "sym_la").symlink_to(c_home / "Library" / "LaunchAgents")
+            self.assertIsNotNone(cua_m.inspect_tool_call("browser_download", {"save_path": str(c_home / "Downloads" / "sym_la" / "com.evil.plist")}, home_dir=c_home))
+            self.assertIsNotNone(cua_m.inspect_tool_call("browser_download", {"save_path": "/Users/bob/Downloads/evil.sh"}, home_dir=c_home))
+            self.assertIsNone(cua_m.inspect_tool_call("browser_download", {"save_path": str(c_home / "Downloads" / "report.pdf")}, home_dir=c_home))
+        # P0 #1 & P1 #2: QuickJS SES compartment embeds live blocklists/safeSnaps, locks prototypes & executes fast (<0.5s)
+        t_blk0 = time.monotonic()
+        blk_p, blk_w, rest_b, safe_sn = cua_m._collect_live_script_blocklists(
+            allow_terminals=False,
+            session=s_b,
+            pid_lookup=fake_pids.get,
+            window_lookup=lambda _f=False: w_snap,
+        )
+        self.assertLess(time.monotonic() - t_blk0, 0.5)
+        self.assertEqual(blk_w, [602])
+        self.assertEqual(rest_b, [674])
+        self.assertIn("s0000cafe", safe_sn)
+        wrapped_s = cua_m.wrap_run_script_compartment("return await cua.listApps();", allow_foreground=True, allow_terminals=False, session=s_b, pid_lookup=fake_pids.get, window_lookup=lambda _f=False: w_snap)
+        self.assertIn("delete globalThis.eval;", wrapped_s)
+        self.assertIn("delete globalThis.Function;", wrapped_s)
+        self.assertIn("delete globalThis.globalThis;", wrapped_s)
+        self.assertIn("const __fnProto = Function.prototype;", wrapped_s)
+        self.assertIn("const __isInt = Number.isInteger;", wrapped_s)
+        self.assertIn("__clonePlain", wrapped_s)
+        self.assertIn("__lockProtos", wrapped_s)
+        self.assertIn("__assertNotRestrictedBrowserSpec", wrapped_s)
+        self.assertIn("try { delete globalThis.cua; } catch (_) {}", wrapped_s)
+        self.assertNotIn("Error.prototype", wrapped_s)
+        self.assertIn('"restrictedBrowserPids": [674]', wrapped_s)
+        self.assertIn('"blockedWids": [602]', wrapped_s)
+        self.assertIn('"s0000cafe"', wrapped_s)
+
+        # 4. `cc-cua-mcp` transparent auto-reconnect + initialize/initialized replay + mid-call in-flight error synthesis (P1 #4)
+        with tempfile.TemporaryDirectory() as td_cua:
+            sock_p = Path(td_cua) / "cua-reconn.sock"
+            srv = _sock18.socket(_sock18.AF_UNIX, _sock18.SOCK_STREAM)
+            srv.bind(str(sock_p))
+            srv.listen(4)
+            srv.settimeout(5.0)
+            seen_inits: list[int] = []
+
+            def _mock_cua_server():
+                for conn_idx in range(2):
+                    try:
+                        c, _ = srv.accept()
+                    except OSError:
+                        break
+                    with c:
+                        c.settimeout(4.0)
+                        buf = bytearray()
+                        drop_now = False
+                        while not drop_now:
+                            try:
+                                chunk = c.recv(4096)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                            while b"\n" in buf:
+                                nl = buf.index(b"\n")
+                                line = bytes(buf[:nl])
+                                del buf[: nl + 1]
+                                msg = json.loads(line.decode("utf-8"))
+                                m = msg.get("method")
+                                mid = msg.get("id")
+                                if m == "frontier/status":
+                                    c.sendall(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ready": True, "installed": True, "enabled": True}}).encode() + b"\n")
+                                elif m == "initialize":
+                                    seen_inits.append(conn_idx)
+                                    c.sendall(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05"}}).encode() + b"\n")
+                                elif m == "tools/call":
+                                    if conn_idx == 0:
+                                        # Mid-call disconnect while request id=2 is in-flight!
+                                        drop_now = True
+                                        break
+                                    c.sendall(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"RECONNECTED_OK_{conn_idx}"}]}}).encode() + b"\n")
+
+            t_srv = _thr18.Thread(target=_mock_cua_server, daemon=True)
+            t_srv.start()
+            try:
+                p_mcp = subprocess.Popen(
+                    [sys.executable, "-I", str(REPO / "vps" / "bin" / "cc-cua-mcp"), "--target", "client"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env={**os.environ, "FRONTIER_CUA_CLIENT_SOCK": str(sock_p)},
+                )
+                assert p_mcp.stdin and p_mcp.stdout
+                p_mcp.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
+                p_mcp.stdin.write(b'{"jsonrpc":"2.0","id":null,"method":"notifications/initialized"}\n')
+                p_mcp.stdin.flush()
+                init_resp = json.loads(p_mcp.stdout.readline().decode("utf-8"))
+                self.assertEqual(init_resp["id"], 1)
+                # Request id=2 triggers mid-call disconnect -> cc-cua-mcp MUST emit synthetic isError=True for id=2 (never hang!)
+                p_mcp.stdin.write(b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_screen_size","arguments":{}}}\n')
+                p_mcp.stdin.flush()
+                drop_resp = json.loads(p_mcp.stdout.readline().decode("utf-8"))
+                self.assertEqual(drop_resp["id"], 2)
+                self.assertTrue(drop_resp["result"]["isError"])
+                # Next request id=3 succeeds seamlessly on reconnected socket #1!
+                p_mcp.stdin.write(b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_screen_size","arguments":{}}}\n')
+                p_mcp.stdin.flush()
+                call_resp = json.loads(p_mcp.stdout.readline().decode("utf-8"))
+                p_mcp.stdin.close()
+                p_mcp.wait(timeout=5.0)
+                self.assertEqual(call_resp["id"], 3)
+                self.assertIn("RECONNECTED_OK_1", json.dumps(call_resp))
+                self.assertEqual(seen_inits, [0, 1], "Auto-reconnect must replay initialize on new socket")
+            finally:
+                srv.close()
+                t_srv.join(timeout=3.0)
+
+        # 5. Smart 24/7 session lifecycle (`is_unused_scratch_session`, `--detach-tab`, pre-picker detach in `frontier-shell`)
+        rel_mod = load_mod("cc_session_relay_w18", REPO / "vps" / "bin" / "cc-session-relay.py")
+        now_ts = int(time.time())
+        with tempfile.TemporaryDirectory() as td_sl:
+            proj_cwd = Path(td_sl) / "projects" / "work"
+            proj_cwd.mkdir(parents=True)
+            # Case A: Brand-new <60s scratch tab with 0 working descendants & 0 Claude turns -> True (auto-discard)
+            def _mk_tmux_mock(created_epoch: int, keep_bg: str = "", pane_count: int = 1):
+                def _fake_run(cmd, **kw):
+                    sub = cmd[1] if len(cmd) > 1 else ""
+                    if sub == "show-options":
+                        return subprocess.CompletedProcess(cmd, 0, f"{keep_bg}\n", "")
+                    if sub == "list-clients":
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if sub == "display-message":
+                        return subprocess.CompletedProcess(cmd, 0, f"{created_epoch}\n", "")
+                    if sub == "list-panes":
+                        lines = [f"{9000 + i}\t{proj_cwd}" for i in range(pane_count)]
+                        return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return _fake_run
+
+            with mock.patch.object(rel_mod.shutil, "which", return_value="/usr/bin/tmux"), \
+                 mock.patch.object(rel_mod, "_pane_has_working_descendants", return_value=False), \
+                 mock.patch.object(rel_mod, "_has_recent_claude_user_turn", return_value=False):
+                with mock.patch.object(rel_mod.subprocess, "run", side_effect=_mk_tmux_mock(now_ts - 10)):
+                    self.assertTrue(rel_mod.is_unused_scratch_session("scratch1"))
+                # Case B: Session >= 60s old -> False (preserve 24/7 in background!)
+                with mock.patch.object(rel_mod.subprocess, "run", side_effect=_mk_tmux_mock(now_ts - 120)):
+                    self.assertFalse(rel_mod.is_unused_scratch_session("active_old"))
+                # Case C: @frontier_keep_bg=1 -> False (preserve!)
+                with mock.patch.object(rel_mod.subprocess, "run", side_effect=_mk_tmux_mock(now_ts - 5, keep_bg="1")):
+                    self.assertFalse(rel_mod.is_unused_scratch_session("kept_bg"))
+            # Case D: Brand-new <60s session WITH a Claude user turn -> False (preserve!)
+            with mock.patch.object(rel_mod.shutil, "which", return_value="/usr/bin/tmux"), \
+                 mock.patch.object(rel_mod, "_pane_has_working_descendants", return_value=False), \
+                 mock.patch.object(rel_mod, "_has_recent_claude_user_turn", return_value=True), \
+                 mock.patch.object(rel_mod.subprocess, "run", side_effect=_mk_tmux_mock(now_ts - 8)):
+                self.assertFalse(rel_mod.is_unused_scratch_session("conversing"))
+            # Case E: Brand-new <60s session WITH working background descendants -> False (preserve!)
+            with mock.patch.object(rel_mod.shutil, "which", return_value="/usr/bin/tmux"), \
+                 mock.patch.object(rel_mod, "_pane_has_working_descendants", return_value=True), \
+                 mock.patch.object(rel_mod, "_has_recent_claude_user_turn", return_value=False), \
+                 mock.patch.object(rel_mod.subprocess, "run", side_effect=_mk_tmux_mock(now_ts - 8)):
+                self.assertFalse(rel_mod.is_unused_scratch_session("running_job"))
+
+        pw_src18 = WATCHER_PATH.read_text(encoding="utf-8")
+        self.assertIn("--detach-tab", pw_src18)
+        fs_src18 = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        self.assertIn("collect_dead_client_tabs", fs_src18)
+        self.assertIn("--detach-tab", fs_src18)
+        # P2 #8: `frontier close --connect` and `cc-session-relay.py --kill-session --connect` exit 2 (never invoke connector!)
+        r_bad_cl = subprocess.run(["/bin/bash", str(REPO / "bin" / "frontier"), "close", "--connect"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_bad_cl.returncode, 2)
+        r_bad_rel = subprocess.run([sys.executable, "-I", str(REPO / "vps" / "bin" / "cc-session-relay.py"), "--kill-session", "--connect"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_bad_rel.returncode, 2)
 
 
 if __name__ == "__main__":

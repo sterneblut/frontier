@@ -230,6 +230,7 @@ chmod 755 /usr/local/bin /usr/local/lib 2>/dev/null || true
 install -m 755 "$REL_DIR/vps/bin/xdg-open" /usr/local/bin/xdg-open
 ln -sf /usr/local/bin/xdg-open /usr/local/bin/open
 ln -sf /usr/local/bin/xdg-open /usr/local/bin/to-mac
+[[ -f "$REL_DIR/vps/bin/from-mac" ]] && install -m 755 "$REL_DIR/vps/bin/from-mac" /usr/local/bin/from-mac
 if [[ -f "$REL_DIR/iac/configs/mosh_nodf.c" ]]; then
   if ! command -v gcc >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
@@ -335,6 +336,9 @@ if [[ -f "$REL_DIR/iac/configs/tmux.conf" ]]; then
     "$REL_DIR/iac/configs/tmux.conf" > "$STAGE_DIR/tmux.conf"
   /usr/bin/python3 -I "$SAFE_WRITE_BIN" "$STAGE_DIR/tmux.conf" /home/claude ".tmux.conf" 644 claude:claude --dir-uid-gid claude:claude
   sudo -u claude tmux set-environment -g BROWSER "/usr/local/bin/xdg-open" 2>/dev/null || true
+  sudo -u claude tmux set-option -g mouse off 2>/dev/null || true
+  sudo -u claude tmux unbind-key -T copy-mode-vi MouseDragEnd1Pane 2>/dev/null || true
+  sudo -u claude tmux unbind-key -T copy-mode MouseDragEnd1Pane 2>/dev/null || true
 fi
 sudo -u claude -H python3 -I - <<'WANTS_PY'
 import os

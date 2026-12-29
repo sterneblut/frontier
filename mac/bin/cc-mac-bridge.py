@@ -20,6 +20,7 @@ import asyncio
 import base64
 import concurrent.futures
 import errno
+import fnmatch
 import ipaddress
 import json
 import os
@@ -66,6 +67,36 @@ _LAST_CONFIRM_DENY_TS = -1e9
 
 PULL_REQ_LOCK = threading.Lock()
 _PULL_REQ_STATES: dict[str, dict] = {}
+
+FROM_MAC_REQ_LOCK = threading.Lock()
+_FROM_MAC_REQ_STATES: dict[str, dict] = {}
+
+SHARED_DIRS_LOCK = threading.Lock()
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+FORBIDDEN_SHARE_SEGMENTS = {
+    ".ssh", ".gnupg", ".aws", ".kube", ".claude", ".architect", ".frontier",
+    ".codex", "keychains", ".netrc", ".docker",
+}
+FORBIDDEN_SHARE_BUNDLE_EXTS = (
+    ".app", ".pkg", ".bundle", ".framework", ".dmg",
+    ".keychain", ".keychain-db", ".workflow", ".action",
+    ".scptd", ".prefpane", ".plugin", ".saver",
+)
+PROTECTED_HOME_TOP_DIRS = {
+    "Desktop", "Documents", "Downloads", "Movies", "Music",
+    "Pictures", "Public", "Library", "Applications",
+}
+SECRET_SHARE_PATTERNS = (
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx",
+    "*.keychain", "*.keychain-db", "id_rsa*", "id_ed25519*", "id_ecdsa*",
+    "*credentials*.json", ".netrc", ".npmrc", ".pypirc", "cookies", "cookies.sqlite*",
+)
+BLOCKED_SHARE_ROOTS = {
+    "/", "/Users", "/System", "/Library", "/Applications", "/etc", "/var",
+    "/private", "/private/etc", "/private/var", "/tmp", "/private/tmp",
+    "/home", "/root", "/proc", "/sys", "/dev", "/boot", "/Volumes",
+}
 
 # Strictly non-active document/media/text formats (no .html/.htm/.svg, no legacy macro .doc/.xls/.ppt)
 SAFE_OPEN_EXTS = {
@@ -212,10 +243,574 @@ def resolve_ide_cli(editor: str) -> str | None:
 
 
 def resolve_push_helper() -> Path:
+    override = (os.environ.get("CC_PUSH_DROP_HELPER") or "").strip()
+    if override:
+        return Path(override)
     tcc_safe = FRONTIER_DIR / "bin" / "cc-push-drop-file"
     if tcc_safe.is_file():
         return tcc_safe
     return HOME / ".local" / "bin" / "cc-push-drop-file"
+
+
+def resolve_pasteboard_helper() -> Path:
+    override = (os.environ.get("CC_PASTEBOARD_HELPER") or "").strip()
+    if override:
+        return Path(override)
+    tcc_safe = FRONTIER_DIR / "bin" / "cc-pasteboard"
+    if tcc_safe.is_file():
+        return tcc_safe
+    return HOME / ".local" / "bin" / "cc-pasteboard"
+
+
+def _shared_dirs_file() -> Path:
+    override = (os.environ.get("CC_BRIDGE_SHARED_DIRS_FILE") or "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".frontier" / "shared-mac-dirs.json"
+
+
+def _bridge_is_ru() -> bool:
+    lang_val = os.environ.get("FRONTIER_LANG")
+    if not lang_val:
+        target_env = Path.home() / ".frontier" / "target.env"
+        if target_env.is_file():
+            try:
+                for raw_line in target_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if raw_line.strip().startswith("FRONTIER_LANG="):
+                        lang_val = raw_line.split("=", 1)[1].strip().strip("'\"")
+                        break
+            except OSError:
+                pass
+    return (lang_val or os.environ.get("LANG") or "").lower().startswith("ru")
+
+
+def is_secret_share_filename(name: str) -> bool:
+    if not name or name.startswith("."):
+        return True
+    low = name.rstrip(". ").lower()
+    if not low:
+        return True
+    return any(fnmatch.fnmatch(low, pat) for pat in SECRET_SHARE_PATTERNS)
+
+
+def _has_forbidden_share_parts(parts: tuple[str, ...]) -> bool:
+    for seg in parts:
+        if not seg or seg.startswith("."):
+            return True
+        low = seg.rstrip(". ").lower()
+        if low in FORBIDDEN_SHARE_SEGMENTS or low == "tdata":
+            return True
+        if any(low.endswith(ext) for ext in FORBIDDEN_SHARE_BUNDLE_EXTS):
+            return True
+    return False
+
+
+def _is_safe_library_subpath(rel_parts: tuple[str, ...], *, for_dir: bool) -> bool:
+    if len(rel_parts) < 2 or rel_parts[0] != "Library":
+        return False
+    # 1) macOS iCloud Drive: ~/Library/Mobile Documents/<container>/<subpath...>
+    # 2) macOS FileProvider drives (Google Drive, Dropbox, OneDrive, Yandex.Disk): ~/Library/CloudStorage/<provider>/<subpath...>
+    if rel_parts[1] in ("Mobile Documents", "CloudStorage"):
+        if len(rel_parts) < 3:
+            return False
+        if for_dir and len(rel_parts) == 3:
+            return False
+        return True
+    # 3) Telegram Desktop chat exports (strictly `chatexport`, NEVER `tdata`)
+    if (
+        len(rel_parts) >= 4
+        and rel_parts[1] == "Application Support"
+        and rel_parts[2] == "Telegram Desktop"
+        and rel_parts[3] == "chatexport"
+    ):
+        return True
+    return False
+
+
+def _display_mac_path(p: Path) -> str:
+    home_res = Path.home().resolve()
+    try:
+        rel = p.relative_to(home_res)
+        return "~/" + str(rel)
+    except ValueError:
+        return str(p)
+
+
+def _lexical_share_anchor(raw_path: str) -> tuple[Path | None, Path | None, tuple[str, ...] | None]:
+    """Lexical containment check BEFORE touching disk (eliminates full-disk existence oracle)."""
+    if not isinstance(raw_path, str) or not raw_path or any(
+        ord(c) < 32 or ord(c) == 127 or unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
+        for c in raw_path
+    ):
+        return None, None, None
+    home_raw = Path.home()
+    home_res = home_raw.resolve()
+    exp = raw_path
+    if exp == "~":
+        return None, None, None
+    if exp.startswith("~/"):
+        exp = str(home_res) + exp[1:]
+    p = Path(exp)
+    if not p.is_absolute() or ".." in p.parts:
+        return None, None, None
+    s_norm = str(p).rstrip("/") or "/"
+    if s_norm in BLOCKED_SHARE_ROOTS or s_norm in (str(home_raw), str(home_res)):
+        return None, None, None
+
+    # Check $HOME/<allowed subpath> (allows custom top-level project dirs like ~/work,
+    # Desktop/Downloads/Documents children, and safe macOS Library user-data subtrees)
+    rel_home: Path | None = None
+    for cand_h in (home_raw, home_res):
+        try:
+            rel_home = p.relative_to(cand_h)
+            break
+        except ValueError:
+            continue
+    if rel_home is not None:
+        if not rel_home.parts:
+            return None, None, None
+        if rel_home.parts[0] == "Applications":
+            return None, None, None
+        if rel_home.parts[0] == "Library":
+            if not _is_safe_library_subpath(rel_home.parts, for_dir=False):
+                return None, None, None
+        elif len(rel_home.parts) == 1 and rel_home.parts[0] in PROTECTED_HOME_TOP_DIRS:
+            return None, None, None
+        if _has_forbidden_share_parts(rel_home.parts):
+            return None, None, None
+        return p, home_res, rel_home.parts
+
+    # Allow explicit external volumes: /Volumes/<VolumeName>/<subpath...>
+    if len(p.parts) >= 4 and p.parts[0] == "/" and p.parts[1] == "Volumes":
+        vol_sub = p.parts[3:]
+        if _has_forbidden_share_parts((p.parts[2],) + vol_sub):
+            return None, None, None
+        return p, Path("/Volumes") / p.parts[2], vol_sub
+
+    return None, None, None
+
+
+def validate_grantable_mac_dir(raw_path: str) -> Path | None:
+    """Validate a directory eligible for persistent `from-mac` folder grant."""
+    p, anchor, rel_parts = _lexical_share_anchor(raw_path)
+    if p is None or anchor is None or rel_parts is None:
+        return None
+    home_res = Path.home().resolve()
+    # Refuse bare top-level user directories (~/Desktop, ~/Downloads, etc.) as persistent grants,
+    # while allowing specific project subfolders (~/Desktop/materials, ~/work, Telegram chatexport, iCloud subfolders).
+    if anchor == home_res:
+        if rel_parts[0] == "Applications":
+            return None
+        if rel_parts[0] == "Library":
+            if not _is_safe_library_subpath(rel_parts, for_dir=True):
+                return None
+        elif len(rel_parts) == 1 and rel_parts[0] in PROTECTED_HOME_TOP_DIRS:
+            return None
+    try:
+        if not p.exists() or p.is_symlink() or not p.is_dir():
+            return None
+        if has_symlink_under(anchor, p):
+            return None
+        resolved = p.resolve(strict=True)
+        rel_res = resolved.relative_to(anchor)
+    except (OSError, ValueError):
+        return None
+    if not rel_res.parts or _has_forbidden_share_parts(rel_res.parts):
+        return None
+    if anchor == home_res:
+        if rel_res.parts[0] == "Applications":
+            return None
+        if rel_res.parts[0] == "Library":
+            if not _is_safe_library_subpath(rel_res.parts, for_dir=True):
+                return None
+        elif len(rel_res.parts) == 1 and rel_res.parts[0] in PROTECTED_HOME_TOP_DIRS:
+            return None
+    for sync_root in load_synced_project_roots():
+        if resolved == sync_root or sync_root in resolved.parents:
+            return None
+    return resolved
+
+
+def load_shared_mac_dirs() -> list[Path]:
+    sf = _shared_dirs_file()
+    if not sf.is_file() or sf.is_symlink():
+        return []
+    try:
+        fd = os.open(str(sf), os.O_RDONLY | O_NOFOLLOW)
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            data = json.loads(f.read())
+    except Exception:
+        return []
+    raw_dirs = data.get("dirs") if isinstance(data, dict) else None
+    if not isinstance(raw_dirs, list):
+        return []
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for item in raw_dirs:
+        raw_p = item.get("path") if isinstance(item, dict) else (item if isinstance(item, str) else "")
+        valid = validate_grantable_mac_dir(str(raw_p))
+        if valid is not None and valid not in seen:
+            seen.add(valid)
+            out.append(valid)
+    return out
+
+
+def _save_shared_mac_dirs(dirs: list[Path]) -> None:
+    sf = _shared_dirs_file()
+    sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    now_ts = int(time.time())
+    payload = {
+        "dirs": [
+            {"path": str(d), "display": _display_mac_path(d), "addedEpoch": now_ts}
+            for d in sorted(set(dirs), key=lambda x: str(x).lower())
+        ]
+    }
+    fd, tmp_name = tempfile.mkstemp(dir=str(sf.parent), prefix=".shared-mac-dirs.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp_name, sf)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def grant_shared_mac_dir(raw_path: str) -> Path | None:
+    valid = validate_grantable_mac_dir(raw_path)
+    if valid is None:
+        return None
+    with SHARED_DIRS_LOCK:
+        cur = load_shared_mac_dirs()
+        if valid not in cur:
+            cur.append(valid)
+            _save_shared_mac_dirs(cur)
+    return valid
+
+
+def revoke_shared_mac_dir(raw_path: str) -> bool:
+    exp = raw_path
+    if exp.startswith("~/"):
+        exp = str(Path.home().resolve()) + exp[1:]
+    target_norm = os.path.normpath(exp)
+    target_real = os.path.realpath(exp)
+    with SHARED_DIRS_LOCK:
+        cur = load_shared_mac_dirs()
+        kept = [d for d in cur if str(d) not in (target_norm, target_real)]
+        if len(kept) == len(cur):
+            return False
+        _save_shared_mac_dirs(kept)
+    return True
+
+
+def clear_shared_mac_dirs() -> int:
+    with SHARED_DIRS_LOCK:
+        cur = load_shared_mac_dirs()
+        _save_shared_mac_dirs([])
+        return len(cur)
+
+
+def validate_from_mac_candidate(
+    raw_path: str,
+    *,
+    require_dir: bool = False,
+) -> tuple[Path | None, Path | None, tuple[int, int, int, int] | None]:
+    """Validate a `from-mac` path (file or directory) with zero oracle outside allowed user folders.
+
+    Returns `(resolved_path, matched_grant_root_or_None, (st_dev, st_ino, st_size, st_mtime_ns))`.
+    """
+    if not isinstance(raw_path, str) or not raw_path.strip() or any(
+        ord(c) < 32 or ord(c) == 127 or unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
+        for c in raw_path
+    ):
+        return None, None, None
+    cleaned = raw_path.strip()
+    grants = load_shared_mac_dirs()
+
+    # Resolve relative `<granted_folder_name>[/subpath]` against active grants
+    if not cleaned.startswith("/") and not cleaned.startswith("~/"):
+        rel_cand = Path(cleaned)
+        if not rel_cand.parts or ".." in rel_cand.parts or any(pt.startswith(".") for pt in rel_cand.parts):
+            return None, None, None
+        first_seg = rel_cand.parts[0]
+        matched_base = next((g for g in grants if g.name == first_seg), None)
+        if matched_base is None:
+            return None, None, None
+        cleaned = str(matched_base.joinpath(*rel_cand.parts[1:]))
+
+    p, anchor, rel_parts = _lexical_share_anchor(cleaned)
+    if p is None or anchor is None or rel_parts is None:
+        return None, None, None
+    if is_secret_share_filename(rel_parts[-1]):
+        return None, None, None
+
+    try:
+        if not p.exists() or p.is_symlink() or has_symlink_under(anchor, p):
+            return None, None, None
+        resolved = p.resolve(strict=True)
+        rel_res = resolved.relative_to(anchor)
+    except (OSError, ValueError):
+        return None, None, None
+    if not rel_res.parts or _has_forbidden_share_parts(rel_res.parts):
+        return None, None, None
+    if is_secret_share_filename(resolved.name):
+        return None, None, None
+
+    if resolved.is_dir():
+        if validate_grantable_mac_dir(str(resolved)) is None:
+            return None, None, None
+    else:
+        if require_dir or not resolved.is_file():
+            return None, None, None
+        home_res = Path.home().resolve()
+        if anchor == home_res and len(rel_res.parts) < 2:
+            return None, None, None
+        if anchor == home_res and rel_res.parts[0] == "Library" and not _is_safe_library_subpath(rel_res.parts, for_dir=False):
+            return None, None, None
+        for sync_root in load_synced_project_roots():
+            if resolved == sync_root or sync_root in resolved.parents:
+                return None, None, None
+
+    matched_grant: Path | None = None
+    for g in grants:
+        if resolved == g or g in resolved.parents:
+            matched_grant = g
+            break
+
+    try:
+        st = os.lstat(resolved)
+    except OSError:
+        return None, None, None
+    return resolved, matched_grant, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def validate_from_mac_remote_dest(raw_dest: object) -> tuple[str | None, str | None]:
+    """Validate optional server destination path for `from-mac` (strictly inside `/home/claude/`)."""
+    if raw_dest is None:
+        return None, None
+    if not isinstance(raw_dest, str):
+        return None, "invalid destination path"
+    s = raw_dest.strip()
+    if not s:
+        return None, None
+    if s.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return None, "invalid destination path"
+    trailing_slash = s.endswith("/")
+    pp = PurePosixPath(s)
+    if not pp.is_absolute() or ".." in pp.parts:
+        return None, "destination traversal refused"
+    home_pp = PurePosixPath("/home/claude")
+    try:
+        rel = pp.relative_to(home_pp)
+    except ValueError:
+        return None, "destination must stay inside /home/claude"
+    if not rel.parts:
+        return "/home/claude/", None
+    top = rel.parts[0]
+    if top in (".claude", ".ssh", ".claude.json", ".architect"):
+        return None, "destination points to a protected server directory"
+    if top == ".frontier" and (len(rel.parts) < 2 or rel.parts[1] != "inbox"):
+        return None, "destination points to a protected server directory"
+    norm = str(pp)
+    if trailing_slash and not norm.endswith("/"):
+        norm += "/"
+    return norm, None
+
+
+def _prompt_user_from_mac_approval(
+    resolved: Path,
+    grant_candidate: Path | None,
+    *,
+    is_list: bool = False,
+) -> tuple[bool, bool]:
+    """Present native macOS/Linux confirmation dialog with Cancel as default button.
+
+    Returns `(approved, grant_folder)`.
+    """
+    is_ru = _bridge_is_ru()
+    rel_display = _display_mac_path(resolved)
+    if is_list:
+        prompt_msg = (
+            f"Сервер Claude Code запрашивает список файлов в папке {rel_display}."
+            if is_ru
+            else f"Claude Code on your server wants to list files in {rel_display}."
+        )
+    elif resolved.is_dir():
+        prompt_msg = (
+            f"Отправить папку {rel_display} на сервер Claude Code?"
+            if is_ru
+            else f"Share folder {rel_display} with Claude Code on your server?"
+        )
+    else:
+        try:
+            size_kb = max(1, (resolved.stat().st_size + 1023) // 1024)
+        except OSError:
+            size_kb = 1
+        size_str = f"{size_kb / 1024.0:.1f} МБ" if (size_kb >= 1024 and is_ru) else (
+            f"{size_kb / 1024.0:.1f} MB" if size_kb >= 1024 else (f"{size_kb} КБ" if is_ru else f"{size_kb} KB")
+        )
+        prompt_msg = (
+            f"Отправить файл {rel_display} ({size_str}) на сервер Claude Code?"
+            if is_ru
+            else f"Share {rel_display} ({size_str}) with Claude Code on your server?"
+        )
+
+    send_ui_socket_message({
+        "type": "notify",
+        "style": "info",
+        "title": "Frontier",
+        "message": prompt_msg[:220],
+    })
+
+    btn_cancel = "Отмена" if is_ru else "Cancel"
+    btn_once = ("Один раз" if is_ru else "Allow Once") if grant_candidate is not None else ("Отправить" if is_ru else "Share")
+    btn_grant = ""
+    if grant_candidate is not None:
+        gname = grant_candidate.name[:24]
+        btn_grant = f"Разрешить «{gname}»" if is_ru else f"Allow “{gname}”"
+
+    if sys.platform == "darwin":
+        if btn_grant:
+            script = (
+                "on run argv\n"
+                "tell application \"System Events\"\n"
+                "  activate\n"
+                "  set r to display dialog (item 1 of argv) with title \"Frontier\" "
+                "buttons {(item 2 of argv), (item 3 of argv), (item 4 of argv)} "
+                "default button (item 2 of argv) cancel button (item 2 of argv) giving up after 90\n"
+                "end tell\n"
+                "if gave up of r then return \"TIMEOUT\"\n"
+                "return button returned of r\n"
+                "end run"
+            )
+            argv = ["/usr/bin/osascript", "-e", script, "--", prompt_msg, btn_cancel, btn_once, btn_grant]
+        else:
+            script = (
+                "on run argv\n"
+                "tell application \"System Events\"\n"
+                "  activate\n"
+                "  set r to display dialog (item 1 of argv) with title \"Frontier\" "
+                "buttons {(item 2 of argv), (item 3 of argv)} "
+                "default button (item 2 of argv) cancel button (item 2 of argv) giving up after 90\n"
+                "end tell\n"
+                "if gave up of r then return \"TIMEOUT\"\n"
+                "return button returned of r\n"
+                "end run"
+            )
+            argv = ["/usr/bin/osascript", "-e", script, "--", prompt_msg, btn_cancel, btn_once]
+        try:
+            dlg = subprocess.run(argv, capture_output=True, text=True, timeout=95)
+            out_btn = dlg.stdout.strip()
+            if dlg.returncode == 0 and out_btn == btn_once:
+                return True, False
+            if dlg.returncode == 0 and btn_grant and out_btn == btn_grant:
+                return True, True
+        except Exception:
+            pass
+        return False, False
+
+    if shutil.which("zenity"):
+        try:
+            dlg = subprocess.run(
+                [
+                    "zenity", "--question", "--no-markup", "--default-cancel",
+                    "--title=Frontier", f"--text={prompt_msg}", "--timeout=90",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=95,
+            )
+            return (dlg.returncode == 0), False
+        except Exception:
+            pass
+    return False, False
+
+
+def _coalesce_from_mac_request(req_id: str, req_key: tuple, dry_run: bool, fn) -> dict:
+    """Idempotent request coalescing across VPN NAT drops (mirrors `PULL_REQ_LOCK`)."""
+    if not req_id or dry_run:
+        return fn()
+    now_m = time.monotonic()
+    entry: dict | None = None
+    with FROM_MAC_REQ_LOCK:
+        stale = [
+            k for k, v in _FROM_MAC_REQ_STATES.items()
+            if v.get("done_ts") is not None and (now_m - float(v["done_ts"])) > 300.0
+        ]
+        for k in stale:
+            _FROM_MAC_REQ_STATES.pop(k, None)
+        if len(_FROM_MAC_REQ_STATES) > 128:
+            done_items = sorted(
+                ((float(v["done_ts"]), k) for k, v in _FROM_MAC_REQ_STATES.items() if v.get("done_ts") is not None)
+            )
+            for _, k in done_items[: max(0, len(_FROM_MAC_REQ_STATES) - 96)]:
+                _FROM_MAC_REQ_STATES.pop(k, None)
+        existing = _FROM_MAC_REQ_STATES.get(req_id)
+        if existing is not None:
+            if existing.get("key") != req_key:
+                return {"ok": False, "error": "conflicting req_id"}
+            if existing.get("done_ts") is not None:
+                cached = existing.get("result")
+                return dict(cached) if isinstance(cached, dict) else {"ok": False, "error": "in-flight request failed"}
+            existing["waiter_gen"] += 1
+            my_gen = existing["waiter_gen"]
+            cond = existing["cond"]
+            cond.notify_all()
+            dl = time.monotonic() + 295.0
+            while existing.get("done_ts") is None:
+                if existing["waiter_gen"] != my_gen:
+                    return {"ok": False, "error": "superseded by reconnect"}
+                rem = dl - time.monotonic()
+                if rem <= 0:
+                    return {"ok": False, "error": "timed out waiting for in-flight transfer"}
+                cond.wait(timeout=rem)
+            cached = existing.get("result")
+            return dict(cached) if isinstance(cached, dict) else {"ok": False, "error": "in-flight transfer failed"}
+        entry = {
+            "key": req_key,
+            "cond": threading.Condition(FROM_MAC_REQ_LOCK),
+            "waiter_gen": 0,
+            "result": None,
+            "done_ts": None,
+        }
+        _FROM_MAC_REQ_STATES[req_id] = entry
+
+    final_res: dict = {"ok": False, "error": "internal from-mac error"}
+    try:
+        final_res = fn()
+        return final_res
+    finally:
+        with FROM_MAC_REQ_LOCK:
+            entry["result"] = final_res
+            entry["done_ts"] = time.monotonic()
+            entry["cond"].notify_all()
+
+
+def _run_push_strict(resolved: Path, dest: str | None) -> tuple[str | None, str | None]:
+    pusher = resolve_push_helper()
+    if not pusher.is_file():
+        return None, "cc-push-drop-file helper missing"
+    cmd = [str(pusher), "--strict-share"]
+    if dest:
+        cmd.extend(["--dest", dest])
+    cmd.extend(["--", str(resolved)])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=280)
+    except subprocess.TimeoutExpired:
+        return None, "upload timed out — for multi-GB folders run 'frontier open --import' on your Mac"
+    if r.returncode != 0 or not r.stdout.strip():
+        err_l = (r.stderr or r.stdout or f"upload exited {r.returncode}").strip().splitlines()
+        return None, (err_l[-1] if err_l else "failed to upload to server")[:200]
+    raw_out = r.stdout.strip()
+    try:
+        parts = shlex.split(raw_out)
+        rpath = parts[0] if parts else raw_out
+    except ValueError:
+        rpath = raw_out.strip("\"'")
+    return rpath, None
 
 
 def load_synced_project_roots() -> list[Path]:
@@ -1666,6 +2261,248 @@ def handle_payload(req: dict, *, local_only: bool = False) -> dict:
             return {"ok": False, "error": "list_qr_proxies is restricted to local client control"}
         return {"ok": True, "ports": QR_PROXY_MANAGER.list_ports()}
 
+    if action == "list_shared_dirs":
+        if not local_only:
+            return {"ok": False, "error": "list_shared_dirs is restricted to local client control"}
+        dirs = load_shared_mac_dirs()
+        return {
+            "ok": True,
+            "dirs": [{"path": str(d), "name": d.name, "display": _display_mac_path(d)} for d in dirs],
+        }
+
+    if action == "grant_shared_dir":
+        if not local_only:
+            return {"ok": False, "error": "grant_shared_dir is restricted to local client control"}
+        raw_p = str(req.get("path") or "")
+        granted = grant_shared_mac_dir(raw_p)
+        if granted is None:
+            return {"ok": False, "error": "directory is not eligible for server access"}
+        return {"ok": True, "path": str(granted), "display": _display_mac_path(granted)}
+
+    if action == "revoke_shared_dir":
+        if not local_only:
+            return {"ok": False, "error": "revoke_shared_dir is restricted to local client control"}
+        raw_p = str(req.get("path") or "")
+        removed = revoke_shared_mac_dir(raw_p)
+        return {"ok": True, "removed": removed}
+
+    if action == "clear_shared_dirs":
+        if not local_only:
+            return {"ok": False, "error": "clear_shared_dirs is restricted to local client control"}
+        count = clear_shared_mac_dirs()
+        return {"ok": True, "cleared": count}
+
+    if action == "list_from_mac":
+        raw_path = str(req.get("path") or "").strip()
+        if not raw_path:
+            dirs = load_shared_mac_dirs()
+            return {
+                "ok": True,
+                "route": "from-mac-grants",
+                "mode": "grants",
+                "grants": [{"name": d.name, "display": _display_mac_path(d)} for d in dirs],
+            }
+        resolved, matched_grant, _ = validate_from_mac_candidate(raw_path, require_dir=True)
+        if resolved is None:
+            return {"ok": False, "error": "path is not accessible"}
+        if dry_run:
+            return {
+                "ok": True,
+                "route": "from-mac-list-granted" if matched_grant else "from-mac-list-confirm",
+                "display": _display_mac_path(resolved),
+                "granted": matched_grant is not None,
+            }
+        raw_req_id = str(req.get("req_id") or "").strip()
+        req_id = raw_req_id if re.fullmatch(r"[0-9a-f]{16,64}", raw_req_id) else ""
+
+        def _exec_list() -> dict:
+            global _LAST_CONFIRM_DENY_TS
+            folder_granted_now = False
+            if matched_grant is None:
+                if time.monotonic() - _LAST_CONFIRM_DENY_TS < CONFIRM_COOLDOWN_SEC:
+                    return {"ok": False, "error": "path is not accessible"}
+                if not CONFIRM_PUSH_LOCK.acquire(blocking=False):
+                    return {"ok": False, "error": "another share request is already waiting for approval"}
+                try:
+                    approved, grant_folder = _prompt_user_from_mac_approval(resolved, resolved, is_list=True)
+                    if not approved:
+                        _LAST_CONFIRM_DENY_TS = time.monotonic()
+                        return {"ok": False, "error": "folder access declined or timed out"}
+                    if grant_folder:
+                        folder_granted_now = grant_shared_mac_dir(str(resolved)) is not None
+                finally:
+                    CONFIRM_PUSH_LOCK.release()
+            # Re-verify directory post-approval
+            resolved_now, _, _ = validate_from_mac_candidate(str(resolved), require_dir=True)
+            if resolved_now != resolved:
+                return {"ok": False, "error": "directory changed during confirmation"}
+            entries: list[dict] = []
+            try:
+                with os.scandir(resolved_now) as it:
+                    for ent in it:
+                        nm = ent.name
+                        if is_secret_share_filename(nm) or _has_forbidden_share_parts((nm,)):
+                            continue
+                        try:
+                            if ent.is_symlink():
+                                continue
+                            st = ent.stat(follow_symlinks=False)
+                            if ent.is_dir(follow_symlinks=False):
+                                entries.append({"name": nm, "type": "dir", "size": 0, "mtime": int(st.st_mtime)})
+                            elif ent.is_file(follow_symlinks=False):
+                                entries.append({"name": nm, "type": "file", "size": int(st.st_size), "mtime": int(st.st_mtime)})
+                        except OSError:
+                            continue
+            except OSError:
+                return {"ok": False, "error": "could not list directory"}
+            entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, str(e["name"]).lower()))
+            return {
+                "ok": True,
+                "route": "from-mac-list",
+                "mode": "entries",
+                "display": _display_mac_path(resolved_now),
+                "granted": (matched_grant is not None) or folder_granted_now,
+                "entries": entries[:500],
+                "truncated": len(entries) > 500,
+            }
+
+        return _coalesce_from_mac_request(req_id, ("list", str(resolved)), dry_run, _exec_list)
+
+    if action == "request_from_mac":
+        raw_path = str(req.get("path") or "").strip()
+        dest, dest_err = validate_from_mac_remote_dest(req.get("dest"))
+        if dest_err:
+            return {"ok": False, "error": dest_err}
+        resolved, matched_grant, snap = validate_from_mac_candidate(raw_path, require_dir=False)
+        if resolved is None or snap is None:
+            return {"ok": False, "error": "path is not accessible"}
+        if dry_run:
+            return {
+                "ok": True,
+                "route": "from-mac-granted" if matched_grant else "from-mac-confirm",
+                "local_path": str(resolved),
+                "is_dir": resolved.is_dir(),
+                "granted": matched_grant is not None,
+                "dest": dest or "",
+            }
+        raw_req_id = str(req.get("req_id") or "").strip()
+        req_id = raw_req_id if re.fullmatch(r"[0-9a-f]{16,64}", raw_req_id) else ""
+
+        def _exec_req() -> dict:
+            global _LAST_CONFIRM_DENY_TS
+            folder_granted_now = False
+            if matched_grant is None:
+                if time.monotonic() - _LAST_CONFIRM_DENY_TS < CONFIRM_COOLDOWN_SEC:
+                    return {"ok": False, "error": "path is not accessible"}
+                if not CONFIRM_PUSH_LOCK.acquire(blocking=False):
+                    return {"ok": False, "error": "another share request is already waiting for approval"}
+                try:
+                    grant_cand = resolved if resolved.is_dir() else validate_grantable_mac_dir(str(resolved.parent))
+                    approved, grant_folder = _prompt_user_from_mac_approval(resolved, grant_cand, is_list=False)
+                    if not approved:
+                        _LAST_CONFIRM_DENY_TS = time.monotonic()
+                        return {"ok": False, "error": "file share declined or timed out"}
+                    # Post-dialog TOCTOU re-validation
+                    resolved_after, _, snap_after = validate_from_mac_candidate(str(resolved), require_dir=resolved.is_dir())
+                    if resolved_after != resolved or snap_after is None:
+                        return {"ok": False, "error": "path changed during confirmation"}
+                    if resolved.is_file() and snap_after != snap:
+                        return {"ok": False, "error": "file changed during confirmation"}
+                    if resolved.is_dir() and snap_after[:2] != snap[:2]:
+                        return {"ok": False, "error": "directory changed during confirmation"}
+                    if grant_folder and grant_cand is not None:
+                        folder_granted_now = grant_shared_mac_dir(str(grant_cand)) is not None
+                finally:
+                    CONFIRM_PUSH_LOCK.release()
+            else:
+                resolved_after, _, _ = validate_from_mac_candidate(str(resolved), require_dir=resolved.is_dir())
+                if resolved_after != resolved:
+                    return {"ok": False, "error": "path is not accessible"}
+
+            remote_path, push_err = _run_push_strict(resolved, dest)
+            if push_err or not remote_path:
+                return {"ok": False, "error": push_err or "failed to upload to server"}
+            return {
+                "ok": True,
+                "route": "from-mac-granted" if matched_grant else "from-mac-confirmed",
+                "remote_path": remote_path,
+                "is_dir": resolved.is_dir(),
+                "folder_granted": folder_granted_now,
+            }
+
+        return _coalesce_from_mac_request(req_id, ("req", str(resolved), dest or ""), dry_run, _exec_req)
+
+    if action == "pick_from_mac":
+        dest, dest_err = validate_from_mac_remote_dest(req.get("dest"))
+        if dest_err:
+            return {"ok": False, "error": dest_err}
+        raw_prompt = str(req.get("prompt") or "")
+        clean_prompt = re.sub(r"[\r\n\t]+", " ", raw_prompt)
+        clean_prompt = "".join(ch for ch in clean_prompt if unicodedata.category(ch) not in ("Cc", "Cf")).strip()[:160]
+        if dry_run:
+            return {"ok": True, "route": "from-mac-pick", "dest": dest or "", "prompt": clean_prompt}
+        raw_req_id = str(req.get("req_id") or "").strip()
+        req_id = raw_req_id if re.fullmatch(r"[0-9a-f]{16,64}", raw_req_id) else ""
+
+        def _exec_pick() -> dict:
+            if not CONFIRM_PUSH_LOCK.acquire(blocking=False):
+                return {"ok": False, "error": "another share request is already waiting for approval"}
+            picked_paths: list[str] = []
+            try:
+                if sys.platform == "darwin":
+                    pb_bin = resolve_pasteboard_helper()
+                    if not pb_bin.is_file():
+                        return {"ok": False, "error": "cc-pasteboard helper missing"}
+                    cmd = [str(pb_bin), "--mode", "pick-paths"]
+                    if clean_prompt:
+                        cmd.extend(["--prompt", clean_prompt])
+                    try:
+                        r = subprocess.run(cmd, capture_output=True, text=True, timeout=125)
+                    except subprocess.TimeoutExpired:
+                        return {"ok": False, "error": "file picker timed out"}
+                    try:
+                        res = json.loads((r.stdout or "").strip() or "{}")
+                    except Exception:
+                        res = {}
+                    if r.returncode != 0 or not res.get("ok"):
+                        return {"ok": False, "error": "file picker cancelled"}
+                    raw_list = res.get("paths")
+                    if isinstance(raw_list, list):
+                        picked_paths = [str(x) for x in raw_list[:20] if isinstance(x, str)]
+                elif shutil.which("zenity"):
+                    zcmd = ["zenity", "--file-selection", "--multiple", "--separator=\n", "--title=Frontier"]
+                    try:
+                        r = subprocess.run(zcmd, capture_output=True, text=True, timeout=125)
+                    except subprocess.TimeoutExpired:
+                        return {"ok": False, "error": "file picker timed out"}
+                    if r.returncode != 0 or not r.stdout.strip():
+                        return {"ok": False, "error": "file picker cancelled"}
+                    picked_paths = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()][:20]
+                else:
+                    return {"ok": False, "error": "no graphical file picker available on client"}
+            finally:
+                CONFIRM_PUSH_LOCK.release()
+
+            if not picked_paths:
+                return {"ok": False, "error": "no eligible files or folders selected"}
+            eff_dest = dest
+            if eff_dest and len(picked_paths) > 1 and not eff_dest.endswith("/"):
+                eff_dest += "/"
+            uploaded: list[str] = []
+            for p_raw in picked_paths:
+                resolved, _, _ = validate_from_mac_candidate(p_raw, require_dir=False)
+                if resolved is None:
+                    continue
+                rpath, perr = _run_push_strict(resolved, eff_dest)
+                if perr or not rpath:
+                    return {"ok": False, "error": perr or "failed to upload selected path"}
+                uploaded.append(rpath)
+            if not uploaded:
+                return {"ok": False, "error": "selected paths are not eligible for sharing"}
+            return {"ok": True, "route": "from-mac-picked", "remote_paths": uploaded}
+
+        return _coalesce_from_mac_request(req_id, ("pick", dest or "", clean_prompt), dry_run, _exec_pick)
+
     return {"ok": False, "error": f"unsupported action: {action}"}
 
 
@@ -2783,5 +3620,63 @@ def serve() -> None:
                 pool.submit(handle_connection, conn, local_only=bool(key.data))
 
 
+def _run_share_cli(argv: list[str]) -> int:
+    sub = argv[0] if argv else "list"
+    rest = argv[1:]
+    ru = _bridge_is_ru()
+    if sub in ("list", "status"):
+        as_json = "--json" in rest
+        dirs = load_shared_mac_dirs()
+        if as_json:
+            print(json.dumps([{"path": str(d), "name": d.name, "display": _display_mac_path(d)} for d in dirs], ensure_ascii=False, indent=2))
+            return 0
+        if not dirs:
+            print(
+                "Нет папок Mac с постоянным доступом для сервера (добавить: frontier share add <папка>)."
+                if ru
+                else "No Mac folders pre-shared with the server (add one: frontier share add <dir>)."
+            )
+            return 0
+        for d in dirs:
+            print(f"{_display_mac_path(d)}\t{d}")
+        return 0
+    if sub == "add":
+        if not rest:
+            sys.stderr.write("Usage: frontier share add <local_dir>\n")
+            return 2
+        granted = grant_shared_mac_dir(rest[0])
+        if granted is None:
+            sys.stderr.write(
+                "Эту папку нельзя открыть для сервера (выберите конкретную рабочую папку проекта, не системную и не скрытую).\n"
+                if ru
+                else "Refusing directory (choose a specific non-hidden project/materials folder, not a system or top-level home directory).\n"
+            )
+            return 2
+        print(
+            f"Серверу разрешён доступ (только чтение через from-mac): {_display_mac_path(granted)}"
+            if ru
+            else f"Server granted read-only from-mac access: {_display_mac_path(granted)}"
+        )
+        return 0
+    if sub in ("remove", "revoke", "rm"):
+        if not rest:
+            sys.stderr.write("Usage: frontier share remove <local_dir>\n")
+            return 2
+        removed = revoke_shared_mac_dir(rest[0])
+        if not removed:
+            sys.stderr.write("Папка не найдена в списке разрешённых.\n" if ru else "Folder not found in shared list.\n")
+            return 1
+        print("Доступ закрыт." if ru else "Folder access revoked.")
+        return 0
+    if sub == "clear":
+        cnt = clear_shared_mac_dirs()
+        print(f"Закрыт доступ к папкам: {cnt}" if ru else f"Revoked folder grants: {cnt}")
+        return 0
+    sys.stderr.write("Usage: frontier share [list [--json]|add <local_dir>|remove <local_dir>|clear]\n")
+    return 2
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--share-cli":
+        raise SystemExit(_run_share_cli(sys.argv[2:]))
     serve()

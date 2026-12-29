@@ -131,6 +131,9 @@ _frontier() {
     'preview:Open a server dev port on your phone via QR'
     'push:Upload a file or folder to the server'
     'pull:Download any file or folder from the server'
+    'share:Grant or revoke read-only Mac folder access for server from-mac'
+    'upload:Manage background resumable folder uploads'
+    'close:Close a named server session cleanly'
     'ssh-key:Copy the server GitHub SSH key'
     'reconnect:Reconnect tunnel and client bridge'
     'cua:Manage Computer Use bridge (local desktop + VPS :99)'
@@ -153,6 +156,8 @@ _frontier() {
       cua) _values 'cua' status on off ;;
       wrap) _values 'wrap' status on off ;;
       completion) _values 'shell' zsh bash ;;
+      upload) _values 'upload' status list start watch cancel ;;
+      share) _values 'share' list add remove clear ;;
       push) _files ;;
     esac
   fi
@@ -167,7 +172,7 @@ _frontier_completions() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   if [[ "$COMP_CWORD" -eq 1 ]]; then
-    words="connect up on off open shell status hygiene login logout switch browser preview push pull ssh-key reconnect cua wrap upgrade-claude update deploy rollback backup migrate doctor completion uninstall help"
+    words="connect up on off open shell status hygiene login logout switch browser preview push pull share upload close ssh-key reconnect cua wrap upgrade-claude update deploy rollback backup migrate doctor completion uninstall help"
     # shellcheck disable=SC2207
     COMPREPLY=($(compgen -W "$words" -- "$cur"))
   else
@@ -175,6 +180,8 @@ _frontier_completions() {
       cua) COMPREPLY=($(compgen -W "status on off" -- "$cur")) ;;
       wrap) COMPREPLY=($(compgen -W "status on off" -- "$cur")) ;;
       completion) COMPREPLY=($(compgen -W "zsh bash" -- "$cur")) ;;
+      upload) COMPREPLY=($(compgen -W "status list start watch cancel" -- "$cur")) ;;
+      share) COMPREPLY=($(compgen -W "list add remove clear" -- "$cur")) ;;
     esac
   fi
 }
@@ -809,6 +816,56 @@ PY_SLUG
       /usr/bin/open -R "$PULL_TARGET" 2>/dev/null || true
     fi
     ;;
+  share|allow)
+    exec python3 -I "$(helper_bin cc-mac-bridge.py)" --share-cli "$@"
+    ;;
+  close|kill-session)
+    CLOSE_SESS="${1:-}"
+    if [[ -z "$CLOSE_SESS" || "$CLOSE_SESS" == "-h" || "$CLOSE_SESS" == "--help" ]]; then
+      echo "Usage: frontier close <session_name>" >&2
+      [[ -n "$CLOSE_SESS" ]] && exit 0 || exit 2
+    fi
+    [[ "$CLOSE_SESS" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo "Invalid session name: $CLOSE_SESS" >&2; exit 2; }
+    ssh -n -o BatchMode=yes -o ConnectTimeout=8 "${CC_SSH_ALIAS:-frontier-vps}" \
+      "if [ -x /usr/local/bin/cc-session-relay ]; then /usr/local/bin/cc-session-relay --kill-session '${CLOSE_SESS}'; else tmux kill-session -t '=${CLOSE_SESS}'; fi"
+    echo "$(t "Сессия «${CLOSE_SESS}» завершена (история диалога сохранена для /resume)." "Closed session '${CLOSE_SESS}' (transcript saved for /resume).")"
+    ;;
+  upload|transfers)
+    UP_HELPER="$(helper_bin cc-folder-upload.py)"
+    sub_up="${1:-status}"
+    shift || true
+    case "$sub_up" in
+      status|list)
+        if [[ "${1:-}" == "--json" ]]; then
+          exec python3 -I "$UP_HELPER" --list --json
+        fi
+        exec python3 -I "$UP_HELPER" --list
+        ;;
+      start)
+        UP_SRC="${1:-}"
+        [[ -n "$UP_SRC" ]] || { echo "Usage: frontier upload start <local_dir>" >&2; exit 2; }
+        exec python3 -I "$UP_HELPER" --start "$UP_SRC"
+        ;;
+      watch)
+        UP_SLUG="${1:-}"
+        [[ -n "$UP_SLUG" ]] || { echo "Usage: frontier upload watch <slug>" >&2; exit 2; }
+        exec python3 -I "$UP_HELPER" --watch "$UP_SLUG"
+        ;;
+      cancel|stop)
+        UP_SLUG="${1:-}"
+        [[ -n "$UP_SLUG" ]] || { echo "Usage: frontier upload cancel <slug>" >&2; exit 2; }
+        exec python3 -I "$UP_HELPER" --cancel "$UP_SLUG"
+        ;;
+      -h|--help|help)
+        echo "Usage: frontier upload [status|list [--json]|start <local_dir>|watch <slug>|cancel <slug>]"
+        exit 0
+        ;;
+      *)
+        echo "Usage: frontier upload [status|list [--json]|start <local_dir>|watch <slug>|cancel <slug>]" >&2
+        exit 2
+        ;;
+    esac
+    ;;
   ssh-key)
     PUB_KEY=$(ssh -o BatchMode=yes -o ConnectTimeout=8 frontier-vps 'cat /home/claude/.ssh/id_ed25519_github.pub')
     copy_to_clipboard "${PUB_KEY}"$'\n'
@@ -969,10 +1026,17 @@ REMOTE_CLAUDE_UPGRADE
       fi
       rm -f "$HOME/.local/share/applications/frontier.desktop" "$HOME/.local/bin/cc-vps-link"
     fi
+    if [[ -d "$HOME/.frontier/transfers" && -r "$HOME/.frontier/bin/cc-folder-upload.py" ]]; then
+      for _tf in "$HOME/.frontier/transfers"/*.json; do
+        [[ -f "$_tf" && ! -L "$_tf" ]] || continue
+        _tslug="$(basename -- "$_tf" .json)"
+        [[ "$_tslug" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] && python3 -I "$HOME/.frontier/bin/cc-folder-upload.py" --cancel "$_tslug" >/dev/null 2>&1 || true
+      done
+    fi
     rm -f "$HOME/.config/fish/conf.d/frontier.fish"
     rm -rf "$HOME/.frontier/app" "$HOME/.frontier/bin" "$HOME/.frontier/configs" "$HOME/.frontier/docs" \
       "$HOME/.frontier/completions" "$HOME/.frontier/shell" "$HOME/.frontier/remote-open-cache" \
-      "$HOME/.frontier/entry-cache" "$HOME/.frontier/runtime-status.json" "$HOME/.frontier/cm-"* "$HOME/.frontier/mirrored-ports.json" \
+      "$HOME/.frontier/entry-cache" "$HOME/.frontier/transfers" "$HOME/.frontier/shared-mac-dirs.json" "$HOME/.frontier/runtime-status.json" "$HOME/.frontier/cm-"* "$HOME/.frontier/mirrored-ports.json" \
       "$HOME/.frontier"/*.log "$HOME/.frontier"/*.sock "$HOME/.frontier"/*.lock
     for rc_file in "$HOME/.zshrc" "$HOME/.bashrc"; do
       if [[ -f "$rc_file" ]] && grep -Fq "# >>> frontier >>>" "$rc_file" 2>/dev/null; then
@@ -1093,7 +1157,7 @@ PY
         *frontier*|*mac/bin/cc) rm -f "$HOME/.local/bin/cc" ;;
       esac
     fi
-    for f in frontier frontier-shell cc-ssh-dial.py cc-auth-browser cc-dictate cc-mlx-whisperd.py cc-smart-paste cc-pty-wrap.py cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-mac-quarantine.sh cc-mac-quarantine cc-port-watcher.py; do
+    for f in frontier frontier-shell cc-ssh-dial.py cc-folder-upload.py cc-auth-browser cc-dictate cc-mlx-whisperd.py cc-smart-paste cc-pty-wrap.py cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-mac-quarantine.sh cc-mac-quarantine cc-port-watcher.py; do
       rm -f "$HOME/.local/bin/$f"
     done
     echo "$(t "Клиент Frontier удалён. Проекты и бэкапы не тронуты." "Frontier client removed. Projects and backups were left untouched.")"
@@ -1121,6 +1185,11 @@ $(t "Команды:" "Commands:")
   frontier hygiene                    $(t "Проверить сеть, DNS и настройки сервера" "Check server network, DNS and configuration")
   frontier push [--dest <dir>] <path> $(t "Отправить файл или папку на сервер" "Upload a file or folder to the server")
   frontier pull [-R] <remote> [dest]  $(t "Скачать любой файл или папку с сервера" "Download any file or folder from the server")
+  frontier share [list|add|remove|clear]
+      $(t "Выдать/отозвать доступ сервера к папке Mac (только чтение для from-mac)" "Grant or revoke read-only Mac folder access for server from-mac")
+  frontier upload [status|start|watch|cancel]
+      $(t "Фоновые докачиваемые загрузки папок на сервер" "Background resumable folder uploads to the server")
+  frontier close <session>            $(t "Завершить сессию на сервере (переписка сохранена для /resume)" "Close a server session cleanly (transcript stays for /resume)")
   frontier preview <port>             $(t "Открыть порт сервера на телефоне по Wi-Fi (QR-код)" "Open a server dev port on your phone over Wi-Fi (QR)")
   frontier cua [status|on|off]        $(t "Computer Use (фоновый мост на компьютер + сервер :99)" "Computer Use (background client bridge + VPS :99)")
   frontier ssh-key                    $(t "Показать и скопировать GitHub SSH-ключ сервера" "Print and copy the server GitHub SSH key")

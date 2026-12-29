@@ -3,6 +3,7 @@
 // Security: NEVER auto-uploads plain-text paths (prevents VPS pbcopy -> Mac Cmd+V exfiltration),
 // and strictly blocks sensitive OS folders, dotfiles, keychains, and application bundles.
 import AppKit
+import CoreGraphics
 import Foundation
 
 func runTool(_ path: String, args: [String], timeoutSec: Double = 25.0) -> (Int32, String) {
@@ -70,6 +71,28 @@ func extractFileURLs(_ pb: NSPasteboard) -> [String] {
     return objs.filter { $0.isFileURL }.map { $0.path }
 }
 
+func isSafeLibrarySubpath(_ relParts: [String], isDir: Bool) -> Bool {
+    guard relParts.count >= 2, relParts[0] == "Library" else { return false }
+    // 1) macOS iCloud Drive: ~/Library/Mobile Documents/<container>/<subpath...>
+    if relParts[1] == "Mobile Documents" {
+        if relParts.count < 3 { return false }
+        if isDir && relParts.count == 3 { return false }
+        return true
+    }
+    // 2) macOS FileProvider cloud drives (Dropbox, Google Drive, OneDrive, Yandex.Disk):
+    //    ~/Library/CloudStorage/<provider>/<subpath...>
+    if relParts[1] == "CloudStorage" {
+        if relParts.count < 3 { return false }
+        if isDir && relParts.count == 3 { return false }
+        return true
+    }
+    // 3) Telegram Desktop chat exports (strictly `chatexport`, NEVER `tdata` or other app data)
+    if relParts.count >= 4 && relParts[1] == "Application Support" && relParts[2] == "Telegram Desktop" && relParts[3] == "chatexport" {
+        return true
+    }
+    return false
+}
+
 func isAllowedClipboardPath(_ rawPath: String) -> Bool {
     guard !rawPath.isEmpty else { return false }
     let fm = FileManager.default
@@ -100,8 +123,8 @@ func isAllowedClipboardPath(_ rawPath: String) -> Bool {
     let blockedPrefixes = [
         "/System/", "/Library/", "/Applications/", "/etc/", "/private/etc/",
         "/usr/", "/bin/", "/sbin/", "/opt/",
-        "\(homeReal)/Library/", "\(homeReal)/Applications/",
-        "\(homeRaw)/Library/", "\(homeRaw)/Applications/",
+        "\(homeReal)/Applications/",
+        "\(homeRaw)/Applications/",
     ]
     for pref in blockedPrefixes {
         if rawPath.hasPrefix(pref) || realPath.hasPrefix(pref) {
@@ -128,10 +151,14 @@ func isAllowedClipboardPath(_ rawPath: String) -> Bool {
         let rel = String(realPath.dropFirst(homeReal.count + 1))
         let relParts = rel.split(separator: "/").map(String.init)
         if relParts.isEmpty { return false }
-        if relParts[0] == "Library" || relParts[0] == "Applications" {
+        if relParts[0] == "Applications" {
             return false
         }
-        if isDir && relParts.count == 1 && protectedHomeTopDirs.contains(relParts[0]) {
+        if relParts[0] == "Library" {
+            if !isSafeLibrarySubpath(relParts, isDir: isDir) {
+                return false
+            }
+        } else if isDir && relParts.count == 1 && protectedHomeTopDirs.contains(relParts[0]) {
             return false
         }
     }
@@ -148,7 +175,7 @@ func isAllowedClipboardPath(_ rawPath: String) -> Bool {
                 return false
             }
             let low = seg.lowercased()
-            if low == "keychains" || forbiddenSuffixes.contains(where: { low.hasSuffix($0) }) {
+            if low == "keychains" || low == "tdata" || forbiddenSuffixes.contains(where: { low.hasSuffix($0) }) {
                 return false
             }
         }
@@ -196,10 +223,11 @@ func extractPNGData(_ pb: NSPasteboard) -> Data? {
 let args = CommandLine.arguments
 var mode = "inspect"
 var outPath = ""
+var promptText = ""
 var i = 1
 while i < args.count {
     if args[i] == "-h" || args[i] == "--help" {
-        print("Usage: cc-pasteboard --mode [inspect|export-png|smart-paste|activate-pid] [--out path|--pid pid]")
+        print("Usage: cc-pasteboard --mode [inspect|export-png|smart-paste|activate-pid|pick-paths|window-owners] [--out path|--pid pid|--prompt text]")
         exit(0)
     } else if args[i] == "--mode", i + 1 < args.count {
         mode = args[i + 1]
@@ -207,9 +235,19 @@ while i < args.count {
     } else if (args[i] == "--out" || args[i] == "--pid"), i + 1 < args.count {
         outPath = args[i + 1]
         i += 2
+    } else if args[i] == "--prompt", i + 1 < args.count {
+        promptText = args[i + 1]
+        i += 2
     } else {
         i += 1
     }
+}
+
+func isRuLocale() -> Bool {
+    if let envLang = ProcessInfo.processInfo.environment["FRONTIER_LANG"]?.lowercased(), !envLang.isEmpty {
+        return envLang.hasPrefix("ru")
+    }
+    return Locale.preferredLanguages.first?.lowercased().hasPrefix("ru") ?? false
 }
 
 let pb = NSPasteboard.general
@@ -306,7 +344,83 @@ case "smart-paste":
 
     print("TEXT")
 
+case "pick-paths":
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.activate(ignoringOtherApps: true)
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = true
+    panel.resolvesAliases = false
+    panel.treatsFilePackagesAsDirectories = false
+    panel.canCreateDirectories = false
+    let ru = isRuLocale()
+    panel.prompt = ru ? "Отправить в Claude" : "Send to Claude"
+    let cleanPrompt = promptText
+        .replacingOccurrences(of: "\r", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if !cleanPrompt.isEmpty {
+        let clipped = String(cleanPrompt.prefix(160))
+        panel.message = ru
+            ? "Запрос Claude Code с сервера (только чтение): «\(clipped)»"
+            : "Request from Claude Code on server (read-only): “\(clipped)”"
+    } else {
+        panel.message = ru
+            ? "Выберите файлы или папки для отправки в Claude Code на сервере"
+            : "Choose files or folders to send to Claude Code on your server"
+    }
+    let resp = panel.runModal()
+    if resp == .OK {
+        let picked = Array(panel.urls.filter { $0.isFileURL }.map { $0.path }.filter { isAllowedClipboardPath($0) }.prefix(20))
+        let payload: [String: Any] = ["ok": !picked.isEmpty, "paths": picked]
+        if let json = try? JSONSerialization.data(withJSONObject: payload, options: []),
+           let str = String(data: json, encoding: .utf8) {
+            print(str)
+        }
+        exit(picked.isEmpty ? 1 : 0)
+    } else {
+        print("{\"ok\":false,\"cancelled\":true}")
+        exit(1)
+    }
+
+case "window-owners":
+    let front = NSWorkspace.shared.frontmostApplication
+    var winsOut: [[String: Any]] = []
+    if let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
+        for w in list {
+            guard let wid = w[kCGWindowNumber as String] as? Int,
+                  let pid = w[kCGWindowOwnerPID as String] as? Int,
+                  wid > 0, pid > 0 else {
+                continue
+            }
+            let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            let name = (w[kCGWindowName as String] as? String) ?? ""
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            let onscreen = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            winsOut.append([
+                "id": wid,
+                "pid": pid,
+                "owner": owner,
+                "name": name,
+                "layer": layer,
+                "onscreen": onscreen,
+            ])
+        }
+    }
+    let payload: [String: Any] = [
+        "frontmostPid": Int(front?.processIdentifier ?? 0),
+        "frontmostBundleId": front?.bundleIdentifier ?? "",
+        "frontmostName": front?.localizedName ?? "",
+        "windows": winsOut,
+    ]
+    if let json = try? JSONSerialization.data(withJSONObject: payload, options: []),
+       let str = String(data: json, encoding: .utf8) {
+        print(str)
+    }
+
 default:
-    fputs("Usage: cc-pasteboard --mode [inspect|export-png|smart-paste|activate-pid] [--out path|--pid pid]\n", stderr)
+    fputs("Usage: cc-pasteboard --mode [inspect|export-png|smart-paste|activate-pid|pick-paths|window-owners] [--out path|--pid pid|--prompt text]\n", stderr)
     exit(2)
 }

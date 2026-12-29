@@ -13,11 +13,13 @@ TARGET_ENV="$HOME/.frontier/target.env"
 
 SSH_ALIAS="${CC_SSH_ALIAS:-frontier-vps}"
 PASTE_TMUX=0
+STRICT_SHARE=0
 REMOTE_DEST=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --paste) PASTE_TMUX=1; shift ;;
+    --strict-share) STRICT_SHARE=1; shift ;;
     --dest) REMOTE_DEST="${2:?Missing --dest}"; shift 2 ;;
     --) shift; break ;;
     -*) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -25,9 +27,29 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-SRC="${1:?Usage: cc-push-drop-file [--paste] [--dest <remote_dir>] [--] <local_file_or_dir>}"
+SRC="${1:?Usage: cc-push-drop-file [--paste] [--strict-share] [--dest <remote_dir>] [--] <local_file_or_dir>}"
 [[ ! -L "$SRC" ]] || { echo "Symlinks are refused: $SRC" >&2; exit 2; }
 [[ -f "$SRC" || -d "$SRC" ]] || { echo "Path not found: $SRC" >&2; exit 2; }
+
+if (( STRICT_SHARE == 1 )); then
+  python3 -I - "$SRC" <<'PY_STRICT_CHECK' || exit 2
+import fnmatch, os, sys
+p = sys.argv[1].rstrip("/")
+base = os.path.basename(p)
+low = base.lower()
+if not base or base.startswith("."):
+    sys.stderr.write("Hidden paths are refused in strict-share mode\n")
+    sys.exit(2)
+secret_pats = (
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx",
+    "*.keychain", "*.keychain-db", "id_rsa*", "id_ed25519*", "id_ecdsa*",
+    "*credentials*.json", ".netrc", ".npmrc", ".pypirc", "cookies", "cookies.sqlite*",
+)
+if os.path.isfile(p) and any(fnmatch.fnmatch(low, pat) for pat in secret_pats):
+    sys.stderr.write("Sensitive credential files are refused in strict-share mode\n")
+    sys.exit(2)
+PY_STRICT_CHECK
+fi
 
 MAPPED=""
 if [[ -z "$REMOTE_DEST" && -f "$SRC" ]]; then
@@ -143,6 +165,26 @@ else
       --exclude=.DS_Store --exclude=.git/index.lock --exclude=.git/HEAD.lock
       --exclude=.git/fsmonitor--daemon*
     )
+    RS_LINK_FLAG="--safe-links"
+    if (( STRICT_SHARE == 1 )); then
+      RS_LINK_FLAG="--no-links"
+      RS_EXCLUDES+=(
+        "--exclude=.*" "--exclude=.[eE][nN][vV]*"
+        "--exclude=*.[pP][eE][mM]" "--exclude=*.[kK][eE][yY]"
+        "--exclude=*.[pP]12" "--exclude=*.[pP][fF][xX]" "--exclude=*.[kK][dD][bB][xX]"
+        "--exclude=*.[kK][eE][yY][cC][hH][aA][iI][nN]" "--exclude=*.[kK][eE][yY][cC][hH][aA][iI][nN]-[dD][bB]"
+        "--exclude=*.[mM][oO][bB][iI][lL][eE][pP][rR][oO][vV][iI][sS][iI][oO][nN]" "--exclude=*.[jJ][kK][sS]"
+        "--exclude=[iI][dD]_[rR][sS][aA]*" "--exclude=[iI][dD]_[eE][dD]25519*"
+        "--exclude=[iI][dD]_[eE][cC][dD][sS][aA]*" "--exclude=[iI][dD]_[dD][sS][aA]*"
+        "--exclude=[aA][uU][tT][hH][oO][rR][iI][zZ][eE][dD]_[kK][eE][yY][sS]"
+        "--exclude=[kK][nN][oO][wW][nN]_[hH][oO][sS][tT][sS]"
+        "--exclude=*[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]*.[jJ][sS][oO][nN]"
+        "--exclude=[cC][oO][oO][kK][iI][eE][sS]*"
+        "--exclude=[tT][dD][aA][tT][aA]" "--exclude=[kK][eE][yY][cC][hH][aA][iI][nN][sS]"
+        "--exclude=[lL][aA][uU][nN][cC][hH][aA][gG][eE][nN][tT][sS]" "--exclude=[lL][aA][uU][nN][cC][hH][dD][aA][eE][mM][oO][nN][sS]"
+        "--exclude=*.[aA][pP][pP]" "--exclude=*.[pP][kK][gG]" "--exclude=*.[bB][uU][nN][dD][lL][eE]"
+      )
+    fi
     RS_IS_OPEN=0
     RS_VER="$(rsync --version 2>&1 || true)"
     if printf '%s' "$RS_VER" | grep -qi "openrsync"; then
@@ -155,9 +197,9 @@ else
     for _att in 1 2 3 4; do
       set +e
       if (( RS_IS_OPEN == 1 )); then
-        rsync -az --partial --safe-links --no-devices --no-specials "${RS_EXCLUDES[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "$RS_SRC" "${SYNC_HOST}:${RS_DST_ARG}"
+        rsync -az --partial "$RS_LINK_FLAG" --no-devices --no-specials "${RS_EXCLUDES[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "$RS_SRC" "${SYNC_HOST}:${RS_DST_ARG}"
       else
-        rsync -azs --partial --safe-links --no-devices --no-specials "${RS_EXCLUDES[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "$RS_SRC" "${SYNC_HOST}:${RS_DST_RAW}"
+        rsync -azs --partial "$RS_LINK_FLAG" --no-devices --no-specials "${RS_EXCLUDES[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=14" -- "$RS_SRC" "${SYNC_HOST}:${RS_DST_RAW}"
       fi
       RS_RC=$?
       set -e

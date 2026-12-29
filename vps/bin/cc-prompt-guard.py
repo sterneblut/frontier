@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -48,10 +49,16 @@ def find_missing_local_paths(prompt: str) -> list[str]:
 def request_client_file_share(local_path: str) -> str | None:
     if os.environ.get("CC_PROMPT_GUARD_NO_BRIDGE") == "1" or not os.path.exists(SOCK_PATH):
         return None
-    raw = (json.dumps({"action": "confirm_and_push_file", "path": local_path}, ensure_ascii=False) + "\n").encode("utf-8")
+    raw = (
+        json.dumps(
+            {"action": "request_from_mac", "path": local_path, "req_id": secrets.token_hex(16)},
+            ensure_ascii=False,
+        )
+        + "\n"
+    ).encode("utf-8")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(42.0)
+            s.settimeout(95.0)
             s.connect(SOCK_PATH)
             s.sendall(raw)
             s.shutdown(socket.SHUT_WR)
@@ -151,9 +158,8 @@ def main() -> int:
     if still_missing:
         shown = ", ".join(still_missing)
         notes.append(
-            f"Note: local path(s) [{shown}] do not exist on this Linux VPS "
-            "(outside synced project folders). Ask the user to drop the file onto Frontier in the menu bar, "
-            "press Cmd+V / Ctrl+V, or run `frontier push \"<path>\"`."
+            f"Note: local path(s) [{shown}] do not exist on this Linux VPS. "
+            "You can pull them safely via `from-mac <path>` / `from-mac --pick`, or ask the user to grant a folder via `frontier share add <folder>` or drag-and-drop."
         )
 
     print(

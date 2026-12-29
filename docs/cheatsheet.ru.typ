@@ -46,8 +46,8 @@
   inset: (x: 5pt, y: 2.7pt),
   stroke: (x: none, y: 0.4pt + rgb("#e2e8f0")),
   align: left + horizon,
-  [*Начать работу*], [Наберите #mono("claude") (или #mono("cc")). Брокер сессий (`cc-session-relay` + `tmux` + Happy-Eyeballs `:22`/`:443`) тихо переживает сон и смены Wi-Fi/VPN без потерь и дублей. Закрытие окна (`Cmd+W`) завершает сессию на сервере (история сохранена для `/resume`); #mono("Ctrl+B, d") оставляет в фоне. Параллельное окно: #mono("--new"), bash: #mono("cc --shell").],
-  [*Открыть папку*], [#mono("frontier open") (список окон и папок), #mono("frontier open my-app") или #mono("frontier open --import ./dir") (односторонняя загрузка). Папки в `/home/claude/projects` независимы от компьютера, поэтому уборка на сервере не трогает локальные файлы.],
+  [*Начать работу*], [Наберите #mono("claude") (или #mono("cc")). Брокер (`cc-session-relay` + `tmux` + `:22`/`:443`) с нативным кликом/выделением тихо переживает сон и смены Wi-Fi/VPN. `Cmd+W` или краш терминала не убивают 24/7 сессии — они уходят в фон (`attached=0`, без дублей `-2`; `<60 с` пустые окна автозакрываются; явное закрытие — `/exit`, `Option`-клик или #mono("frontier close")).],
+  [*Открыть папку*], [#mono("frontier open"), #mono("frontier open my-app") или #mono("frontier open --import ./dir") (фоновая докачиваемая загрузка — переживает краш терминала, докачивается в ту же папку без дублей `-2`; прогресс и `Option`-стоп в `Frontier.app` / #mono("frontier upload")). Папки в `/home/claude/projects` независимы от компьютера.],
   [*Строка меню (macOS)*], [`Frontier.app` показывает регион, задержку, аккаунт, живые сессии в 1 клик вверху меню (`Option` — завершить сессию), *Новый терминал*, *Открыть папку ▸* (проекты, обозреватель папок, загрузка с Mac), *claude.ai*, `localhost:<порт>` с QR, *Сменить аккаунт…* и *Выключить Frontier* (Spotlight `⌘Space → Frontier`).],
   [*VS Code и Cursor*], [Команды #mono("code .") и #mono("cursor src/app.ts:42") на сервере открывают ваш локальный редактор по Remote-SSH на нужной строке. `anthropic.claude-code` закреплён за сервером.],
 )
@@ -60,9 +60,9 @@
   align: left + horizon,
   [*Текст*], [Обычные #mono("Cmd+C") / #mono("Cmd+V") работают в обе стороны (серверный `pbcopy` и `tmux` работают даже в `Terminal.app`). Перенос строки — #mono("Shift+Enter") в Ghostty/WezTerm (#mono("Ctrl+J") в `Terminal.app`).],
   [*Скриншоты*], [Сделайте скриншот и нажмите обычный #mono("Cmd+V") или #mono("Ctrl+V") в `Terminal.app`, Ghostty, iTerm2, WezTerm, Kitty, Alacritty или Warp. Загрузка идёт строго по нажатию.],
-  [*На сервер*], [Перетащите 1–20 файлов или папок из Finder прямо в терминал или на иконку в строке меню (односторонняя отправка в `~/.frontier/inbox/`; скрытые/секретные пути отклоняются), скопируйте в Finder + #mono("Ctrl+V"), либо #mono("frontier push <путь...>").],
-  [*С сервера и порты*], [На сервере #mono("open report.pdf") открывает документ/картинку/ссылку локально (`.html`/`.svg` — в изолированном локальном режиме чтения на `127.0.0.1`); #mono("to-mac <файл_или_папка>") (или #mono("open -R")) сохраняет любой файл или папку в `~/Downloads` (`rsync --partial`) и показывает в Finder. С компьютера: #mono("frontier pull [-R] <путь> [куда]"). Порты: `localhost:<порт>`, QR: #mono("frontier preview 3000").],
-  [*Computer Use*], [Работает в фоне с локальным `cua-driver` (без перехвата курсора и фокуса; блокирует Связку ключей, менеджеры паролей, терминалы и защищённые сессии; тумблер #mono("frontier cua on|off")), а при закрытой крышке доступен виртуальный рабочий стол `2560x1440` на сервере.],
+  [*На сервер и `from-mac`*], [Перетащите 1–20 файлов/папок (включая iCloud, CloudStorage, Telegram `chatexport`) в терминал или на иконку, либо #mono("frontier push"). С сервера: #mono("from-mac <путь>"), #mono("from-mac -l") или #mono("from-mac --pick") (без окон в папках #mono("frontier share"); только чтение, секреты отсечены).],
+  [*С сервера и порты*], [На сервере #mono("open report.pdf") открывает локально (`.html`/`.svg` — в локальном режиме чтения на `127.0.0.1`); #mono("to-mac <путь>") (`open -R`) сохраняет любой объём в `~/Downloads` (`rsync --partial`) и показывает в Finder. С Mac: #mono("frontier pull [-R]"). Порты: `localhost:<порт>`, QR: #mono("frontier preview 3000").],
+  [*Computer Use*], [Авто-переподключаемый локальный `cua-driver` (`run_script`, `run_steps`, живой `window_id`, фон по умолчанию + передний план при перекрытии; блокирует Связку ключей, менеджеры паролей, Системные настройки, терминалы и защищённые сессии; #mono("frontier cua on|off")), плюс серверный стол `2560x1440`.],
 )
 
 #sec("3. Авторизация и защита сервера")

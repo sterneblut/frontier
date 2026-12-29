@@ -30,17 +30,28 @@ VPS_CUA_BIN = os.environ.get("FRONTIER_VPS_CUA_BIN") or "/usr/local/bin/cua-driv
 VPS_DISPLAY = os.environ.get("FRONTIER_VPS_DISPLAY") or ":99"
 
 
-def _read_one_line(sock: socket.socket, max_bytes: int = 65536) -> bytes:
-    buf = bytearray()
-    while len(buf) < max_bytes:
+def _read_line_buffered(sock: socket.socket, rx_buf: bytearray, max_bytes: int = 1048576) -> bytes:
+    """Read one newline-delimited frame without discarding trailing pipelined bytes in `rx_buf`."""
+    while True:
+        nl = rx_buf.find(b"\n")
+        if nl != -1:
+            line = bytes(rx_buf[:nl])
+            del rx_buf[: nl + 1]
+            return line
+        if len(rx_buf) >= max_bytes:
+            line = bytes(rx_buf[:max_bytes])
+            del rx_buf[:max_bytes]
+            return line
         chunk = sock.recv(4096)
         if not chunk:
-            break
-        buf.extend(chunk)
-        nl = buf.find(b"\n")
-        if nl != -1:
-            return bytes(buf[:nl])
-    return bytes(buf)
+            line = bytes(rx_buf)
+            rx_buf.clear()
+            return line
+        rx_buf.extend(chunk)
+
+
+def _read_one_line(sock: socket.socket, max_bytes: int = 65536) -> bytes:
+    return _read_line_buffered(sock, bytearray(), max_bytes=max_bytes)
 
 
 def probe_client_bridge(timeout_s: float = 2.0, retry_s: float = 0.0) -> tuple[socket.socket | None, dict]:
@@ -119,41 +130,213 @@ def exec_vps_cua_mcp() -> int:
     return 1
 
 
+def _replay_mcp_init(
+    sock: socket.socket,
+    init_line: bytes | None,
+    initialized_line: bytes | None,
+    rx_buf: bytearray,
+) -> bool:
+    """Silently re-initialize a reconnected MCP bridge socket while preserving trailing bytes in `rx_buf`."""
+    if not init_line:
+        return True
+    try:
+        sock.settimeout(4.0)
+        sock.sendall(init_line)
+        resp = _read_line_buffered(sock, rx_buf, max_bytes=1048576)
+        if not resp:
+            return False
+        if initialized_line:
+            sock.sendall(initialized_line)
+        sock.settimeout(None)
+        return True
+    except OSError:
+        return False
+
+
+def _write_all_fd(fd: int, data: bytes | bytearray) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
+
+
 def bridge_stdio_socket(sock: socket.socket) -> int:
     in_fd = sys.stdin.fileno()
     out_fd = sys.stdout.fileno()
-    sock_fd = sock.fileno()
     stdin_open = True
+    cur_sock = sock
+    in_buf = bytearray()
+    out_scan_buf = bytearray()
+    sock_rx_buf = bytearray()
+    init_line: bytes | None = None
+    initialized_line: bytes | None = None
+    inflight_ids: list[int | str] = []
+
+    def _track_client_frames(chunk: bytes) -> list[int | str]:
+        nonlocal init_line, initialized_line
+        new_ids: list[int | str] = []
+        in_buf.extend(chunk)
+        while True:
+            nl = in_buf.find(b"\n")
+            if nl == -1:
+                if len(in_buf) > 1048576:
+                    in_buf.clear()
+                break
+            line = bytes(in_buf[: nl + 1])
+            del in_buf[: nl + 1]
+            try:
+                obj = json.loads(line.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                m = obj.get("method")
+                if m == "initialize" and init_line is None:
+                    init_line = line
+                elif m == "notifications/initialized" and initialized_line is None:
+                    initialized_line = line
+                elif isinstance(m, str) and m:
+                    rid = obj.get("id")
+                    if (isinstance(rid, int) and not isinstance(rid, bool)) or isinstance(rid, str):
+                        inflight_ids.append(rid)
+                        new_ids.append(rid)
+        return new_ids
+
+    def _track_server_frames(chunk: bytes | bytearray) -> None:
+        if not inflight_ids:
+            return
+        out_scan_buf.extend(chunk)
+        while True:
+            nl = out_scan_buf.find(b"\n")
+            if nl == -1:
+                if len(out_scan_buf) > 1048576:
+                    out_scan_buf.clear()
+                break
+            line = bytes(out_scan_buf[:nl])
+            del out_scan_buf[: nl + 1]
+            try:
+                obj = json.loads(line.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if isinstance(obj, dict) and ("result" in obj or "error" in obj):
+                rid = obj.get("id")
+                for idx, pending in enumerate(inflight_ids):
+                    if type(pending) is type(rid) and pending == rid:
+                        del inflight_ids[idx]
+                        break
+
+    def _fail_inflight(ids_to_fail: list[int | str]) -> None:
+        for rid in ids_to_fail:
+            err_msg = (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "CUA bridge connection reset; reconnected automatically — please retry the action.",
+                                }
+                            ],
+                            "isError": True,
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            ).encode("utf-8")
+            _write_all_fd(out_fd, err_msg)
+
+    def _try_reconnect() -> socket.socket | None:
+        if not stdin_open:
+            return None
+        sock_rx_buf.clear()
+        out_scan_buf.clear()
+        new_sock, _ = probe_client_bridge(timeout_s=2.0, retry_s=12.0)
+        if new_sock is None:
+            return None
+        if not _replay_mcp_init(new_sock, init_line, initialized_line, sock_rx_buf):
+            try:
+                new_sock.close()
+            except OSError:
+                pass
+            sock_rx_buf.clear()
+            return None
+        if sock_rx_buf:
+            extra = bytes(sock_rx_buf)
+            sock_rx_buf.clear()
+            _track_server_frames(extra)
+            _write_all_fd(out_fd, extra)
+        return new_sock
+
     try:
         while True:
+            sock_fd = cur_sock.fileno()
             rlist = [sock_fd] + ([in_fd] if stdin_open else [])
             try:
                 ready, _, _ = select.select(rlist, [], [], 5.0)
             except InterruptedError:
                 continue
+            reconnected_this_tick = False
             if in_fd in ready:
                 data = os.read(in_fd, 65536)
                 if not data:
                     stdin_open = False
                     try:
-                        sock.shutdown(socket.SHUT_WR)
+                        cur_sock.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
                 else:
-                    sock.sendall(data)
+                    prev_inflight = list(inflight_ids)
+                    new_ids = _track_client_frames(data)
+                    try:
+                        cur_sock.sendall(data)
+                    except OSError:
+                        try:
+                            cur_sock.close()
+                        except OSError:
+                            pass
+                        # Prior in-flight requests were lost on the dead socket; the new `data` will be sent on reconn
+                        if prev_inflight:
+                            _fail_inflight(prev_inflight)
+                        inflight_ids[:] = list(new_ids)
+                        reconn = _try_reconnect()
+                        if reconn is None:
+                            if new_ids:
+                                _fail_inflight(new_ids)
+                            break
+                        cur_sock = reconn
+                        cur_sock.sendall(data)
+                        reconnected_this_tick = True
+            if reconnected_this_tick:
+                # Never fall through to stale `sock_fd in ready` against the newly opened socket
+                continue
             if sock_fd in ready:
-                data = sock.recv(65536)
+                try:
+                    data = cur_sock.recv(65536)
+                except OSError:
+                    data = b""
                 if not data:
-                    break
-                view = memoryview(data)
-                while view:
-                    n = os.write(out_fd, view)
-                    view = view[n:]
+                    try:
+                        cur_sock.close()
+                    except OSError:
+                        pass
+                    lost_ids = list(inflight_ids)
+                    inflight_ids.clear()
+                    reconn = _try_reconnect()
+                    if lost_ids:
+                        _fail_inflight(lost_ids)
+                    if reconn is None:
+                        break
+                    cur_sock = reconn
+                    continue
+                _track_server_frames(data)
+                _write_all_fd(out_fd, data)
     except (BrokenPipeError, OSError):
         pass
     finally:
         try:
-            sock.close()
+            cur_sock.close()
         except OSError:
             pass
     return 0

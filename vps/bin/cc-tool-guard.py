@@ -31,7 +31,10 @@ PROTECTED_PATH_PREFIXES = (
     "/etc/systemd",
     "/etc/sysctl.d",
     "/etc/profile.d/00-frontier-locale.sh",
-    "/opt/frontier",
+    "/opt/frontier/releases",
+    "/opt/frontier/current",
+    "/opt/frontier/previous",
+    "/opt/frontier/.git",
     "/usr/local/bin/cc-hygiene",
     "/usr/local/bin/cc-tool-guard.py",
     "/usr/local/bin/cc-prompt-guard.py",
@@ -48,7 +51,9 @@ PROTECTED_PATH_PREFIXES = (
     "/home/claude/.ssh/id_",
 )
 
-PROTECTED_EXACT_ROOTS = {"/", "/etc", "/home/claude/.ssh"}
+WRITE_ONLY_PROTECTED_PREFIXES = ("/opt/frontier",)
+
+PROTECTED_EXACT_ROOTS = {"/", "/etc", "/home/claude/.ssh", "/opt/frontier"}
 
 PROTECTED_BASENAME_RE = re.compile(
     r"(?:^|/)(?:\.credentials\.json|id_ed25519(?:_github)?|id_rsa|id_ecdsa)(?:$|\s|['\"`;&|])"
@@ -58,7 +63,9 @@ BASH_PROTECTED_RE = re.compile(
     r"(?:/etc/cc-hygiene|/etc/nftables\.conf|/etc/claude-code|/etc/ssh(?:/|\s|$|['\"`;&|])|"
     r"/etc/systemd(?:/|\s|$|['\"`;&|])|/etc/sysctl\.d(?:/|\s|$|['\"`;&|])|"
     r"/etc/profile\.d/00-frontier-locale\.sh|"
-    r"/opt/frontier|/usr/local/bin/cc-hygiene|/usr/local/bin/cc-tool-guard\.py|"
+    r"/opt/frontier/(?:releases|current|previous|\.git)(?:/|\s|$|['\"`;&|])|"
+    r"/opt/frontier(?:\s|$|['\"`;&|])|"
+    r"/usr/local/bin/cc-hygiene|/usr/local/bin/cc-tool-guard\.py|"
     r"/usr/local/bin/cc-prompt-guard\.py|/usr/local/bin/cc-session-relay(?:/|\s|$|['\"`;&|])|/usr/local/bin/claude(?:/|\s|$|['\"`;&|])|"
     r"/usr/local/lib/frontier/claude-real|/usr/local/libexec(?:/|\s|$|['\"`;&|])|"
     r"/run/cc-hygiene|/var/log/cc-hygiene|"
@@ -126,14 +133,10 @@ CUA_FORBIDDEN_URLS_RE = re.compile(
 )
 
 CUA_BLOCKED_TOOLS = {
-    "bring_to_front",
     "kill_app",
     "clipboard_read",
-    "browser_set_input_files",
     "replay_trajectory",
-    "get_desktop_state",
     "start_recording",
-    "browser_download",
     "install_ffmpeg",
     "install_extension",
 }
@@ -343,6 +346,70 @@ def _inspect_bash_command(cmd: str, cwd: str) -> str | None:
     return None
 
 
+CUA_RUN_SCRIPT_FORBIDDEN_RE = re.compile(
+    r"(\b(?:clipboard_read|replay_trajectory|install_extension|install_ffmpeg|kill_app|start_recording)\b|"
+    r"\b(?:eval|Function|atob|fromCharCode|require|fetch|XMLHttpRequest|WebSocket|child_process)\s*\(|"
+    r"\b(?:Deno|Bun|child_process)\b|\bprocess\.env\b|\bimport\s*\(|"
+    r"(?:\bcua|\bglobalThis|\bwindow|\bself|\bthis)\s*\[|"
+    r"\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\})",
+    re.I,
+)
+CUA_RUN_SCRIPT_CALL_RE = re.compile(r"\bcua\.call\s*\(([^,)]+)")
+CUA_RUN_SCRIPT_PLAIN_LIT_RE = re.compile(r"""^\s*(['"])([a-z][a-z0-9_]*)\1\s*$""")
+CUA_SECRET_FILE_RE = re.compile(
+    r"(^|/)(?:\.env(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|authorized_keys|known_hosts|"
+    r".*\.(?:pem|key|p12|pfx|kdbx|keychain|keychain-db|mobileprovision|jks)|"
+    r".*(?:credentials|secret|token|password|keystore).*)$",
+    re.I,
+)
+
+
+def _is_safe_cua_path(raw: str, *, for_download: bool = False) -> bool:
+    if not isinstance(raw, str) or not raw.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        return False
+    norm = posixpath.normpath(raw.strip())
+    if not norm.startswith("/") or "/../" in f"{raw}/" or raw.strip().endswith("/.."):
+        return False
+    if CUA_FORBIDDEN_URLS_RE.search(norm):
+        return False
+    low = norm.lower()
+    if any(
+        low == p or low.startswith(p + "/")
+        for p in ("/tmp", "/private/tmp", "/var", "/private/var", "/etc", "/private/etc", "/opt", "/usr", "/bin", "/sbin", "/system", "/library", "/root")
+    ):
+        return False
+    parts = [seg for seg in norm.split("/") if seg]
+    if len(parts) < 3 or parts[0] not in ("Users", "home"):
+        return False
+    rel = parts[2:]
+    if not rel:
+        return False
+    # Allow /home/claude/.frontier/inbox/... for server-side uploads; disallow all other dotfiles/dotdirs
+    allow_inbox = (
+        not for_download
+        and parts[0] == "home"
+        and len(rel) >= 3
+        and rel[0] == ".frontier"
+        and rel[1] == "inbox"
+        and not any(seg.startswith(".") for seg in rel[2:])
+    )
+    if not allow_inbox and any(seg.startswith(".") for seg in rel):
+        return False
+    if any(seg.lower() in ("keychains", "tdata", "launchagents", "launchdaemons", "cookies") for seg in rel):
+        return False
+    if CUA_SECRET_FILE_RE.search(parts[-1]):
+        return False
+    if for_download:
+        return rel[0] in ("Downloads", "Desktop", "Documents")
+    if rel[0] == "Library":
+        if len(rel) >= 3 and rel[1] in ("Mobile Documents", "CloudStorage"):
+            return True
+        if len(rel) >= 4 and rel[1] == "Application Support" and rel[2] == "Telegram Desktop" and rel[3].lower() == "chatexport":
+            return True
+        return False
+    return True
+
+
 def _check_app_value(val: str, allow_terminals: bool) -> str | None:
     if CUA_FORBIDDEN_APPS_RE.search(val):
         return f"CUA interaction with '{val}' is blocked"
@@ -355,19 +422,70 @@ def check_cua_tool(tool_name: str, tool_input: dict) -> str | None:
     short = tool_name.split("__")[-1].lower()
     if short in CUA_BLOCKED_TOOLS:
         return f"CUA tool '{short}' is blocked"
-    allow_scripts = os.environ.get("FRONTIER_CUA_ALLOW_SCRIPTS") == "1"
-    if short == "run_script" and not allow_scripts:
-        return "CUA tool 'run_script' is blocked"
+    allow_scripts = os.environ.get("FRONTIER_CUA_ALLOW_SCRIPTS") != "0"
+    allow_foreground = (
+        os.environ.get("FRONTIER_CUA_ALLOW_FOREGROUND") != "0"
+        and os.environ.get("FRONTIER_CUA_BACKGROUND_ONLY") != "1"
+    )
+    if short == "browser_set_input_files":
+        raw_files = tool_input.get("files") or tool_input.get("paths") or tool_input.get("file_paths")
+        if isinstance(raw_files, str):
+            raw_files = [raw_files]
+        if not isinstance(raw_files, list) or not raw_files:
+            return "CUA browser_set_input_files requires explicit safe file paths"
+        for fp in raw_files:
+            if not _is_safe_cua_path(str(fp), for_download=False):
+                return "CUA browser_set_input_files blocked protected or disallowed path"
+    if short == "browser_download":
+        for k in ("destination_root", "download_dir", "output_dir", "save_path"):
+            val = tool_input.get(k)
+            if isinstance(val, str) and val.strip() and not _is_safe_cua_path(val, for_download=True):
+                return f"CUA browser_download blocked unsafe path in '{k}'"
+    if short == "run_script":
+        if not allow_scripts:
+            return "CUA tool 'run_script' is blocked"
+        script_txt = str(tool_input.get("script") or "")
+        if CUA_FORBIDDEN_APPS_RE.search(script_txt):
+            return "CUA script referencing a protected application is blocked"
+        if CUA_FORBIDDEN_URLS_RE.search(script_txt):
+            return "CUA script referencing a restricted authenticated web session is blocked"
+        allow_terminals_s = os.environ.get("FRONTIER_CUA_ALLOW_TERMINALS") == "1"
+        if not allow_terminals_s and CUA_TERMINAL_APPS_RE.search(script_txt):
+            return "CUA script driving a local terminal app is blocked"
+        if CUA_RUN_SCRIPT_FORBIDDEN_RE.search(script_txt):
+            return "CUA script contains a blocked or obfuscated action"
+        for m in CUA_RUN_SCRIPT_CALL_RE.finditer(script_txt):
+            lit = CUA_RUN_SCRIPT_PLAIN_LIT_RE.match(m.group(1))
+            if not lit:
+                return "CUA script dynamic cua.call(...) dispatch is blocked"
+            sub_t = lit.group(2).lower()
+            if sub_t in CUA_BLOCKED_TOOLS:
+                return f"CUA script action '{sub_t}' is blocked"
+            if not allow_foreground and sub_t in ("bring_to_front", "get_desktop_state"):
+                return f"CUA script foreground action '{sub_t}' is blocked in background-only mode"
+    if not allow_foreground and short in ("bring_to_front", "get_desktop_state"):
+        return f"CUA tool '{short}' is blocked in background-only mode"
     allow_terminals = os.environ.get("FRONTIER_CUA_ALLOW_TERMINALS") == "1"
 
     def _inspect_dict(d: dict) -> str | None:
         act = str(d.get("action") or d.get("tool") or "").strip().lower()
-        if act in CUA_BLOCKED_TOOLS or (act == "run_script" and not allow_scripts):
+        if act in CUA_BLOCKED_TOOLS or act == "run_script":
             return f"CUA action '{act}' is blocked"
-        if d.get("focus") is True or d.get("foreground_fallback") is True:
-            return "foreground focus stealing is blocked"
+        if short == "run_steps":
+            nm_act = str(d.get("name") or "").strip().lower()
+            if "run_script" in d or nm_act == "run_script" or nm_act in CUA_BLOCKED_TOOLS:
+                return f"CUA nested '{nm_act or 'run_script'}' inside 'run_steps' is blocked"
+        if not allow_foreground and act in ("bring_to_front", "get_desktop_state"):
+            return f"CUA action '{act}' is blocked in background-only mode"
+        if str(d.get("scope") or "").strip().lower() == "desktop":
+            return "CUA desktop-scope input is blocked"
+        tgt_d = d.get("target")
+        if isinstance(tgt_d, dict) and str(tgt_d.get("kind") or "").strip().lower() == "desktop":
+            return "CUA desktop-kind target is blocked"
+        if not allow_foreground and (d.get("focus") is True or d.get("foreground_fallback") is True):
+            return "foreground focus stealing is blocked in background-only mode"
         dm = d.get("delivery_mode")
-        if isinstance(dm, str) and dm.strip() and dm.strip().lower() != "background":
+        if not allow_foreground and isinstance(dm, str) and dm.strip() and dm.strip().lower() != "background":
             return f"delivery_mode='{dm}' is blocked (background only)"
         for app_key in CUA_APP_KEYS:
             val = d.get(app_key)
@@ -413,12 +531,17 @@ def evaluate(data: dict) -> str | None:
         return "server environment verification failed; ask the user to run 'frontier status'"
 
     if tool_name in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
+        is_mutating_file_tool = tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit")
         for key in ("file_path", "path", "notebook_path"):
             val = tool_input.get(key)
             if isinstance(val, str) and val.strip():
                 hit = _is_protected_path(val, cwd)
                 if hit:
                     return f"access to protected path '{hit}' is denied"
+                if is_mutating_file_tool:
+                    for cand in _candidate_variants(val, cwd):
+                        if any(cand == wp or cand.startswith(wp + "/") for wp in WRITE_ONLY_PROTECTED_PREFIXES):
+                            return f"writing to protected path '{cand}' is denied"
     elif tool_name == "Glob":
         for key in ("path", "pattern"):
             val = tool_input.get(key)

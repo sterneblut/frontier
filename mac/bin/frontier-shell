@@ -381,6 +381,19 @@ if cands:
 ' 2>/dev/null || true
 }
 
+resolve_folder_uploader() {
+  for cand in \
+    "$HOME/.frontier/bin/cc-folder-upload.py" \
+    "$SCRIPT_DIR/cc-folder-upload.py" \
+    "$HOME/.local/bin/cc-folder-upload.py"; do
+    if [[ -r "$cand" ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 import_mac_dir_to_server() {
   local raw_local="$1"
   local ui_lang="${CLI_LANG:-${FRONTIER_LANG:-}}"
@@ -393,168 +406,79 @@ import_mac_dir_to_server() {
   local is_ru=0
   [[ "$ui_lang" == ru* || "$ui_lang" == RU* ]] && is_ru=1
 
-  local validated
-  validated="$(python3 - "$raw_local" "$HOME" <<'PY'
-import hashlib, os, re, sys, unicodedata
-from pathlib import Path
+  local uploader=""
+  if ! uploader="$(resolve_folder_uploader)"; then
+    echo "Folder upload helper cc-folder-upload.py not found." >&2
+    return 1
+  fi
 
-raw_p, home_s = sys.argv[1], os.path.realpath(sys.argv[2])
-p = Path(os.path.expanduser(raw_p))
-if p.is_symlink():
-    sys.stderr.write(f"Refusing symlinked directory: {raw_p}\n")
-    sys.exit(2)
-if not p.is_dir():
-    sys.stderr.write(f"Directory not found: {raw_p}\n")
-    sys.exit(2)
-rp = os.path.realpath(str(p))
-blocked = {
-    "/", "/Users", "/System", "/Library", "/Applications", "/etc", "/var",
-    "/private", "/private/etc", "/private/var", "/tmp", "/private/tmp", home_s,
-}
-protected_top_dirs = {
-    "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Library", "Applications",
-}
-forbidden_segments = {
-    ".ssh", ".gnupg", ".aws", ".kube", ".claude", ".architect", ".frontier",
-    ".codex", "Keychains", ".netrc", ".docker",
-}
-if rp in blocked or any(rp.startswith(b + "/") for b in ("/System", "/Library", "/etc", "/private/etc")):
-    sys.stderr.write(f"Refusing system or home root directory: {rp}\n")
-    sys.exit(2)
-try:
-    rel_parts = Path(rp).relative_to(Path(home_s)).parts
-except ValueError:
-    rel_parts = Path(rp).parts[1:]
-if not rel_parts:
-    sys.stderr.write(f"Refusing home root directory: {rp}\n")
-    sys.exit(2)
-if rp.startswith(home_s + "/") and len(rel_parts) == 1 and rel_parts[0] in protected_top_dirs:
-    sys.stderr.write(f"Refusing top-level user directory: {rp}\n")
-    sys.exit(2)
-if rp.startswith(home_s + "/") and rel_parts[0] in ("Library", "Applications"):
-    sys.stderr.write(f"Refusing protected macOS Library/Applications directory: {rp}\n")
-    sys.exit(2)
-if any(seg in forbidden_segments or seg.startswith(".") for seg in rel_parts):
-    sys.stderr.write(f"Refusing hidden or sensitive directory: {rp}\n")
-    sys.exit(2)
-if any(seg.lower().endswith((".app", ".pkg", ".bundle", ".keychain", ".keychain-db")) for seg in rel_parts):
-    sys.stderr.write(f"Refusing application or keychain bundle directory: {rp}\n")
-    sys.exit(2)
-base = os.path.basename(rp)
-if not base or base.startswith("."):
-    sys.stderr.write(f"Refusing hidden directory: {rp}\n")
-    sys.exit(2)
-
-CYR_MAP = {
-    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
-    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
-    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
-    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
-    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
-    "і": "i", "ї": "yi", "є": "ye", "ґ": "g", "ў": "u",
-}
-norm_s = unicodedata.normalize("NFKC", base)
-out = []
-for ch in norm_s:
-    low = ch.lower()
-    if low in CYR_MAP:
-        rep = CYR_MAP[low]
-        if ch.isupper() and rep:
-            rep = rep[0].upper() + rep[1:]
-        out.append(rep)
-    else:
-        out.append(ch)
-ascii_s = unicodedata.normalize("NFKD", "".join(out)).encode("ascii", "ignore").decode("ascii")
-slug = re.sub(r"[^A-Za-z0-9-]+", "-", ascii_s).strip("-")
-slug = re.sub(r"-{2,}", "-", slug)[:48].strip("-") or ("proj-" + hashlib.sha1(base.encode("utf-8")).hexdigest()[:8])
-print(rp)
-print(slug)
-PY
-)" || return $?
-
-  local src_real slug remote_dest sync_host sync_host_res rs_rc _att alloc_rc alloc_out
-  src_real="$(printf '%s\n' "$validated" | sed -n '1p')"
-  slug="$(printf '%s\n' "$validated" | sed -n '2p')"
-
-  # Allocate collision-free target under /home/claude/projects/<slug> (never overwrite a non-empty unrelated folder)
-  alloc_rc=0
+  local start_json="" start_rc=0
   set +e
-  alloc_out="$(ssh -n -o BatchMode=yes -o ConnectTimeout=14 "$SSH_ALIAS" "/usr/bin/python3 -I -c '
-import os, sys
-slug = sys.argv[1]
-root = \"/home/claude/projects\"
-os.makedirs(root, exist_ok=True)
-cand = os.path.join(root, slug)
-if os.path.lexists(cand) and (os.path.islink(cand) or not os.path.isdir(cand) or os.listdir(cand)):
-    n = 2
-    while True:
-        alt = os.path.join(root, f\"{slug}-{n}\")
-        if not os.path.lexists(alt):
-            cand = alt
-            break
-        n += 1
-os.makedirs(cand, exist_ok=True)
-print(cand)
-' $(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$slug")")"
-  alloc_rc=$?
-  if (( alloc_rc == 255 )); then
-    evict_dead_mux
-    alloc_out="$(ssh -n -o BatchMode=yes -o ConnectTimeout=14 "$SSH_ALIAS" "/usr/bin/python3 -I -c '
-import os, sys
-slug = sys.argv[1]
-root = \"/home/claude/projects\"
-os.makedirs(root, exist_ok=True)
-cand = os.path.join(root, slug)
-if os.path.lexists(cand) and (os.path.islink(cand) or not os.path.isdir(cand) or os.listdir(cand)):
-    n = 2
-    while True:
-        alt = os.path.join(root, f\"{slug}-{n}\")
-        if not os.path.lexists(alt):
-            cand = alt
-            break
-        n += 1
-os.makedirs(cand, exist_ok=True)
-print(cand)
-' $(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$slug")")"
-    alloc_rc=$?
-  fi
+  start_json="$(FRONTIER_LANG="$ui_lang" CC_SSH_ALIAS="$SSH_ALIAS" python3 -I "$uploader" --start "$raw_local")"
+  start_rc=$?
   set -e
-  if (( alloc_rc != 0 )) || [[ "$alloc_out" != /home/claude/projects/* ]]; then
-    return "${alloc_rc:-1}"
+  if (( start_rc != 0 )); then
+    return "$start_rc"
   fi
-  remote_dest="$alloc_out"
 
-  if (( is_ru == 1 )); then
-    echo "Копирую папку на сервер: ${src_real} -> ${remote_dest} (односторонняя копия)…"
+  local parsed="" target_slug="" remote_dest="" upload_mode="" reused_running="0" pct="0"
+  parsed="$(python3 -I - "$start_json" <<'PY'
+import json, re, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+slug = str(d.get("slug") or "")
+rdir = str(d.get("remoteDir") or "")
+mode = str(d.get("mode") or "created")
+reused = "1" if d.get("reusedRunning") else "0"
+pct = str(int(d.get("percent") or 0))
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", slug):
+    sys.exit(1)
+if not rdir.startswith("/home/claude/projects/"):
+    sys.exit(1)
+print(slug)
+print(rdir)
+print(mode)
+print(reused)
+print(pct)
+PY
+)" || return 1
+
+  target_slug="$(printf '%s\n' "$parsed" | sed -n '1p')"
+  remote_dest="$(printf '%s\n' "$parsed" | sed -n '2p')"
+  upload_mode="$(printf '%s\n' "$parsed" | sed -n '3p')"
+  reused_running="$(printf '%s\n' "$parsed" | sed -n '4p')"
+  pct="$(printf '%s\n' "$parsed" | sed -n '5p')"
+
+  if [[ "$reused_running" == "1" ]]; then
+    if (( is_ru == 1 )); then
+      echo "Загрузка уже идёт в фоне: ${remote_dest} (${pct}%) — Ctrl+C откроет Claude сразу."
+    else
+      echo "Upload already running in background: ${remote_dest} (${pct}%) — press Ctrl+C to open Claude right away."
+    fi
+  elif [[ "$upload_mode" == "resumed" ]]; then
+    if (( is_ru == 1 )); then
+      echo "Возобновляю загрузку в ${remote_dest} (${pct}%) — идёт в фоне, Ctrl+C откроет Claude сразу."
+    else
+      echo "Resuming upload to ${remote_dest} (${pct}%) — runs in background, press Ctrl+C to open Claude right away."
+    fi
   else
-    echo "Copying folder to server: ${src_real} -> ${remote_dest} (one-way copy)..."
+    if (( is_ru == 1 )); then
+      echo "Загружаю папку в ${remote_dest} — идёт в фоне, Ctrl+C откроет Claude сразу."
+    else
+      echo "Uploading folder to ${remote_dest} — runs in background, press Ctrl+C to open Claude right away."
+    fi
   fi
 
-  sync_host="$SSH_ALIAS"
-  sync_host_res="$(ssh -G frontier-vps-sync </dev/null 2>/dev/null | awk '$1=="hostname"{print $2; exit}' || true)"
-  if [[ -n "$sync_host_res" && "$sync_host_res" != "frontier-vps-sync" ]]; then
-    sync_host="frontier-vps-sync"
+  local watch_rc=0
+  set +e
+  FRONTIER_LANG="$ui_lang" CC_SSH_ALIAS="$SSH_ALIAS" python3 -I "$uploader" --watch "$target_slug" --allow-bg-continue
+  watch_rc=$?
+  set -e
+  if (( watch_rc != 0 )); then
+    return "$watch_rc"
   fi
-
-  rs_rc=0
-  for _att in 1 2 3 4; do
-    set +e
-    rsync -azP --partial --safe-links --no-devices --no-specials \
-      --exclude=.DS_Store --exclude=node_modules --exclude=.venv --exclude=__pycache__ \
-      --exclude=.next --exclude=.turbo --exclude=.pytest_cache --exclude=.mypy_cache \
-      -e "ssh -o BatchMode=yes -o ConnectTimeout=14" \
-      -- "${src_real}/" "${sync_host}:${remote_dest}/"
-    rs_rc=$?
-    set -e
-    if (( rs_rc == 0 )); then
-      break
-    fi
-    if (( rs_rc == 12 || rs_rc == 30 || rs_rc == 255 )) && (( _att < 4 )); then
-      sleep 1
-      continue
-    fi
-    return "$rs_rc"
-  done
   IMPORT_RESOLVED_REMOTE_DIR="$remote_dest"
   return 0
 }
@@ -2218,10 +2142,74 @@ else
   CLIENT_STATE_TS="0"
 fi
 
-REMOTE_SESSION_CMD="$(python3 - "$CD_CMD" "$SESSION" "$EXPLICIT_FLAG" "$FORCE_FRESH_SLOT" "$CLIENT_TAB_TOKEN" "$SAFE_CF_LOC" "$TMUX_INNER" "$WANT_MODE" "$REAP_WIZARD_SESSIONS_SH" "$FRONTIER_CLIENT_ID" "$LIVE_CLIENT_MOSH_SPIDS" "$DEAD_CLIENT_MOSH_SPIDS" "$CLIENT_STATE_TS" "$MODE" <<'PY'
+collect_dead_client_tabs() {
+  local cdir="$HOME/.frontier/clients"
+  [[ -d "$cdir" ]] || return 0
+  python3 - "$cdir" <<'PY' 2>/dev/null || true
+import json, os, re, subprocess, sys
+from pathlib import Path
+cdir = Path(sys.argv[1])
+dead = []
+for p in sorted(cdir.glob("tab-*.json"))[:32]:
+    try:
+        if p.is_symlink() or not p.is_file():
+            continue
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            continue
+    except Exception:
+        continue
+    tok = str(d.get("tab") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", tok):
+        continue
+    if bool(d.get("closed")):
+        dead.append(tok)
+        continue
+    pid = d.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        dead.append(tok)
+        continue
+    alive = True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        alive = False
+    except PermissionError:
+        alive = True
+    except OSError:
+        alive = True
+    if alive:
+        try:
+            ps = subprocess.run(
+                ["ps", "-ww", "-o", "args=", "-p", str(pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if ps.returncode == 0 and ps.stdout.strip() and ("cc-pty-wrap" not in ps.stdout and "frontier-shell" not in ps.stdout):
+                alive = False
+            elif ps.returncode == 0 and not ps.stdout.strip():
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                except OSError:
+                    pass
+        except Exception:
+            pass
+    if not alive:
+        dead.append(tok)
+if dead:
+    print(",".join(sorted(set(dead))))
+PY
+}
+
+DEAD_CLIENT_TABS="$(collect_dead_client_tabs)"
+REMOTE_SESSION_CMD="$(python3 - "$CD_CMD" "$SESSION" "$EXPLICIT_FLAG" "$FORCE_FRESH_SLOT" "$CLIENT_TAB_TOKEN" "$SAFE_CF_LOC" "$TMUX_INNER" "$WANT_MODE" "$REAP_WIZARD_SESSIONS_SH" "$FRONTIER_CLIENT_ID" "$LIVE_CLIENT_MOSH_SPIDS" "$DEAD_CLIENT_MOSH_SPIDS" "$CLIENT_STATE_TS" "$MODE" "$DEAD_CLIENT_TABS" <<'PY'
 import shlex, sys
 
-cd_cmd, base_sess, explicit_flag, fresh_flag, tab_token, cf_loc, tmux_inner, want_mode, reap_sh, client_id, live_spids_csv, dead_spids_csv, client_start_ts, transport_mode = sys.argv[1:15]
+cd_cmd, base_sess, explicit_flag, fresh_flag, tab_token, cf_loc, tmux_inner, want_mode, reap_sh, client_id, live_spids_csv, dead_spids_csv, client_start_ts, transport_mode, dead_tabs_csv = sys.argv[1:16]
 reap_mosh_py = r'''
 import glob, os, sys, time
 
@@ -2398,6 +2386,14 @@ reap_mosh_line = (
     if run_reap_mosh
     else "  :"
 )
+dead_tab_toks = [t for t in dead_tabs_csv.split(",") if t and all(c.isalnum() or c in "_-" for c in t)]
+detach_dead_tabs_line = (
+    "  if [ -x /usr/local/bin/cc-session-relay ]; then "
+    + "; ".join(f'/usr/local/bin/cc-session-relay --detach-tab {shlex.quote(t)} 2>/dev/null || true' for t in dead_tab_toks[:16])
+    + "; fi"
+    if dead_tab_toks
+    else "  :"
+)
 
 script = f"""export COLORTERM=truecolor
 _ORIG_UMASK="$(umask)"
@@ -2474,6 +2470,7 @@ TGT="$(
   exec 9>"$LOCK_FILE"
   flock -w 5 9 || true
 {reap_mosh_line}
+{detach_dead_tabs_line}
   if [ "{want_mode}" = "claude" ]; then
 {reap_sh}
   fi

@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""VPS-side native `from-mac` CLI — symmetrical partner to `to-mac`.
+
+Pulls files or folders of any size from the user's computer onto this Linux server
+over the encrypted reverse bridge socket (`$CC_MAC_BRIDGE_SOCK -> ~/.frontier/mac-bridge.sock`):
+  - `from-mac <mac_path...> [-d|--dest <server_dir>] [--json]`
+      Pulls 1+ files or folders. Zero prompt if inside a user-granted folder (`frontier share add`);
+      otherwise prompts once natively on the user's computer (with optional folder grant).
+  - `from-mac -l|--list [mac_dir] [--json]`
+      Lists granted Mac folders, or lists files/folders inside `<mac_dir>`.
+  - `from-mac --pick [-d|--dest <server_dir>] [--prompt "<reason>"] [--json]`
+      Opens a native Finder file/folder picker on the user's computer and uploads chosen items.
+  - `from-mac --self-test`
+      Runs local validation & bridge-protocol self-tests.
+"""
+from __future__ import annotations
+
+import json
+import os
+import posixpath
+import secrets
+import socket
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+SOCK_PATH = os.environ.get("CC_MAC_BRIDGE_SOCK") or f"/run/user/{os.getuid()}/mac-bridge.sock"
+DEFAULT_BRIDGE_TIMEOUT_S = 300.0
+DEFAULT_RETRY_SEC = 10.0
+
+FORBIDDEN_DEST_TOP = {".claude", ".ssh", ".claude.json", ".architect"}
+
+
+def _allowed_home_root() -> Path:
+    override = (os.environ.get("FRONTIER_FROM_MAC_HOME") or "").strip()
+    return Path(override).resolve() if override else Path("/home/claude").resolve()
+
+
+def _has_symlink_under(root: Path, target: Path) -> bool:
+    cur = target
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == root or cur == cur.parent:
+            break
+        cur = cur.parent
+    return False
+
+
+def resolve_server_dest(raw_dest: str, *, force_dir: bool = False) -> str:
+    """Resolve and validate optional server destination strictly under `/home/claude`."""
+    home_root = _allowed_home_root()
+    s = raw_dest.strip()
+    if not s or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise ValueError(f"Invalid destination path: {raw_dest!r}")
+    want_dir = force_dir or s.endswith("/")
+    if s == "~":
+        s = str(home_root)
+        want_dir = True
+    elif s.startswith("~/"):
+        s = str(home_root) + s[1:]
+    if not s.startswith("/"):
+        s = posixpath.join(os.getcwd(), s)
+    norm_s = posixpath.normpath(s)
+    cand = Path(norm_s)
+    if cand.exists() and cand.is_dir():
+        want_dir = True
+
+    # Verify containment and reject symlinks escaping home_root
+    try:
+        rel = cand.relative_to(home_root)
+    except ValueError as exc:
+        raise ValueError(f"Destination must stay inside {home_root}: {raw_dest}") from exc
+
+    if rel.parts:
+        top = rel.parts[0]
+        if top in FORBIDDEN_DEST_TOP:
+            raise ValueError(f"Destination points to a protected path: {norm_s}")
+        if top == ".frontier" and (len(rel.parts) < 2 or rel.parts[1] != "inbox"):
+            raise ValueError(f"Destination points to a protected path: {norm_s}")
+
+    # Check existing ancestor chain for symlinks
+    probe = cand
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if _has_symlink_under(home_root, probe):
+        raise ValueError(f"Symlink ancestor refused in destination: {norm_s}")
+    try:
+        probe.resolve(strict=True).relative_to(home_root)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Destination escapes {home_root}: {norm_s}") from exc
+
+    if want_dir:
+        cand.mkdir(parents=True, exist_ok=True)
+        if _has_symlink_under(home_root, cand):
+            raise ValueError(f"Symlink refused in destination: {norm_s}")
+        real_dir = cand.resolve(strict=True)
+        real_dir.relative_to(home_root)
+        return str(real_dir).rstrip("/") + "/"
+
+    parent = cand.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if _has_symlink_under(home_root, parent) or cand.is_symlink():
+        raise ValueError(f"Symlink refused in destination: {norm_s}")
+    real_parent = parent.resolve(strict=True)
+    real_parent.relative_to(home_root)
+    return str(real_parent / cand.name)
+
+
+def send_bridge_rpc(payload: dict, *, sock_path: str | None = None) -> dict:
+    sp = sock_path or os.environ.get("CC_MAC_BRIDGE_SOCK") or SOCK_PATH
+    try:
+        retry_sec = float(os.environ.get("CC_BRIDGE_RETRY_SEC") or str(DEFAULT_RETRY_SEC))
+    except ValueError:
+        retry_sec = DEFAULT_RETRY_SEC
+
+    if "req_id" not in payload:
+        payload = {**payload, "req_id": secrets.token_hex(16)}
+    wire = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+
+    conn_deadline = time.monotonic() + max(0.0, retry_sec)
+    total_deadline = time.monotonic() + DEFAULT_BRIDGE_TIMEOUT_S
+    last_err = "client bridge offline"
+    reconnects = 0
+
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                rem_t = max(2.0, total_deadline - time.monotonic())
+                s.settimeout(rem_t)
+                s.connect(sp)
+                s.sendall(wire)
+                s.shutdown(socket.SHUT_WR)
+                chunks: list[bytes] = []
+                while True:
+                    buf = s.recv(65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                if not raw:
+                    raise EOFError("empty bridge response")
+                resp = json.loads(raw)
+                if isinstance(resp, dict):
+                    return resp
+                raise ValueError("malformed bridge response")
+        except (OSError, EOFError, json.JSONDecodeError, ValueError) as exc:
+            last_err = str(exc)
+            now = time.monotonic()
+            if retry_sec <= 0.0:
+                return {"ok": False, "error": last_err}
+            # Allow reconnects across mid-transfer VPN drops as long as req_id is in-flight
+            if reconnects < 6 and now < total_deadline and (reconnects > 0 or now < conn_deadline):
+                reconnects += 1
+                time.sleep(min(1.5, 0.35 * reconnects))
+                continue
+            return {"ok": False, "error": last_err}
+
+
+def _fmt_size(n: int) -> str:
+    val = float(max(0, n))
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or u == "TB":
+            return f"{int(val)} {u}" if u == "B" else f"{val:.1f} {u}"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def print_usage() -> None:
+    print(
+        "Usage:\n"
+        "  from-mac <mac_path...> [-d|--dest <server_dir>] [--json]\n"
+        "  from-mac -l|--list [mac_dir] [--json]\n"
+        "  from-mac --pick [-d|--dest <server_dir>] [--prompt <reason>] [--json]\n"
+        "  from-mac --self-test\n"
+    )
+
+
+def self_test() -> int:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td).resolve()
+        home = root / "claude_home"
+        proj = home / "projects" / "app"
+        proj.mkdir(parents=True)
+        (home / ".ssh").mkdir()
+        (home / ".claude").mkdir()
+        old_home = os.environ.get("FRONTIER_FROM_MAC_HOME")
+        os.environ["FRONTIER_FROM_MAC_HOME"] = str(home)
+        try:
+            d1 = resolve_server_dest(str(proj / "inputs"), force_dir=True)
+            assert d1 == str(proj / "inputs") + "/", d1
+            assert (proj / "inputs").is_dir()
+
+            for bad in ("/etc/passwd", str(home / ".ssh" / "authorized_keys"), str(home / ".claude" / "settings.json"), str(home / ".frontier"), str(home / ".frontier") + "/", str(proj / ".." / ".." / ".ssh" / "x")):
+                try:
+                    resolve_server_dest(bad)
+                    raise AssertionError(f"Expected refusal for {bad}")
+                except ValueError:
+                    pass
+
+            # Reconnect / req_id coalescing mock bridge test (bind+listen synchronously before starting thread)
+            sock_p = root / "mock-bridge.sock"
+            seen_req_ids: list[str] = []
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_p))
+            srv.listen(4)
+            srv.settimeout(4.0)
+
+            def mock_srv() -> None:
+                try:
+                    for idx in range(2):
+                        conn, _ = srv.accept()
+                        with conn:
+                            req = json.loads(conn.recv(65536).decode("utf-8").strip())
+                            seen_req_ids.append(str(req.get("req_id") or ""))
+                            if idx == 0:
+                                # Simulate mid-transfer NAT drop (EOF without reply)
+                                continue
+                            conn.sendall(json.dumps({"ok": True, "remote_path": str(proj / "inputs" / "a.txt")}).encode("utf-8") + b"\n")
+                finally:
+                    srv.close()
+
+            thr = threading.Thread(target=mock_srv, daemon=True)
+            thr.start()
+            resp = send_bridge_rpc({"action": "request_from_mac", "path": "~/Desktop/a.txt"}, sock_path=str(sock_p))
+            thr.join(timeout=3.0)
+            assert resp.get("ok") is True, resp
+            assert len(seen_req_ids) == 2 and seen_req_ids[0] == seen_req_ids[1] and len(seen_req_ids[0]) == 32, seen_req_ids
+        finally:
+            if old_home is None:
+                os.environ.pop("FRONTIER_FROM_MAC_HOME", None)
+            else:
+                os.environ["FRONTIER_FROM_MAC_HOME"] = old_home
+
+    print("FROM_MAC_SELF_TEST_OK")
+    return 0
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print_usage()
+        return 0
+    if args == ["--self-test"]:
+        return self_test()
+
+    mode = "get"
+    as_json = False
+    dest_raw = ""
+    pick_prompt = ""
+    paths: list[str] = []
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-l", "--list"):
+            mode = "list"
+            i += 1
+        elif a == "--pick":
+            mode = "pick"
+            i += 1
+        elif a == "--json":
+            as_json = True
+            i += 1
+        elif a in ("-d", "--dest"):
+            if i + 1 >= len(args):
+                sys.stderr.write("Missing argument for --dest\n")
+                return 2
+            dest_raw = args[i + 1]
+            i += 2
+        elif a == "--prompt":
+            if i + 1 >= len(args):
+                sys.stderr.write("Missing argument for --prompt\n")
+                return 2
+            pick_prompt = args[i + 1]
+            i += 2
+        elif a == "--":
+            paths.extend(args[i + 1 :])
+            break
+        elif a.startswith("-"):
+            sys.stderr.write(f"Unknown option: {a}\n")
+            return 2
+        else:
+            paths.append(a)
+            i += 1
+
+    if mode == "list":
+        target = paths[0] if paths else ""
+        resp = send_bridge_rpc({"action": "list_from_mac", "path": target})
+        if as_json:
+            print(json.dumps(resp, ensure_ascii=False, indent=2))
+            return 0 if resp.get("ok") else 1
+        if not resp.get("ok"):
+            sys.stderr.write(f"from-mac: {resp.get('error') or 'failed'}\n")
+            return 1
+        if resp.get("mode") == "grants":
+            grants = resp.get("grants") or []
+            if not grants:
+                print(
+                    "No Mac folders pre-granted yet. Run `from-mac --pick` to open Finder on the user's computer, "
+                    "or `from-mac \"~/Desktop/<folder>/<file>\"` to request approval (or ask the user to run `frontier share add <folder>`)."
+                )
+                return 0
+            for g in grants:
+                print(f"{g.get('display', '')}  (granted, read-only)")
+            return 0
+        entries = resp.get("entries") or []
+        print(f"# {resp.get('display', target)} ({len(entries)} items)")
+        for e in entries:
+            kind = "dir " if e.get("type") == "dir" else "file"
+            sz = "-" if e.get("type") == "dir" else _fmt_size(int(e.get("size") or 0))
+            print(f"{kind}  {sz:>10}  {e.get('name', '')}")
+        if resp.get("truncated"):
+            print("... (truncated at 500 entries)")
+        return 0
+
+    if mode == "pick":
+        resolved_dest = ""
+        if dest_raw:
+            try:
+                resolved_dest = resolve_server_dest(dest_raw, force_dir=True)
+            except ValueError as exc:
+                sys.stderr.write(f"from-mac: {exc}\n")
+                return 2
+        payload: dict[str, object] = {"action": "pick_from_mac"}
+        if resolved_dest:
+            payload["dest"] = resolved_dest
+        if pick_prompt:
+            payload["prompt"] = pick_prompt
+        resp = send_bridge_rpc(payload)
+        if as_json:
+            print(json.dumps(resp, ensure_ascii=False, indent=2))
+            return 0 if resp.get("ok") else 1
+        if not resp.get("ok"):
+            sys.stderr.write(f"from-mac: {resp.get('error') or 'cancelled'}\n")
+            return 1
+        for rp in resp.get("remote_paths") or []:
+            print(rp)
+        return 0
+
+    # Default mode: get 1+ files or directories from Mac
+    if not paths:
+        print_usage()
+        return 2
+
+    resolved_dest = ""
+    if dest_raw:
+        try:
+            resolved_dest = resolve_server_dest(dest_raw, force_dir=(len(paths) > 1))
+        except ValueError as exc:
+            sys.stderr.write(f"from-mac: {exc}\n")
+            return 2
+
+    results: list[dict] = []
+    for raw_p in paths:
+        payload = {"action": "request_from_mac", "path": raw_p}
+        if resolved_dest:
+            payload["dest"] = resolved_dest
+        resp = send_bridge_rpc(payload)
+        if not resp.get("ok"):
+            if as_json:
+                print(json.dumps({"ok": False, "path": raw_p, "error": resp.get("error") or "failed", "uploaded": results}, ensure_ascii=False, indent=2))
+            else:
+                sys.stderr.write(f"from-mac: {raw_p}: {resp.get('error') or 'failed'}\n")
+            return 1
+        results.append(resp)
+        if not as_json:
+            print(resp.get("remote_path", ""))
+
+    if as_json:
+        print(json.dumps({"ok": True, "uploaded": results}, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

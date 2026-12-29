@@ -107,6 +107,11 @@ if [[ -f "$PREV_DIR/vps/bin/code" ]]; then
   done
 fi
 [[ -f "$PREV_DIR/vps/bin/pbcopy" ]] && install -m 755 "$PREV_DIR/vps/bin/pbcopy" /usr/local/bin/pbcopy
+if [[ -f "$PREV_DIR/vps/bin/from-mac" ]]; then
+  install -m 755 "$PREV_DIR/vps/bin/from-mac" /usr/local/bin/from-mac
+else
+  rm -f /usr/local/bin/from-mac
+fi
 [[ -f "$PREV_DIR/vps/bin/pbpaste" ]] && install -m 755 "$PREV_DIR/vps/bin/pbpaste" /usr/local/bin/pbpaste
 [[ -f "$PREV_DIR/vps/bin/cc-notify" ]] && install -m 755 "$PREV_DIR/vps/bin/cc-notify" /usr/local/bin/cc-notify
 [[ -f "$PREV_DIR/vps/bin/cc-prompt-guard.py" ]] && install -m 755 "$PREV_DIR/vps/bin/cc-prompt-guard.py" /usr/local/bin/cc-prompt-guard.py
@@ -203,6 +208,7 @@ if [[ -f "$PREV_DIR/iac/configs/tmux.conf" && -n "$RB_SAFE_WRITE" ]]; then
     -e "s|__EXPECTED_TZ__|${_RB_TZ}|g" \
     "$PREV_DIR/iac/configs/tmux.conf" > "$STAGE_DIR/tmux.conf"
   /usr/bin/python3 -I "$RB_SAFE_WRITE" "$STAGE_DIR/tmux.conf" /home/claude ".tmux.conf" 644 claude:claude --dir-uid-gid claude:claude
+  sudo -u claude tmux source-file /home/claude/.tmux.conf 2>/dev/null || true
 fi
 if [[ -f "$PREV_DIR/vps/bin/cc-cua-mcp" ]]; then
   sudo -u claude -H python3 -I - <<'MCP_RESTORE_PY'

@@ -29,6 +29,27 @@ struct ServerProject: Codable {
     var path: String
 }
 
+struct ActiveFolderTransfer: Codable {
+    var slug: String
+    var remoteDir: String
+    var pid: Int
+    var state: String
+    var percent: Int
+    var transferredBytes: Int64
+    var totalBytes: Int64
+    var rateText: String?
+}
+
+struct SharedMacDirEntry: Codable {
+    var path: String
+    var display: String?
+    var addedEpoch: Int?
+}
+
+struct SharedMacDirsFile: Codable {
+    var dirs: [SharedMacDirEntry]
+}
+
 struct FrontierStatus: Codable {
     var online: Bool
     var rttMs: Int?
@@ -689,6 +710,115 @@ func isValidSessionName(_ name: String) -> Bool {
         if !ok { return false }
     }
     return true
+}
+
+func isValidTransferSlug(_ slug: String) -> Bool {
+    guard !slug.isEmpty, slug.count <= 64 else { return false }
+    for (idx, sc) in slug.unicodeScalars.enumerated() {
+        let v = sc.value
+        let isAlnum = (v >= 0x30 && v <= 0x39)
+            || (v >= 0x41 && v <= 0x5A)
+            || (v >= 0x61 && v <= 0x7A)
+        if idx == 0 {
+            if !isAlnum { return false }
+        } else if !isAlnum && v != 0x5F && v != 0x2D {
+            return false
+        }
+    }
+    return true
+}
+
+@_silgen_name("flock")
+private func frontierFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+func isUploadLockHeld(_ lockPath: String) -> Bool {
+    let fd = Darwin.open(lockPath, O_RDWR | O_NOFOLLOW)
+    guard fd >= 0 else { return false }
+    defer { Darwin.close(fd) }
+    if frontierFlock(fd, LOCK_EX | LOCK_NB) == 0 {
+        _ = frontierFlock(fd, LOCK_UN)
+        return false
+    }
+    return errno == EWOULDBLOCK || errno == EAGAIN
+}
+
+func loadActiveFolderTransfers() -> [ActiveFolderTransfer] {
+    let dir = "\(FRONTIER_DIR)/transfers"
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
+        return []
+    }
+    var out: [ActiveFolderTransfer] = []
+    for name in names where name.hasSuffix(".json") {
+        let full = "\(dir)/\(name)"
+        var st = stat()
+        guard lstat(full, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: full)),
+              let t = try? JSONDecoder().decode(ActiveFolderTransfer.self, from: data) else {
+            continue
+        }
+        guard t.state == "running" || t.state == "starting",
+              isValidTransferSlug(t.slug),
+              isValidServerDirPath(t.remoteDir),
+              t.pid > 1 else {
+            continue
+        }
+        guard Darwin.kill(pid_t(t.pid), 0) == 0 || errno == EPERM else { continue }
+        guard isUploadLockHeld("\(dir)/\(t.slug).lock") else { continue }
+        out.append(t)
+    }
+    return out.sorted { $0.slug.localizedCaseInsensitiveCompare($1.slug) == .orderedAscending }
+}
+
+func loadSharedMacDirs() -> [SharedMacDirEntry] {
+    let path = "\(FRONTIER_DIR)/shared-mac-dirs.json"
+    var st = stat()
+    guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        return []
+    }
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let decoded = try? JSONDecoder().decode(SharedMacDirsFile.self, from: data) else {
+        return []
+    }
+    let fm = FileManager.default
+    var out: [SharedMacDirEntry] = []
+    for entry in decoded.dirs {
+        guard !entry.path.isEmpty, entry.path.hasPrefix("/") else { continue }
+        guard entry.path.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else { continue }
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: entry.path, isDirectory: &isDir), isDir.boolValue else { continue }
+        if let attrs = try? fm.attributesOfItem(atPath: entry.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            continue
+        }
+        out.append(entry)
+    }
+    return out
+}
+
+func formatTransferTitle(_ t: ActiveFolderTransfer) -> String {
+    let pct = max(0, min(100, t.percent))
+    let total = max(Int64(0), t.totalBytes)
+    let done = max(Int64(0), min(total > 0 ? total : t.transferredBytes, t.transferredBytes))
+    let sizePart: String
+    if total >= 1024 * 1024 * 1024 {
+        let d = Double(done) / (1024.0 * 1024.0 * 1024.0)
+        let tot = Double(total) / (1024.0 * 1024.0 * 1024.0)
+        let u = tr("ГБ", "GB")
+        sizePart = String(format: "%.1f / %.1f %@", d, tot, u)
+    } else if total >= 1024 * 1024 {
+        let d = Double(done) / (1024.0 * 1024.0)
+        let tot = Double(total) / (1024.0 * 1024.0)
+        let u = tr("МБ", "MB")
+        sizePart = String(format: "%.1f / %.1f %@", d, tot, u)
+    } else {
+        let d = Double(done) / 1024.0
+        let tot = Double(total) / 1024.0
+        let u = tr("КБ", "KB")
+        sizePart = String(format: "%.0f / %.0f %@", d, tot, u)
+    }
+    let rate = (t.rateText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let rateSuffix = rate.isEmpty ? "" : " · \(rate)"
+    return "↑ \(t.slug) · \(pct)% (\(sizePart)\(rateSuffix))"
 }
 
 func isValidServerDirPath(_ path: String) -> Bool {
@@ -2532,6 +2662,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         updateStatusBarAppearance()
 
         let showDiagnostics = NSEvent.modifierFlags.contains(.option)
+        let activeTransfers = loadActiveFolderTransfers()
         let country = localizedCountryName(st?.targetLoc ?? readTargetEnv()["CC_EXPECTED_CF_LOC"] ?? "VPS")
         let allDetails: [TmuxSessionDetail] = {
             guard let st = st, st.online else { return [] }
@@ -2546,6 +2677,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         // State 2: Offline
         guard let st = st, st.online else {
             addDisabled(menu, "\(country) · \(tr("нет связи", "Offline"))")
+            addActiveTransfersSection(to: menu, transfers: activeTransfers, openFolderOnClick: false)
             menu.addItem(NSMenuItem.separator())
             menu.addItem(makeItem(tr("Переподключить", "Reconnect"), action: #selector(forceReconnect)))
             if showDiagnostics {
@@ -2565,6 +2697,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             if !st.hygieneOk {
                 menu.addItem(makeItem(tr("Проверить сервер…", "Check Server…"), action: #selector(openHygieneCheck)))
             }
+            addActiveTransfersSection(to: menu, transfers: activeTransfers, openFolderOnClick: false)
             menu.addItem(NSMenuItem.separator())
             menu.addItem(makeItem(tr("Войти в Claude…", "Sign in to Claude…"), action: #selector(openLoginInTerminal)))
             menu.addItem(makeItem("claude.ai", action: #selector(openAuthBrowser)))
@@ -2649,6 +2782,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             }
         }
 
+        addActiveTransfersSection(to: menu, transfers: activeTransfers, openFolderOnClick: true)
+
         menu.addItem(NSMenuItem.separator())
 
         let newTermItem = makeItem(tr("Новый терминал", "New Terminal"), action: #selector(openPrimaryTerminal))
@@ -2696,10 +2831,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         browseItem.keyEquivalentModifierMask = [.command]
         folderSub.addItem(browseItem)
         folderSub.addItem(makeItem(tr("Загрузить папку с Mac…", "Upload Folder from Mac…"), action: #selector(uploadMacFolderAndOpen)))
+        folderSub.addItem(NSMenuItem.separator())
+        folderSub.addItem(makeItem(tr("Дать серверу доступ к папке Mac…", "Grant Server Access to Mac Folder…"), action: #selector(grantMacFolderToServer)))
 
         let folderParent = NSMenuItem(title: tr("Открыть папку", "Open Folder"), action: nil, keyEquivalent: "")
         folderParent.submenu = folderSub
         menu.addItem(folderParent)
+
+        let sharedMacDirs = loadSharedMacDirs()
+        if !sharedMacDirs.isEmpty {
+            let sharedSub = NSMenu()
+            for entry in sharedMacDirs {
+                let label = (entry.display?.isEmpty == false) ? entry.display! : displayTildePath(entry.path)
+                let revItem = makeItem(label, action: #selector(revealSharedMacFolder(_:)))
+                revItem.representedObject = entry.path
+                sharedSub.addItem(revItem)
+
+                let revokeAlt = makeItem(
+                    tr("Закрыть доступ к «\(label)»", "Revoke Access to “\(label)”"),
+                    action: #selector(revokeSharedMacFolder(_:))
+                )
+                revokeAlt.keyEquivalentModifierMask = [.option]
+                revokeAlt.isAlternate = true
+                revokeAlt.representedObject = entry.path
+                sharedSub.addItem(revokeAlt)
+            }
+            sharedSub.addItem(NSMenuItem.separator())
+            sharedSub.addItem(makeItem(tr("Дать доступ к папке…", "Grant Folder Access…"), action: #selector(grantMacFolderToServer)))
+            sharedSub.addItem(makeItem(tr("Закрыть доступ ко всем", "Revoke All"), action: #selector(clearAllSharedMacFolders)))
+            let sharedParent = NSMenuItem(
+                title: "\(tr("Доступ к папкам Mac", "Shared Mac Folders")) (\(sharedMacDirs.count))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            sharedParent.submenu = sharedSub
+            menu.addItem(sharedParent)
+        }
 
         menu.addItem(makeItem("claude.ai", action: #selector(openAuthBrowser)))
 
@@ -2748,6 +2915,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         menu.addItem(makeItem(tr("Выключить Frontier", "Turn Off Frontier"), action: #selector(toggleServerRouting)))
         if showDiagnostics {
             addHideIconItem(to: menu)
+        }
+    }
+
+    func addActiveTransfersSection(to menu: NSMenu, transfers: [ActiveFolderTransfer], openFolderOnClick: Bool) {
+        guard !transfers.isEmpty else { return }
+        menu.addItem(NSMenuItem.separator())
+        for t in transfers.prefix(5) {
+            let item: NSMenuItem
+            if openFolderOnClick {
+                item = makeItem(formatTransferTitle(t), action: #selector(openServerProjectFolder(_:)))
+                item.representedObject = t.remoteDir
+            } else {
+                item = makeItem(formatTransferTitle(t), action: #selector(watchFolderUpload(_:)))
+                item.representedObject = t.slug
+            }
+            menu.addItem(item)
+
+            let cancelAlt = makeItem(
+                tr("Остановить загрузку «\(t.slug)»", "Cancel Upload “\(t.slug)”"),
+                action: #selector(cancelFolderUpload(_:))
+            )
+            cancelAlt.keyEquivalentModifierMask = [.option]
+            cancelAlt.isAlternate = true
+            cancelAlt.representedObject = t.slug
+            menu.addItem(cancelAlt)
         }
     }
 
@@ -2964,7 +3156,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     }
 
     @objc func openHygieneCheck() {
-        let cmd = "\(shellQuote(resolveHelper("frontier"))) hygiene; read -r -p 'Enter…' _"
+        let cmd = "\(shellQuote(resolveHelper("frontier"))) hygiene; printf 'Enter… '; read -r _"
         DispatchQueue.global(qos: .userInitiated).async { _ = openCommandInTerminal(cmd) }
     }
 
@@ -3111,8 +3303,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         panel.canCreateDirectories = false
         panel.prompt = tr("Загрузить и открыть", "Upload & Open")
         panel.message = tr(
-            "Выберите папку на Mac — односторонняя копия загрузится в /home/claude/projects/ на сервере.",
-            "Choose a folder on this Mac — a one-way copy will upload to /home/claude/projects/ on the server."
+            "Выберите папку на Mac — односторонняя копия загрузится в /home/claude/projects/ на сервере (идёт в фоне и докачивается при повторе).",
+            "Choose a folder on this Mac — a one-way copy uploads to /home/claude/projects/ on the server (runs in background and resumes automatically)."
         )
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let localPath = url.path
@@ -3160,8 +3352,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             let rel = String(realPath.dropFirst(homeReal.count + 1))
             relParts = rel.split(separator: "/").map(String.init)
             if relParts.isEmpty { return false }
-            if relParts.count == 1 && protectedTopDirs.contains(relParts[0]) { return false }
-            if relParts[0] == "Library" || relParts[0] == "Applications" { return false }
+            if relParts[0] == "Applications" { return false }
+            if relParts[0] == "Library" {
+                let safeLib: Bool
+                if relParts.count >= 4 && (relParts[1] == "Mobile Documents" || relParts[1] == "CloudStorage") {
+                    safeLib = true
+                } else if relParts.count >= 4 && relParts[1] == "Application Support" && relParts[2] == "Telegram Desktop" && relParts[3] == "chatexport" {
+                    safeLib = true
+                } else {
+                    safeLib = false
+                }
+                if !safeLib { return false }
+            } else if relParts.count == 1 && protectedTopDirs.contains(relParts[0]) {
+                return false
+            }
         } else {
             relParts = realPath.split(separator: "/").map(String.init)
             if relParts.isEmpty { return false }
@@ -3169,9 +3373,100 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         for seg in relParts {
             if seg.isEmpty || seg.hasPrefix(".") || forbiddenSegments.contains(seg) { return false }
             let low = seg.lowercased()
-            if forbiddenSuffixes.contains(where: { low.hasSuffix($0) }) { return false }
+            if low == "tdata" || low == "keychains" || forbiddenSuffixes.contains(where: { low.hasSuffix($0) }) { return false }
         }
         return true
+    }
+
+    @objc func grantMacFolderToServer() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.resolvesAliases = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.prompt = tr("Разрешить доступ", "Grant Access")
+        panel.message = tr(
+            "Агент на сервере сможет читать и подгружать файлы из этой папки командой from-mac (без скрытых файлов, секретов и симлинков; только чтение).",
+            "Your server agent will be able to list and pull files from this folder via from-mac (read-only; dotfiles, secrets, and symlinks excluded)."
+        )
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let localPath = url.path
+        if !isAllowedLocalUploadDir(localPath) {
+            showNativeErrorAlert(
+                tr("Эту папку нельзя открыть для сервера", "Folder Not Allowed"),
+                tr("Выберите конкретную рабочую папку проекта или материалов, а не системную, скрытую или домашнюю директорию.", "Choose a specific project or materials folder rather than a system, hidden, or top-level home directory.")
+            )
+            return
+        }
+        setTransientBadge("arrow.triangle.2.circlepath")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (rc, out) = runProcess(
+                "/usr/bin/python3",
+                args: ["-I", resolveHelper("cc-mac-bridge.py"), "--share-cli", "add", localPath],
+                timeoutSec: 8.0
+            )
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.4)
+                } else {
+                    self.clearTransientBadge()
+                    self.showNativeErrorAlert(
+                        tr("Не удалось открыть доступ к папке", "Could Not Share Folder"),
+                        out.isEmpty ? localPath : out
+                    )
+                }
+            }
+        }
+    }
+
+    @objc func revealSharedMacFolder(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String, !path.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = runProcess("/usr/bin/open", args: ["-R", path], timeoutSec: 4.0)
+        }
+    }
+
+    @objc func revokeSharedMacFolder(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String, !path.isEmpty else { return }
+        setTransientBadge("arrow.triangle.2.circlepath")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (rc, _) = runProcess(
+                "/usr/bin/python3",
+                args: ["-I", resolveHelper("cc-mac-bridge.py"), "--share-cli", "remove", path],
+                timeoutSec: 8.0
+            )
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.2)
+                } else {
+                    self.clearTransientBadge()
+                }
+            }
+        }
+    }
+
+    @objc func clearAllSharedMacFolders() {
+        setTransientBadge("arrow.triangle.2.circlepath")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (rc, _) = runProcess(
+                "/usr/bin/python3",
+                args: ["-I", resolveHelper("cc-mac-bridge.py"), "--share-cli", "clear"],
+                timeoutSec: 8.0
+            )
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.2)
+                } else {
+                    self.clearTransientBadge()
+                }
+            }
+        }
     }
 
     func focusExistingSessionTerminal(_ sessionName: String, exactOnly: Bool) -> Bool {
@@ -3192,7 +3487,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                                 set ttl to ""
                                 try
                                     set ttl to (custom title of t)
-                                    if t is selected tab of w then
+                                    if (selected of t) is true then
                                         set ttl to ttl & " " & (name of w)
                                     end if
                                 end try
@@ -3209,7 +3504,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                                         end repeat
                                     end if
                                     if matched then
-                                        set selected tab of w to t
+                                        set selected of t to true
                                         set index of w to 1
                                         activate
                                         return "FOUND"
@@ -3355,6 +3650,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
             if rc == 0 && out == "FOUND" { return true }
         }
         return false
+    }
+
+    @objc func watchFolderUpload(_ sender: NSMenuItem) {
+        guard let slug = sender.representedObject as? String, isValidTransferSlug(slug) else { return }
+        let cmd = "\(shellQuote(resolveHelper("frontier"))) upload watch \(shellQuote(slug)); printf 'Enter… '; read -r _"
+        DispatchQueue.global(qos: .userInitiated).async { _ = openCommandInTerminal(cmd) }
+    }
+
+    @objc func cancelFolderUpload(_ sender: NSMenuItem) {
+        guard let slug = sender.representedObject as? String, isValidTransferSlug(slug) else { return }
+        setTransientBadge("arrow.triangle.2.circlepath")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (rc, _) = runProcess("/usr/bin/python3", args: [resolveHelper("cc-folder-upload.py"), "--cancel", slug], timeoutSec: 8.0)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if rc == 0 {
+                    self.flashBadge("checkmark.circle.fill", tint: .systemGreen, clearAfter: 1.2)
+                } else {
+                    self.clearTransientBadge()
+                }
+            }
+        }
     }
 
     @objc func openTmuxSession(_ sender: NSMenuItem) {
