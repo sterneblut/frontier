@@ -1035,8 +1035,8 @@ def _read_vps_link_health() -> dict:
 def _poke_vps_link_sigusr1() -> bool:
     """Send SIGUSR1 to live cc-vps-link supervisor for non-destructive in-process probe/heal.
 
-    Returns False if process is absent or its health file has not updated for >90s (deadlocked),
-    allowing the caller to fall back to a clean service restart.
+    Handles post-sleep >90s staleness by polling whether SIGUSR1 refreshes updatedEpoch within
+    0.80s; returns False only if the process is absent or genuinely deadlocked.
     """
     if not hasattr(signal, "SIGUSR1"):
         return False
@@ -1045,8 +1045,6 @@ def _poke_vps_link_sigusr1() -> bool:
     if not isinstance(pid, int) or pid <= 1:
         return False
     upd = float(h.get("updatedEpoch") or 0.0)
-    if upd > 0.0 and (time.time() - upd) > 90.0:
-        return False
     try:
         ps = subprocess.run(
             ["ps", "-ww", "-o", "args=", "-p", str(pid)],
@@ -1057,7 +1055,20 @@ def _poke_vps_link_sigusr1() -> bool:
         if ps.returncode != 0 or "cc-vps-link" not in ps.stdout:
             return False
         os.kill(pid, signal.SIGUSR1)
-        return True
+        if upd > 0.0 and (time.time() - upd) <= 90.0:
+            return True
+        poll_dl = time.monotonic() + 0.80
+        while time.monotonic() < poll_dl:
+            time.sleep(0.05)
+            h2 = _read_vps_link_health()
+            if not h2:
+                continue
+            if h2.get("pid") != pid:
+                return False
+            upd2 = float(h2.get("updatedEpoch") or 0.0)
+            if upd2 > 0.0 and (time.time() - upd2) <= 10.0:
+                return True
+        return False
     except OSError:
         return False
     except Exception:

@@ -330,13 +330,30 @@ func pokeVpsLinkSupervisor() -> Bool {
         return false
     }
     let upd: Double = (obj["updatedEpoch"] as? Double) ?? Double((obj["updatedEpoch"] as? Int) ?? 0)
-    if upd > 0.0 && (Date().timeIntervalSince1970 - upd) > 90.0 {
-        return false
-    }
     let pid = pid_t(pidNum)
     let (rc, out) = runProcess("/bin/ps", args: ["-ww", "-o", "args=", "-p", String(pid)], timeoutSec: 1.5, mergeStderr: false)
     guard rc == 0, out.contains("cc-vps-link") else { return false }
-    return Darwin.kill(pid, SIGUSR1) == 0
+    guard Darwin.kill(pid, SIGUSR1) == 0 else { return false }
+    if upd > 0.0 && (Date().timeIntervalSince1970 - upd) <= 90.0 {
+        return true
+    }
+    // Stale (>90s, e.g. immediately after laptop sleep): poll briefly until event loop refreshes updatedEpoch
+    let deadline = Date().addingTimeInterval(0.80)
+    while Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.05)
+        guard let data2 = try? Data(contentsOf: URL(fileURLWithPath: healthPath)),
+              let obj2 = try? JSONSerialization.jsonObject(with: data2) as? [String: Any] else {
+            continue
+        }
+        guard let pid2 = obj2["pid"] as? Int, pid2 == pidNum else {
+            return false
+        }
+        let upd2: Double = (obj2["updatedEpoch"] as? Double) ?? Double((obj2["updatedEpoch"] as? Int) ?? 0)
+        if upd2 > 0.0 && (Date().timeIntervalSince1970 - upd2) <= 10.0 {
+            return true
+        }
+    }
+    return false
 }
 
 func activeInterfaceIPv4Signature() -> String {

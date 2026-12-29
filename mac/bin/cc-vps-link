@@ -316,6 +316,17 @@ def run_supervisor(
                 )
                 sleep_dl = time.monotonic() + backoff_s
                 while not stop_requested and time.monotonic() < sleep_dl:
+                    if poke_requested:
+                        poke_requested = False
+                        write_health_file(
+                            alive=False,
+                            sid=cur_sid,
+                            last_pong_epoch=last_pong_epoch,
+                            rtt_ms=last_rtt_ms,
+                            reconnects=reconnects,
+                            health_path=health_path,
+                        )
+                        break
                     time.sleep(0.1)
                 backoff_s = min(4.0, backoff_s * 1.8)
                 reconnects += 1
@@ -331,6 +342,8 @@ def run_supervisor(
             spawn_mono = time.monotonic()
             ready = False
             last_pong_mono = spawn_mono
+            last_health_write_mono = spawn_mono
+            last_health_write_wall = time.time()
             pending_ping_id: str | None = None
             pending_ping_mono: float | None = None
             pending_ping_timeout = heartbeat_timeout_s
@@ -349,6 +362,7 @@ def run_supervisor(
             try:
                 while not stop_requested and not child_dead:
                     now = time.monotonic()
+                    wall_now = time.time()
                     if proc.poll() is not None:
                         child_dead = True
                         break
@@ -357,18 +371,37 @@ def run_supervisor(
                         child_dead = True
                         break
 
-                    if ready:
-                        if poke_requested and pending_ping_mono is None:
+                    if (
+                        poke_requested
+                        or (now - last_health_write_mono) >= 15.0
+                        or abs(wall_now - last_health_write_wall) >= 20.0
+                    ):
+                        write_health_file(
+                            alive=ready,
+                            sid=cur_sid,
+                            last_pong_epoch=last_pong_epoch,
+                            rtt_ms=last_rtt_ms,
+                            reconnects=reconnects,
+                            health_path=health_path,
+                        )
+                        last_health_write_mono = now
+                        last_health_write_wall = wall_now
+                        if not ready:
                             poke_requested = False
-                            pending_ping_id = str(int(now * 1000))
-                            pending_ping_mono = now
-                            pending_ping_timeout = poke_timeout_s
-                            try:
-                                proc.stdin.write(f"PING {pending_ping_id}\n".encode("ascii"))
-                                proc.stdin.flush()
-                            except OSError:
-                                child_dead = True
-                                break
+
+                    if ready:
+                        if poke_requested:
+                            poke_requested = False
+                            if pending_ping_mono is None:
+                                pending_ping_id = str(int(now * 1000))
+                                pending_ping_mono = now
+                                pending_ping_timeout = poke_timeout_s
+                                try:
+                                    proc.stdin.write(f"PING {pending_ping_id}\n".encode("ascii"))
+                                    proc.stdin.flush()
+                                except OSError:
+                                    child_dead = True
+                                    break
                         elif pending_ping_mono is None and (now - last_pong_mono) >= heartbeat_interval_s:
                             pending_ping_id = str(int(now * 1000))
                             pending_ping_mono = now
@@ -431,6 +464,8 @@ def run_supervisor(
                                         reconnects=reconnects,
                                         health_path=health_path,
                                     )
+                                    last_health_write_mono = now_rx
+                                    last_health_write_wall = last_pong_epoch
                                 elif line.startswith("PONG "):
                                     tok = line[5:].strip()
                                     if pending_ping_mono is not None and (not pending_ping_id or tok == pending_ping_id):
@@ -447,6 +482,8 @@ def run_supervisor(
                                         reconnects=reconnects,
                                         health_path=health_path,
                                     )
+                                    last_health_write_mono = now_rx
+                                    last_health_write_wall = last_pong_epoch
             finally:
                 _terminate_child(proc)
 
@@ -467,6 +504,14 @@ def run_supervisor(
             while not stop_requested and time.monotonic() < sleep_dl:
                 if poke_requested:
                     poke_requested = False
+                    write_health_file(
+                        alive=False,
+                        sid=cur_sid,
+                        last_pong_epoch=last_pong_epoch,
+                        rtt_ms=last_rtt_ms,
+                        reconnects=reconnects,
+                        health_path=health_path,
+                    )
                     break
                 time.sleep(min(0.1, max(0.01, sleep_dl - time.monotonic())))
             backoff_s = min(4.0, backoff_s * 1.7)
@@ -630,6 +675,25 @@ def self_test() -> int:
                 time.sleep(0.05)
             assert got_poked_recover, f"Supervisor failed to recover blackholed child in-process: {health_p.read_text() if health_p.is_file() else 'missing'}"
             assert sup_proc.poll() is None, "Supervisor process must stay alive (same PID, zero daemon restarts)"
+
+            # 3. Post-sleep stale updatedEpoch (-3600s) MUST refresh immediately on SIGUSR1
+            hd_stale = json.loads(health_p.read_text(encoding="utf-8"))
+            hd_stale["updatedEpoch"] = int(time.time()) - 3600
+            health_p.write_text(json.dumps(hd_stale) + "\n", encoding="utf-8")
+            os.kill(sup_proc.pid, signal.SIGUSR1)
+            wake_dl = time.monotonic() + 1.0
+            refreshed = False
+            while time.monotonic() < wake_dl:
+                try:
+                    hd2 = json.loads(health_p.read_text(encoding="utf-8"))
+                    if (time.time() - float(hd2.get("updatedEpoch") or 0.0)) <= 5.0:
+                        refreshed = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.03)
+            assert refreshed, "SIGUSR1 did not refresh stale post-sleep updatedEpoch"
+            assert sup_proc.poll() is None
         finally:
             sup_proc.terminate()
             sup_proc.wait(timeout=3.0)

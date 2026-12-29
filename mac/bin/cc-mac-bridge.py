@@ -2338,8 +2338,6 @@ def _poke_vps_link_sigusr1() -> bool:
         if not isinstance(pid, int) or pid <= 1:
             return False
         upd = float(data.get("updatedEpoch") or 0.0)
-        if upd > 0.0 and (time.time() - upd) > 90.0:
-            return False
         ps = subprocess.run(
             ["ps", "-ww", "-o", "args=", "-p", str(pid)],
             stdin=subprocess.DEVNULL,
@@ -2350,7 +2348,23 @@ def _poke_vps_link_sigusr1() -> bool:
         if ps.returncode != 0 or "cc-vps-link" not in ps.stdout:
             return False
         os.kill(pid, _sig.SIGUSR1)
-        return True
+        if upd > 0.0 and (time.time() - upd) <= 90.0:
+            return True
+        poll_dl = time.monotonic() + 0.80
+        while time.monotonic() < poll_dl:
+            time.sleep(0.05)
+            try:
+                if not hp.is_file() or hp.is_symlink():
+                    continue
+                d2 = json.loads(hp.read_text(encoding="utf-8"))
+                if not isinstance(d2, dict) or d2.get("pid") != pid:
+                    return False
+                upd2 = float(d2.get("updatedEpoch") or 0.0)
+                if upd2 > 0.0 and (time.time() - upd2) <= 10.0:
+                    return True
+            except Exception:
+                continue
+        return False
     except Exception:
         return False
 

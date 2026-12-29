@@ -3575,7 +3575,7 @@ elif args and args[0] == "kill-session":
         self.assertIn("--partial", push_src)
         self.assertIn("RS_RC == 12 || RS_RC == 30 || RS_RC == 255", push_src)
         self.assertIn("PULL_RC == 12 || PULL_RC == 30 || PULL_RC == 255", cli_src)
-        self.assertIn("for _ in range(6):", fs_src)
+        self.assertIn("for _ in range(12):", fs_src)
         self.assertIn("poke_vps_link_sigusr1()", fs_src)
         self.assertIn('"req_id": secrets.token_hex(16)', xdg_src)
         self.assertIn("CC_BRIDGE_RETRY_SEC", xdg_src)
@@ -4777,6 +4777,23 @@ elif args and args[0] == "kill-session":
                 if p_rb.poll() is None:
                     p_rb.kill()
                     p_rb.wait(timeout=2)
+                # Reap any detached local test relay daemons spawned inside td_rp (e.g. boot_a after simulated reboot)
+                try:
+                    import signal as _sig_rb
+                    ps_rb = subprocess.run(
+                        ["ps", "-ww", "-eo", "pid=,args="],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2.0,
+                    )
+                    for ln_rb in ps_rb.stdout.splitlines():
+                        if "--daemon" in ln_rb and str(td_rp) in ln_rb:
+                            parts_rb = ln_rb.strip().split(None, 1)
+                            if parts_rb and parts_rb[0].isdigit():
+                                try:
+                                    os.kill(int(parts_rb[0]), _sig_rb.SIGTERM)
+                                except OSError:
+                                    pass
+                except Exception:
+                    pass
 
         # 9. Pass-3 Red-Team regressions in cc-pty-wrap.py:
         #    fresh oldest_unacked_tx_mono on WELCOME, pending_ping_mono standby guard,
@@ -4786,6 +4803,99 @@ elif args and args[0] == "kill-session":
         self.assertEqual(pw_src_w12.count("cli_tx_head == cli_tx_base and pending_ping_mono is None:"), 2)
         self.assertIn("os.killpg(self.proc.pid, signal.SIGTERM)", pw_src_w12)
         self.assertIn("if orig_active is not None and orig_active is active and orig_active.out_fd in rr:", pw_src_w12)
+
+    def test_wave13_post_sleep_wake_lock_gc_and_clean_daemons(self):
+        import time
+
+        # 1. `_gc_stale_locks` removes >600s orphan fr-*.lock files and preserves fresh / live-.sock locks
+        relay_py = REPO / "vps" / "bin" / "cc-session-relay.py"
+        rel_m13 = load_mod("cc_session_relay_w13", relay_py)
+        with tempfile.TemporaryDirectory() as td_gc:
+            rdir = Path(td_gc)
+            old_lk = rdir / "fr-orphan13a.lock"
+            fresh_lk = rdir / "fr-fresh13b.lock"
+            live_lk = rdir / "fr-live13c.lock"
+            live_sk = rdir / "fr-live13c.sock"
+            for p_it in (old_lk, fresh_lk, live_lk, live_sk):
+                p_it.write_bytes(b"")
+            t_old = time.time() - 1200.0
+            os.utime(old_lk, (t_old, t_old))
+            os.utime(live_lk, (t_old, t_old))
+            removed = rel_m13._gc_stale_locks(rdir, min_age_s=600.0)
+            self.assertEqual(removed, 1)
+            self.assertFalse(old_lk.exists())
+            self.assertTrue(fresh_lk.exists())
+            self.assertTrue(live_lk.exists())
+
+        # 2. Non-forced `frontier-shell --reconnect` after simulated >90s sleep MUST NOT kickstart a live responsive cc-vps-link,
+        #    while `--reconnect --force` MUST kickstart it.
+        with tempfile.TemporaryDirectory() as td_w13:
+            td_p = Path(td_w13)
+            fdir = td_p / ".frontier"
+            mbin = td_p / "mbin"
+            fdir.mkdir(parents=True)
+            mbin.mkdir(parents=True)
+            (fdir / "target.env").write_text("CC_EXPECTED_IPV4='203.0.113.10'\nCC_UPSTREAM_SOCKS_PORT='61998'\n", encoding="utf-8")
+            health_p = fdir / "vps-link-health.json"
+            kick_log = td_p / "kickstarts.log"
+            for tool_name in ("launchctl", "systemctl"):
+                tp = mbin / tool_name
+                tp.write_text(
+                    f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(kick_log)!r}\nexit 0\n",
+                    encoding="utf-8",
+                )
+                tp.chmod(0o755)
+            mock_ssh = mbin / "ssh"
+            mock_ssh.write_text("#!/bin/sh\nexit 255\n", encoding="utf-8")
+            mock_ssh.chmod(0o755)
+
+            # Spawn a tiny responsive mock `cc-vps-link` process (argv contains 'cc-vps-link')
+            mock_vlink = td_p / "cc-vps-link"
+            mock_vlink.write_text(
+                "import json, os, signal, sys, time\n"
+                "from pathlib import Path\n"
+                f"hp = Path({str(health_p)!r})\n"
+                "def _w(upd):\n"
+                "    hp.write_text(json.dumps({'pid': os.getpid(), 'alive': False, 'updatedEpoch': int(upd)}) + '\\n')\n"
+                "_w(time.time() - 3600)\n"
+                "def _on_u1(_s, _f):\n"
+                "    _w(time.time())\n"
+                "signal.signal(signal.SIGUSR1, _on_u1)\n"
+                "while True:\n"
+                "    time.sleep(0.05)\n",
+                encoding="utf-8",
+            )
+            p_vl = subprocess.Popen([sys.executable, str(mock_vlink)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                dl_hp = time.monotonic() + 3.0
+                while not health_p.is_file() and time.monotonic() < dl_hp:
+                    time.sleep(0.02)
+                self.assertTrue(health_p.is_file())
+                # Non-forced reconnect: updatedEpoch starts -3600s stale, SIGUSR1 refreshes it -> MUST NOT kickstart vps-link!
+                t_before = time.time()
+                r_nf = subprocess.run(
+                    ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--reconnect", "--no-restart-watcher"],
+                    env={"HOME": str(td_p), "PATH": f"{mbin}:/usr/bin:/bin"},
+                    text=True, capture_output=True, timeout=20,
+                )
+                self.assertEqual(r_nf.returncode, 0, f"stderr={r_nf.stderr}\nstdout={r_nf.stdout}")
+                hd_after = json.loads(health_p.read_text(encoding="utf-8"))
+                self.assertGreaterEqual(float(hd_after["updatedEpoch"]), t_before - 2.0)
+                kicks_nf = kick_log.read_text(encoding="utf-8") if kick_log.is_file() else ""
+                self.assertNotIn("vps-link", kicks_nf, f"Non-forced --reconnect must not kickstart responsive vps-link: {kicks_nf!r}")
+
+                # Forced reconnect: MUST kickstart vps-link
+                r_f = subprocess.run(
+                    ["bash", str(REPO / "mac" / "bin" / "frontier-shell"), "--reconnect", "--force", "--no-restart-watcher"],
+                    env={"HOME": str(td_p), "PATH": f"{mbin}:/usr/bin:/bin"},
+                    text=True, capture_output=True, timeout=20,
+                )
+                self.assertEqual(r_f.returncode, 0, f"stderr={r_f.stderr}\nstdout={r_f.stdout}")
+                kicks_f = kick_log.read_text(encoding="utf-8") if kick_log.is_file() else ""
+                self.assertIn("vps-link", kicks_f, f"Forced --reconnect must kickstart vps-link: {kicks_f!r}")
+            finally:
+                p_vl.terminate()
+                p_vl.wait(timeout=3.0)
 
 
 if __name__ == "__main__":

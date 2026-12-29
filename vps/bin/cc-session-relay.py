@@ -25,6 +25,7 @@ import pty
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
 import stat
@@ -755,6 +756,7 @@ def run_daemon(sock_path_str: str, tab_tok: str, rdir_str: str) -> int:
             sock_path.unlink()
         except OSError:
             pass
+        _gc_stale_locks(rdir)
     return 0
 
 
@@ -847,6 +849,56 @@ def _relay_paths(rdir: Path, tab_tok: str) -> tuple[Path, Path]:
     return sock_p, lock_p
 
 
+def _gc_stale_locks(rdir: Path, min_age_s: float = 600.0) -> int:
+    """Safely remove stale orphan `fr-*.lock` files (>min_age_s old with no matching `.sock`)."""
+    removed = 0
+    uid = os.getuid()
+    now_wall = time.time()
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        entries = list(rdir.glob("fr-*.lock"))
+    except OSError:
+        return 0
+    for lock_p in entries:
+        try:
+            st = os.lstat(lock_p)
+            if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != uid:
+                continue
+            if (now_wall - st.st_mtime) < min_age_s:
+                continue
+            sock_p = lock_p.with_suffix(".sock")
+            if sock_p.exists() or sock_p.is_symlink():
+                continue
+            fd = os.open(str(lock_p), os.O_RDONLY | o_nofollow)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fst = os.fstat(fd)
+                lst = os.lstat(lock_p)
+                if (
+                    stat.S_ISREG(fst.st_mode)
+                    and stat.S_ISREG(lst.st_mode)
+                    and not stat.S_ISLNK(lst.st_mode)
+                    and fst.st_uid == uid
+                    and (lst.st_dev, lst.st_ino) == (fst.st_dev, fst.st_ino)
+                    and (time.time() - fst.st_mtime) >= min_age_s
+                    and not sock_p.exists()
+                    and not sock_p.is_symlink()
+                ):
+                    os.unlink(lock_p)
+                    removed += 1
+            except OSError:
+                continue
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(fd)
+        except OSError:
+            continue
+    return removed
+
+
 def run_connector(explicit_rdir: str | None = None) -> int:
     """Stdio carrier bridge invoked over `ssh -T`: connects/spawns broker and pumps binary frames."""
     rdir = _runtime_dir(explicit_rdir)
@@ -882,16 +934,41 @@ def run_connector(explicit_rdir: str | None = None) -> int:
         return 1
 
     sock_path, lock_path = _relay_paths(rdir, tab_tok)
-    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        os.fchmod(lock_fd, 0o600)
-    except OSError:
-        pass
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = -1
+    for _ in range(16):
+        fd_try = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | o_nofollow, 0o600)
+        try:
+            os.fchmod(fd_try, 0o600)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fd_try, fcntl.LOCK_EX)
+            fst = os.fstat(fd_try)
+            lst = os.lstat(lock_path)
+            if (fst.st_dev, fst.st_ino) == (lst.st_dev, lst.st_ino) and stat.S_ISREG(lst.st_mode):
+                try:
+                    os.utime(fd_try, None)
+                except OSError:
+                    try:
+                        os.utime(str(lock_path), None)
+                    except OSError:
+                        pass
+                lock_fd = fd_try
+                break
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fd_try, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd_try)
+    if lock_fd < 0:
+        return 1
 
     sock: socket.socket | None = None
     welcome_frame = b""
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
         def _try_connect() -> socket.socket | None:
             if not sock_path.exists():
@@ -921,6 +998,7 @@ def run_connector(explicit_rdir: str | None = None) -> int:
                 sock_path.unlink()
             except OSError:
                 pass
+            _gc_stale_locks(rdir)
             daemon_cmd = [
                 sys.executable,
                 "-I",
@@ -1110,9 +1188,32 @@ def self_test() -> int:
 
     with tempfile.TemporaryDirectory() as td:
         rdir = Path(td)
+        script_under_test = Path(__file__).resolve()
+        if _is_installed():
+            # Keep /usr/local/bin/cc-session-relay production guards (`_is_installed() == True`) intact
+            # by running the isolated self-test against a temporary 0700 copy inside `td`.
+            copied = rdir / "cc-session-relay-selftest.py"
+            shutil.copyfile(str(script_under_test), str(copied))
+            os.chmod(copied, 0o700)
+            script_under_test = copied
         tab = "selftest_" + secrets.token_hex(6)
         key = secrets.token_hex(32)
         wrong_key = secrets.token_hex(32)
+
+        # 0. Verify stale lock GC removes >600s orphan locks while preserving fresh/active ones
+        stale_lk = rdir / "fr-staleorphan01.lock"
+        fresh_lk = rdir / "fr-freshorphan02.lock"
+        live_lk = rdir / "fr-livesock03.lock"
+        live_sk = rdir / "fr-livesock03.sock"
+        for p_tmp in (stale_lk, fresh_lk, live_lk, live_sk):
+            p_tmp.write_bytes(b"")
+        old_ts = time.time() - 900.0
+        os.utime(stale_lk, (old_ts, old_ts))
+        os.utime(live_lk, (old_ts, old_ts))
+        gc_n = _gc_stale_locks(rdir, min_age_s=600.0)
+        assert gc_n == 1 and not stale_lk.exists() and fresh_lk.exists() and live_lk.exists(), (gc_n, stale_lk.exists(), fresh_lk.exists(), live_lk.exists())
+        for p_tmp in (fresh_lk, live_lk, live_sk):
+            p_tmp.unlink()
 
         # 1. Start Carrier A running interactive Python echo/exit script inside broker PTY
         child_py = (
@@ -1143,7 +1244,7 @@ def self_test() -> int:
             "test_cmd": [sys.executable, "-u", "-c", child_py],
         }
         p_a = subprocess.Popen(
-            [sys.executable, "-I", __file__, "--connect", "--rdir", str(rdir)],
+            [sys.executable, "-I", str(script_under_test), "--connect", "--rdir", str(rdir)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1184,7 +1285,7 @@ def self_test() -> int:
 
         # 2. Wrong session key MUST be rejected without disturbing Carrier A
         p_bad = subprocess.Popen(
-            [sys.executable, "-I", __file__, "--connect", "--rdir", str(rdir)],
+            [sys.executable, "-I", str(script_under_test), "--connect", "--rdir", str(rdir)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1200,7 +1301,7 @@ def self_test() -> int:
         # 3. Make-Before-Break Carrier B connects while Carrier A is STILL open -> A gets FT_SUPERSEDED,
         #    B resumes seamlessly, deduplicates replayed msg1, and accepts msg2 without losing a byte!
         p_b = subprocess.Popen(
-            [sys.executable, "-I", __file__, "--connect", "--rdir", str(rdir)],
+            [sys.executable, "-I", str(script_under_test), "--connect", "--rdir", str(rdir)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1251,7 +1352,7 @@ def self_test() -> int:
         time.sleep(0.35)
 
         p_c = subprocess.Popen(
-            [sys.executable, "-I", __file__, "--connect", "--rdir", str(rdir)],
+            [sys.executable, "-I", str(script_under_test), "--connect", "--rdir", str(rdir)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
