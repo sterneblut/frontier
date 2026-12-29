@@ -80,6 +80,7 @@ INTERNAL_COMMS = {
 stream_interval = 0.0
 args = list(sys.argv[1:])
 reap_args = []
+reap_tabs = []
 _i = 0
 while _i < len(args):
     if args[_i] == "--stream" and _i + 1 < len(args):
@@ -88,9 +89,28 @@ while _i < len(args):
         except ValueError:
             stream_interval = 5.0
         _i += 2
+    elif args[_i] == "--reap-tab" and _i + 1 < len(args):
+        _tok = args[_i + 1]
+        if 8 <= len(_tok) <= 64 and all(c.isalnum() or c in "_-" for c in _tok):
+            reap_tabs.append(_tok)
+        _i += 2
     else:
         reap_args.append(args[_i])
         _i += 1
+
+# Reap closed/crashed client tabs before scanning tmux so runtime-status.json reflects clean state immediately
+if reap_tabs and os.path.isfile("/usr/local/bin/cc-session-relay") and os.access("/usr/local/bin/cc-session-relay", os.X_OK):
+    for _tok in reap_tabs[:32]:
+        try:
+            subprocess.run(
+                ["/usr/local/bin/cc-session-relay", "--reap-tab", _tok],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+        except Exception:
+            pass
 
 # Reap any orphaned mosh-server PIDs passed by dead client tombstones before scanning tmux
 _reaped_mosh = []
@@ -890,13 +910,83 @@ def _collect_dead_mosh_tombstones() -> list[tuple[Path, str]]:
     return dead
 
 
+def _collect_dead_tab_leases(clients_dir: Path | None = None) -> list[tuple[Path, str]]:
+    """Return (lease_path, tab_token) for local terminal leases whose window closed or crashed."""
+    cdir = clients_dir if clients_dir is not None else (FRONTIER_DIR / "clients")
+    if not cdir.is_dir():
+        return []
+    dead: list[tuple[Path, str]] = []
+    try:
+        for p in sorted(cdir.glob("tab-*.json")):
+            try:
+                if p.is_symlink() or not p.is_file():
+                    continue
+                d = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(d, dict):
+                    p.unlink()
+                    continue
+            except Exception:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                continue
+            tab_tok = str(d.get("tab") or "").strip()
+            pid = d.get("pid")
+            closed = bool(d.get("closed"))
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", tab_tok):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                continue
+            if closed:
+                dead.append((p, tab_tok))
+                continue
+            if not isinstance(pid, int) or pid <= 1:
+                dead.append((p, tab_tok))
+                continue
+            alive = True
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True
+            except OSError:
+                alive = True
+            if alive:
+                # Guard against PID reuse across crashes or Mac reboots
+                try:
+                    ps = subprocess.run(
+                        ["ps", "-ww", "-o", "args=", "-p", str(pid)],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=1.5,
+                    )
+                    if ps.returncode != 0 or ("cc-pty-wrap" not in ps.stdout and "frontier-shell" not in ps.stdout):
+                        alive = False
+                except Exception:
+                    pass
+            if not alive:
+                dead.append((p, tab_tok))
+    except OSError:
+        pass
+    return dead
+
+
 def run_remote_probe() -> tuple[bool, int | None, dict]:
     global _CONSEC_PROBE_TIMEOUTS
     tombstones = _collect_dead_mosh_tombstones()[:32]
-    remote_cmd = "python3 -"
+    dead_tabs = _collect_dead_tab_leases()[:32]
+    cmd_parts = ["python3", "-"]
     if tombstones:
-        spids = sorted({sp for _, sp in tombstones})
-        remote_cmd = "python3 - " + " ".join(spids)
+        cmd_parts.extend(sorted({sp for _, sp in tombstones}))
+    if dead_tabs:
+        for tok in sorted({t for _, t in dead_tabs}):
+            cmd_parts.extend(["--reap-tab", tok])
+    remote_cmd = " ".join(cmd_parts)
     t0 = time.perf_counter()
     try:
         r = subprocess.run(
@@ -916,6 +1006,11 @@ def run_remote_probe() -> tuple[bool, int | None, dict]:
         for tp, _ in tombstones:
             try:
                 tp.unlink()
+            except OSError:
+                pass
+        for lp, _ in dead_tabs:
+            try:
+                lp.unlink()
             except OSError:
                 pass
         return True, rtt_ms, json.loads(r.stdout.strip())
@@ -1382,7 +1477,7 @@ def main() -> None:
             )
 
             used_stream = False
-            if once or _collect_dead_mosh_tombstones():
+            if once or _collect_dead_mosh_tombstones() or _collect_dead_tab_leases():
                 online, rtt_ms, data = run_remote_probe()
             else:
                 assert stream is not None

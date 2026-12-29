@@ -56,8 +56,10 @@ FT_PONG = 0x06
 FT_WINCH = 0x07
 FT_EXIT = 0x08
 FT_SUPERSEDED = 0x09
+FT_CLOSE = 0x0A
 
 TAB_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+SESS_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 ENTRY_NAME_RE = re.compile(r"^frontier-entry-[A-Za-z0-9_-]{1,64}\.sh$")
 
@@ -305,6 +307,7 @@ def run_daemon(sock_path_str: str, tab_tok: str, rdir_str: str) -> int:
     child_exit_code: int | None = None
     child_exited_mono: float | None = None
     exit_delivered = False
+    closed_by_client = False
 
     active_cli: socket.socket | None = None
     active_rx = bytearray()
@@ -502,7 +505,7 @@ def run_daemon(sock_path_str: str, tab_tok: str, rdir_str: str) -> int:
             queue_to_active(pack_frame(FT_EXIT, struct.pack("!i", child_exit_code)))
 
     def handle_active_frame(ftype: int, payload: bytes) -> None:
-        nonlocal srv_rx_seq, cur_winsize
+        nonlocal srv_rx_seq, cur_winsize, pty_fd, child_exit_code, child_exited_mono, closed_by_client
         if ftype == FT_DATA_C2S:
             if len(payload) < 16:
                 return
@@ -541,6 +544,53 @@ def run_daemon(sock_path_str: str, tab_tok: str, rdir_str: str) -> int:
                             os.killpg(child_pid, signal.SIGWINCH)
                         except OSError:
                             pass
+        elif ftype == FT_CLOSE:
+            # Explicit local window close (`Cmd+W` / red X / SIGHUP): detach & close server session natively
+            closed_by_client = True
+            pty_tx_buf.clear()
+            if pty_fd >= 0:
+                try:
+                    os.close(pty_fd)
+                except OSError:
+                    pass
+                pty_fd = -1
+            if child_proc is not None and child_proc.poll() is None:
+                if child_pid > 0:
+                    try:
+                        os.killpg(child_pid, signal.SIGHUP)
+                    except OSError:
+                        pass
+                try:
+                    child_proc.wait(timeout=0.15)
+                except subprocess.TimeoutExpired:
+                    if child_pid > 0:
+                        try:
+                            os.killpg(child_pid, signal.SIGTERM)
+                        except OSError:
+                            pass
+                    try:
+                        child_proc.wait(timeout=0.15)
+                    except subprocess.TimeoutExpired:
+                        if child_pid > 0:
+                            try:
+                                os.killpg(child_pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                        try:
+                            child_proc.wait(timeout=0.5)
+                        except Exception:
+                            pass
+            terminate_tab_session(
+                rdir,
+                tab_tok,
+                self_daemon_pid=os.getpid(),
+                child_pid=child_pid,
+                skip_if_keep_bg=True,
+            )
+            if child_exit_code is None:
+                child_exit_code = 0
+                child_exited_mono = time.monotonic()
+            queue_to_active(pack_frame(FT_EXIT, struct.pack("!i", child_exit_code)))
 
     def reap_child_if_exited() -> None:
         nonlocal child_exit_code, child_exited_mono, pty_fd
@@ -588,7 +638,7 @@ def run_daemon(sock_path_str: str, tab_tok: str, rdir_str: str) -> int:
             # Child exited: keep short tombstone for in-flight roaming carriers, then exit cleanly
             if child_exit_code is not None and child_exited_mono is not None:
                 if active_cli is None and not pending:
-                    grace = 2.0 if exit_delivered else EXIT_TOMBSTONE_S
+                    grace = 0.0 if (closed_by_client and exit_delivered) else (2.0 if exit_delivered else EXIT_TOMBSTONE_S)
                     if (now - child_exited_mono) >= grace:
                         break
 
@@ -752,6 +802,24 @@ def run_daemon(sock_path_str: str, tab_tok: str, rdir_str: str) -> int:
                 os.close(pty_fd)
             except OSError:
                 pass
+        if stop_requested and child_proc is not None and child_proc.poll() is None:
+            if child_pid > 0:
+                try:
+                    os.killpg(child_pid, signal.SIGHUP)
+                except OSError:
+                    pass
+            try:
+                child_proc.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                if child_pid > 0:
+                    try:
+                        os.killpg(child_pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                try:
+                    child_proc.wait(timeout=0.15)
+                except Exception:
+                    pass
         try:
             sock_path.unlink()
         except OSError:
@@ -897,6 +965,361 @@ def _gc_stale_locks(rdir: Path, min_age_s: float = 600.0) -> int:
         except OSError:
             continue
     return removed
+
+
+def _find_daemon_pids_for_tab(tab_tok: str) -> list[int]:
+    """Return PIDs of running `cc-session-relay --daemon ... --tab <tab_tok>` owned by current UID."""
+    uid = os.getuid()
+    my_pid = os.getpid()
+    pids: list[int] = []
+    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+        try:
+            for ent in os.listdir("/proc"):
+                if not ent.isdigit():
+                    continue
+                pid_i = int(ent)
+                if pid_i <= 1 or pid_i == my_pid:
+                    continue
+                pdir = f"/proc/{ent}"
+                try:
+                    if os.stat(pdir).st_uid != uid:
+                        continue
+                    raw = open(f"{pdir}/cmdline", "rb").read()
+                except OSError:
+                    continue
+                argv = [a.decode("utf-8", errors="ignore") for a in raw.split(b"\x00") if a]
+                if not argv or "--daemon" not in argv or "--tab" not in argv:
+                    continue
+                if not any("cc-session-relay" in a for a in argv):
+                    continue
+                try:
+                    if argv[argv.index("--tab") + 1] == tab_tok:
+                        pids.append(pid_i)
+                except IndexError:
+                    continue
+        except OSError:
+            pass
+        return pids
+    try:
+        r = subprocess.run(
+            ["ps", "-ww", "-eo", "pid=,uid=,args="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if r.returncode == 0:
+            needle = f"--tab {tab_tok}"
+            for ln in r.stdout.splitlines():
+                parts = ln.strip().split(None, 2)
+                if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                    continue
+                pid_i, p_uid, cmdline = int(parts[0]), int(parts[1]), parts[2]
+                if pid_i <= 1 or pid_i == my_pid or p_uid != uid:
+                    continue
+                if "cc-session-relay" in cmdline and "--daemon" in cmdline and (
+                    cmdline.endswith(needle) or f"{needle} " in cmdline
+                ):
+                    pids.append(pid_i)
+    except Exception:
+        pass
+    return pids
+
+
+def _stop_pids_gracefully(pids: list[int], wait_s: float = 0.25) -> None:
+    if not pids:
+        return
+    live: list[int] = []
+    for p in pids:
+        try:
+            os.kill(p, signal.SIGTERM)
+            live.append(p)
+        except OSError:
+            pass
+    if not live:
+        return
+    dl = time.monotonic() + wait_s
+    while time.monotonic() < dl:
+        still = []
+        for p in live:
+            try:
+                os.kill(p, 0)
+                still.append(p)
+            except OSError:
+                pass
+        if not still:
+            return
+        live = still
+        time.sleep(0.025)
+    for p in live:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _proc_starttime(pid: int) -> str | None:
+    """Read Linux /proc/<pid>/stat field 22 (starttime) to guard against PID reuse."""
+    if not (sys.platform.startswith("linux") and os.path.isdir("/proc")):
+        return None
+    try:
+        raw = open(f"/proc/{pid}/stat", encoding="utf-8", errors="ignore").read()
+        rp = raw.rfind(")")
+        if rp == -1:
+            return None
+        fields = raw[rp + 2 :].split()
+        # After ') ', field[0] is state (field 3), so field 22 (starttime) is index 19
+        return fields[19] if len(fields) > 19 else None
+    except OSError:
+        return None
+
+
+def _kill_tmux_session_clean(
+    rdir: Path,
+    tgt: str,
+    *,
+    skip_if_keep_bg: bool = True,
+    skip_if_other_clients: bool = True,
+    wait_for_detach_s: float = 0.0,
+    ignore_client_pids: set[int] | None = None,
+) -> bool:
+    """Gracefully SIGHUP pane process groups and terminate tmux session `=tgt`."""
+    if not SESS_RE.fullmatch(tgt):
+        return False
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        return False
+    try:
+        has = subprocess.run(
+            [tmux_bin, "has-session", "-t", f"={tgt}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        if has.returncode != 0:
+            for aux in (rdir / f"frontier-rc-{tgt}", rdir / f"frontier-claim-{tgt}"):
+                try:
+                    aux.unlink()
+                except OSError:
+                    pass
+            return True
+
+        if skip_if_keep_bg:
+            bg = subprocess.run(
+                [tmux_bin, "show-options", "-t", f"={tgt}", "-qv", "@frontier_keep_bg"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if bg.returncode == 0 and bg.stdout.strip() == "1":
+                return False
+
+        if skip_if_other_clients:
+            ignore = ignore_client_pids or set()
+            detach_dl = time.monotonic() + max(0.0, wait_for_detach_s)
+            while True:
+                cli_r = subprocess.run(
+                    [tmux_bin, "list-clients", "-t", f"={tgt}", "-F", "#{client_pid}"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                )
+                other_live = 0
+                if cli_r.returncode == 0:
+                    for ln in cli_r.stdout.splitlines():
+                        s = ln.strip()
+                        if not s.isdigit():
+                            continue
+                        cpid = int(s)
+                        if cpid <= 1 or cpid in ignore:
+                            continue
+                        try:
+                            os.kill(cpid, 0)
+                            other_live += 1
+                        except OSError:
+                            pass
+                if other_live == 0:
+                    break
+                if time.monotonic() >= detach_dl:
+                    return False
+                time.sleep(0.03)
+
+        panes_r = subprocess.run(
+            [tmux_bin, "list-panes", "-t", f"={tgt}", "-F", "#{pane_pid}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        pane_records: list[tuple[int, str | None]] = []
+        if panes_r.returncode == 0:
+            for ln in panes_r.stdout.splitlines():
+                s = ln.strip()
+                if s.isdigit() and int(s) > 1:
+                    pp = int(s)
+                    pane_records.append((pp, _proc_starttime(pp)))
+
+        # Send SIGHUP to pane process groups first (identical to closing a local macOS Terminal window)
+        for ppid, _ in pane_records:
+            try:
+                os.killpg(ppid, signal.SIGHUP)
+            except OSError:
+                try:
+                    os.kill(ppid, signal.SIGHUP)
+                except OSError:
+                    pass
+
+        dl = time.monotonic() + 0.25
+        while time.monotonic() < dl:
+            chk = subprocess.run(
+                [tmux_bin, "has-session", "-t", f"={tgt}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+            if chk.returncode != 0:
+                break
+            time.sleep(0.03)
+        else:
+            subprocess.run(
+                [tmux_bin, "kill-session", "-t", f"={tgt}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            uid = os.getuid()
+            for ppid, orig_st in pane_records:
+                if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+                    try:
+                        if os.stat(f"/proc/{ppid}").st_uid != uid:
+                            continue
+                    except OSError:
+                        continue
+                    cur_st = _proc_starttime(ppid)
+                    if orig_st is not None and cur_st != orig_st:
+                        continue
+                try:
+                    os.killpg(ppid, signal.SIGTERM)
+                except OSError:
+                    try:
+                        os.kill(ppid, signal.SIGTERM)
+                    except OSError:
+                        pass
+
+        for aux in (rdir / f"frontier-rc-{tgt}", rdir / f"frontier-claim-{tgt}"):
+            try:
+                aux.unlink()
+            except OSError:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+def terminate_tab_session(
+    rdir: Path,
+    tab_tok: str,
+    *,
+    self_daemon_pid: int = -1,
+    child_pid: int = -1,
+    skip_if_keep_bg: bool = True,
+) -> bool:
+    """Cleanly terminate relay daemon and unviewed tmux session bound to `tab_tok`."""
+    if not TAB_RE.fullmatch(tab_tok):
+        return False
+    uid = os.getuid()
+    sock_p, _ = _relay_paths(rdir, tab_tok)
+    stopped_daemons = False
+    if self_daemon_pid < 0:
+        daemons = _find_daemon_pids_for_tab(tab_tok)
+        if daemons:
+            stopped_daemons = True
+            _stop_pids_gracefully(daemons, wait_s=0.30)
+        try:
+            sock_p.unlink()
+        except OSError:
+            pass
+
+    tab_file = rdir / f"frontier-tab-{tab_tok}"
+    tabrc_file = rdir / f"frontier-tabrc-{tab_tok}"
+    tgt = ""
+    try:
+        st = os.lstat(tab_file)
+        if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == uid:
+            raw = tab_file.read_text(encoding="utf-8", errors="ignore").strip()
+            tgt = re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64]
+    except OSError:
+        tgt = ""
+
+    for aux in (tab_file, tabrc_file):
+        try:
+            aux.unlink()
+        except OSError:
+            pass
+
+    if tgt:
+        ignore = {p for p in (self_daemon_pid, child_pid) if p > 1}
+        _kill_tmux_session_clean(
+            rdir,
+            tgt,
+            skip_if_keep_bg=skip_if_keep_bg,
+            skip_if_other_clients=True,
+            wait_for_detach_s=0.35 if stopped_daemons else 0.0,
+            ignore_client_pids=ignore,
+        )
+
+    _gc_stale_locks(rdir)
+    return True
+
+
+def kill_named_session(rdir: Path, sess_name: str) -> bool:
+    """Explicitly terminate named tmux session and any relay daemons attached to it."""
+    if not SESS_RE.fullmatch(sess_name):
+        return False
+    uid = os.getuid()
+    try:
+        for tf in list(rdir.glob("frontier-tab-*")):
+            try:
+                st = os.lstat(tf)
+                if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != uid:
+                    continue
+                val = re.sub(r"[^A-Za-z0-9_-]", "", tf.read_text(encoding="utf-8", errors="ignore").strip())[:64]
+                if val != sess_name:
+                    continue
+                tok = tf.name[len("frontier-tab-") :]
+                if TAB_RE.fullmatch(tok):
+                    daemons = _find_daemon_pids_for_tab(tok)
+                    _stop_pids_gracefully(daemons, wait_s=0.30)
+                    sp, _ = _relay_paths(rdir, tok)
+                    try:
+                        sp.unlink()
+                    except OSError:
+                        pass
+                    try:
+                        (rdir / f"frontier-tabrc-{tok}").unlink()
+                    except OSError:
+                        pass
+                try:
+                    tf.unlink()
+                except OSError:
+                    pass
+            except OSError:
+                continue
+    except OSError:
+        pass
+    ok = _kill_tmux_session_clean(
+        rdir,
+        sess_name,
+        skip_if_keep_bg=False,
+        skip_if_other_clients=False,
+    )
+    _gc_stale_locks(rdir)
+    return ok
 
 
 def run_connector(explicit_rdir: str | None = None) -> int:
@@ -1380,6 +1803,48 @@ def self_test() -> int:
         p_c.stdin.close()
         p_c.wait(timeout=3.0)
 
+        # 6. FT_CLOSE terminates child immediately, delivers FT_EXIT(0), and removes relay socket
+        tab_cl = "closetest_" + secrets.token_hex(4)
+        key_cl = secrets.token_hex(32)
+        hello_cl = {
+            "v": 1,
+            "tab": tab_cl,
+            "key": key_cl,
+            "rx_off": 0,
+            "rows": 24,
+            "cols": 80,
+            "term": "xterm-256color",
+            "test_cmd": [sys.executable, "-u", "-c", "import sys, time; print('CL_READY', flush=True); time.sleep(60)"],
+        }
+        p_cl = subprocess.Popen(
+            [sys.executable, "-I", str(script_under_test), "--connect", "--rdir", str(rdir)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert p_cl.stdin is not None and p_cl.stdout is not None
+        p_cl.stdin.write(pack_frame(FT_HELLO, json.dumps(hello_cl).encode("utf-8")))
+        p_cl.stdin.flush()
+        ft_cl, body_cl = _read_magic_and_frame(p_cl)
+        assert ft_cl == FT_WELCOME and json.loads(body_cl.decode("utf-8")).get("ok") is True
+        p_cl.stdin.write(pack_frame(FT_CLOSE, b""))
+        p_cl.stdin.flush()
+        got_cl_exit: int | None = None
+        dl_cl = time.monotonic() + 3.0
+        while time.monotonic() < dl_cl:
+            ft_x, body_x = _read_next_frame(p_cl, timeout_s=2.0)
+            if ft_x == FT_EXIT:
+                got_cl_exit = struct.unpack("!i", body_x)[0]
+                break
+        assert got_cl_exit == 0, f"Expected FT_EXIT(0) on FT_CLOSE, got {got_cl_exit}"
+        p_cl.stdin.close()
+        p_cl.wait(timeout=3.0)
+        sp_cl, _ = _relay_paths(rdir, tab_cl)
+        dl_un = time.monotonic() + 2.0
+        while sp_cl.exists() and time.monotonic() < dl_un:
+            time.sleep(0.02)
+        assert not sp_cl.exists(), f"Relay socket still existed after FT_CLOSE: {sp_cl}"
+
     print("CC_SESSION_RELAY_SELF_TEST_OK")
     return 0
 
@@ -1397,6 +1862,28 @@ def main() -> int:
             if idx + 1 < len(args):
                 rdir = args[idx + 1]
         return run_connector(rdir)
+    if "--reap-tab" in args:
+        try:
+            tab_tok = args[args.index("--reap-tab") + 1]
+        except IndexError:
+            return 2
+        rdir = None
+        if "--rdir" in args:
+            idx = args.index("--rdir")
+            if idx + 1 < len(args):
+                rdir = args[idx + 1]
+        return 0 if terminate_tab_session(_runtime_dir(rdir), tab_tok, skip_if_keep_bg=True) else 2
+    if "--kill-session" in args:
+        try:
+            sess_name = args[args.index("--kill-session") + 1]
+        except IndexError:
+            return 2
+        rdir = None
+        if "--rdir" in args:
+            idx = args.index("--rdir")
+            if idx + 1 < len(args):
+                rdir = args[idx + 1]
+        return 0 if kill_named_session(_runtime_dir(rdir), sess_name) else 2
     if "--daemon" in args:
         try:
             sock_p = args[args.index("--daemon") + 1]
@@ -1405,7 +1892,7 @@ def main() -> int:
         except (ValueError, IndexError):
             return 2
         return run_daemon(sock_p, tab, rdir)
-    sys.stderr.write("Usage: cc-session-relay [--connect | --self-test]\n")
+    sys.stderr.write("Usage: cc-session-relay [--connect | --reap-tab <tok> | --kill-session <name> | --self-test]\n")
     return 2
 
 

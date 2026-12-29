@@ -34,6 +34,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
@@ -53,6 +54,8 @@ RELAY_FT_PONG = 0x06
 RELAY_FT_WINCH = 0x07
 RELAY_FT_EXIT = 0x08
 RELAY_FT_SUPERSEDED = 0x09
+RELAY_FT_CLOSE = 0x0A
+TAB_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 DARWIN_IP_BOUND_IF = 25
 DARWIN_SIOCGIFADDR = 0xC0206921
@@ -955,6 +958,69 @@ def _evict_dead_cm_tty(forced: bool = False) -> None:
                 pass
 
 
+def _resolve_tab_lease_dir(*, allow_default: bool) -> Path | None:
+    env_d = (os.environ.get("FRONTIER_LEASE_DIR") or "").strip()
+    if env_d:
+        return Path(env_d)
+    if allow_default:
+        return FRONTIER_DIR / "clients"
+    return None
+
+
+def _write_tab_lease(lease_dir: Path | None, tab_tok: str, *, closed: bool) -> Path | None:
+    if lease_dir is None or not TAB_TOKEN_RE.fullmatch(tab_tok):
+        return None
+    try:
+        lease_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dest = lease_dir / f"tab-{tab_tok}.json"
+        payload = json.dumps(
+            {"pid": os.getpid(), "tab": tab_tok, "closed": bool(closed), "ts": int(time.time())}
+        ) + "\n"
+        fd, tmp = tempfile.mkstemp(dir=str(lease_dir), prefix=f".tab-{tab_tok}.", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp, dest)
+            return dest
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return None
+
+
+def _remove_tab_lease(lease_path: Path | None) -> None:
+    if lease_path is None:
+        return
+    try:
+        lease_path.unlink()
+    except OSError:
+        pass
+
+
+def _trigger_status_refresh_bg() -> None:
+    if (os.environ.get("FRONTIER_NO_BG_REFRESH") or "").strip() == "1":
+        return
+    watcher = FRONTIER_DIR / "bin" / "cc-port-watcher.py"
+    if not watcher.is_file():
+        return
+    try:
+        subprocess.Popen(
+            [sys.executable, str(watcher), "--once"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        pass
+
+
 def run_pty(
     cmd: list[str],
     connect_timeout_s: float | None = None,
@@ -962,6 +1028,7 @@ def run_pty(
     mosh_force_relay: bool = False,
     mosh_stall_timeout_s: float = 0.0,
     roaming_ssh: bool = False,
+    tab_token: str = "",
 ) -> int:
     exec_cmd = list(cmd)
     if not (os.isatty(0) and os.isatty(1)):
@@ -1045,9 +1112,11 @@ def run_pty(
     connected_flag_path = (os.environ.get("FRONTIER_CONNECTED_FLAG") or "").strip()
     connected_marked = False
     connected_tail = b""
+    roam_lease_dir = _resolve_tab_lease_dir(allow_default=bool(roaming_ssh and tab_token))
+    roam_lease_path: Path | None = None
 
     def check_connected_marker(chunk: bytes) -> None:
-        nonlocal connected_marked, connected_tail
+        nonlocal connected_marked, connected_tail, roam_lease_path
         if not chunk:
             return
         if connected_marked:
@@ -1058,6 +1127,8 @@ def run_pty(
         if any(m in combined for m in CONNECTED_OSC_MARKERS):
             connected_marked = True
             connected_tail = b""
+            if roaming_ssh and tab_token:
+                roam_lease_path = _write_tab_lease(roam_lease_dir, tab_token, closed=False)
             if connected_flag_path:
                 try:
                     Path(connected_flag_path).parent.mkdir(parents=True, exist_ok=True)
@@ -1448,9 +1519,15 @@ def run_pty(
                 except OSError as exc:
                     if exc.errno == errno.EINTR:
                         continue
+                    stdin_eof = True
+                    if roaming_ssh:
+                        child_status = _terminate_child(pid)
                     break
                 if not data:
                     stdin_eof = True
+                    if roaming_ssh:
+                        child_status = _terminate_child(pid)
+                        break
                     continue
                 if roam_reconnecting:
                     if b"\x03" in data:
@@ -1562,6 +1639,8 @@ def run_pty(
                         try:
                             d0 = os.read(0, 4096)
                         except OSError:
+                            stdin_eof = True
+                            abort_reconnect = True
                             break
                         if not d0:
                             stdin_eof = True
@@ -1593,10 +1672,19 @@ def run_pty(
                 pid, master_fd = _spawn_child()
                 continue
     finally:
-        termios.tcsetattr(0, termios.TCSADRAIN, old_tty)
+        try:
+            termios.tcsetattr(0, termios.TCSADRAIN, old_tty)
+        except (termios.error, OSError):
+            pass
         signal.signal(signal.SIGWINCH, prev_winch)
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGHUP, prev_hup)
+        if roaming_ssh and tab_token:
+            if connected_marked and (stop_requested or stdin_eof or (child_status == (130 << 8))):
+                _write_tab_lease(roam_lease_dir, tab_token, closed=True)
+                _trigger_status_refresh_bg()
+            else:
+                _remove_tab_lease(roam_lease_path)
         try:
             if master_fd >= 0:
                 os.close(master_fd)
@@ -1827,6 +1915,9 @@ def run_session_relay(
 
     old_tty = termios.tcgetattr(0)
     connected_flag_path = (os.environ.get("FRONTIER_CONNECTED_FLAG") or "").strip()
+    lease_dir = _resolve_tab_lease_dir(allow_default=(carrier_cmd_builder is None))
+    lease_path: Path | None = None
+    received_remote_exit = False
 
     cli_tx_ring = bytearray()
     cli_tx_base = 0
@@ -1958,7 +2049,7 @@ def run_session_relay(
     def _drain_carrier(c: _RelayCarrier, is_standby: bool) -> None:
         nonlocal active, standby, connected_marked, cli_rx_seq, cli_tx_base, cli_tx_head, cli_tx_sent_off
         nonlocal last_rx_mono, smoothed_rtt_s, pending_ping_mono, pending_ping_ts_us, oldest_unacked_tx_mono
-        nonlocal roam_hud_active, reconnect_backoff_s, final_exit_code, winch_dirty
+        nonlocal roam_hud_active, reconnect_backoff_s, final_exit_code, winch_dirty, lease_path, received_remote_exit
         if not c.read_rx():
             return
         now = time.monotonic()
@@ -1997,6 +2088,7 @@ def run_session_relay(
                 pending_ping_ts_us = 0
                 if not connected_marked:
                     connected_marked = True
+                    lease_path = _write_tab_lease(lease_dir, tab_token, closed=False)
                     if connected_flag_path:
                         try:
                             Path(connected_flag_path).parent.mkdir(parents=True, exist_ok=True)
@@ -2074,6 +2166,7 @@ def run_session_relay(
                         standby.close()
                         standby = None
             elif ftype == RELAY_FT_EXIT:
+                received_remote_exit = True
                 if len(payload) == 4:
                     final_exit_code = struct.unpack("!i", payload)[0]
                 else:
@@ -2386,7 +2479,7 @@ def run_session_relay(
                     break
                 if not data:
                     stdin_eof = True
-                    continue
+                    break
                 offline_now = (active is None or not active.welcomed)
                 if offline_now and b"\x03" in data:
                     if _check_double_ctrl_c(data):
@@ -2400,10 +2493,55 @@ def run_session_relay(
                 else:
                     process_input_bytes(data)
     finally:
-        termios.tcsetattr(0, termios.TCSADRAIN, old_tty)
+        try:
+            termios.tcsetattr(0, termios.TCSADRAIN, old_tty)
+        except (termios.error, OSError):
+            pass
         signal.signal(signal.SIGWINCH, prev_winch)
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGHUP, prev_hup)
+        if received_remote_exit:
+            _remove_tab_lease(lease_path)
+        elif connected_marked:
+            # Explicit local Terminal window close (Cmd+W / red X / SIGHUP / fd 0 EIO / offline double Ctrl+C):
+            # 1. Mark lease closed on disk immediately (crash/offline safety for cc-port-watcher reaper).
+            # 2. Send FT_CLOSE over the active relay carrier for instant (<0.2s) native session cleanup.
+            lease_path = _write_tab_lease(lease_dir, tab_token, closed=True)
+            close_acked = False
+            if active is not None and not active.eof and active.welcomed:
+                active.queue_frame(RELAY_FT_CLOSE, b"")
+                dl_close = time.monotonic() + 0.55
+                while time.monotonic() < dl_close and not close_acked and not active.eof:
+                    r_cl: list[object] = [active.out_fd]
+                    w_cl: list[object] = [active.in_fd] if active.tx_buf else []
+                    rem_cl = max(0.01, dl_close - time.monotonic())
+                    try:
+                        rr_cl, ww_cl, _ = select.select(r_cl, w_cl, [], min(0.05, rem_cl))
+                    except OSError:
+                        break
+                    if active.in_fd in ww_cl:
+                        active.flush_tx()
+                    if active.out_fd in rr_cl:
+                        if not active.read_rx():
+                            # Premature carrier EOF does NOT guarantee remote broker processed FT_CLOSE;
+                            # keep tab-*.json (`closed=True`) so cc-port-watcher guarantees reap.
+                            break
+                        try:
+                            while True:
+                                fr_cl = _relay_try_pop(active.rx_buf)
+                                if fr_cl is None:
+                                    break
+                                if fr_cl[0] == RELAY_FT_EXIT:
+                                    close_acked = True
+                                    break
+                        except ValueError:
+                            break
+            if close_acked:
+                _remove_tab_lease(lease_path)
+            if carrier_cmd_builder is None:
+                _trigger_status_refresh_bg()
+        else:
+            _remove_tab_lease(lease_path)
         if active is not None:
             active.close()
         if standby is not None:
@@ -2998,6 +3136,7 @@ def main() -> int:
         mosh_force_relay=mosh_force_relay,
         mosh_stall_timeout_s=mosh_stall_timeout_s,
         roaming_ssh=roaming_ssh,
+        tab_token=sr_tab_token,
     )
 
 

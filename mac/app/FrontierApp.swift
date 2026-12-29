@@ -2613,6 +2613,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                 let it = makeItem(formatOpenWindowTitle(session: s), action: #selector(openTmuxSession(_:)))
                 it.representedObject = s.name
                 menu.addItem(it)
+
+                let killAlt = makeItem(
+                    tr("Завершить «\(s.name)»", "Close \"\(s.name)\""),
+                    action: #selector(closeTmuxSession(_:))
+                )
+                killAlt.keyEquivalentModifierMask = [.option]
+                killAlt.isAlternate = true
+                killAlt.representedObject = s.name
+                menu.addItem(killAlt)
             }
             if sortedDetails.count > 5 {
                 let allSub = NSMenu()
@@ -2620,6 +2629,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
                     let it = makeItem(formatOpenWindowTitle(session: s), action: #selector(openTmuxSession(_:)))
                     it.representedObject = s.name
                     allSub.addItem(it)
+
+                    let killAlt = makeItem(
+                        tr("Завершить «\(s.name)»", "Close \"\(s.name)\""),
+                        action: #selector(closeTmuxSession(_:))
+                    )
+                    killAlt.keyEquivalentModifierMask = [.option]
+                    killAlt.isAlternate = true
+                    killAlt.representedObject = s.name
+                    allSub.addItem(killAlt)
                 }
                 let moreItem = NSMenuItem(
                     title: "\(tr("Все открытые окна", "All Open Windows")) (\(sortedDetails.count))",
@@ -3355,8 +3373,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
     @objc func closeTmuxSession(_ sender: NSMenuItem) {
         guard let sessionName = sender.representedObject as? String, isValidSessionName(sessionName) else { return }
         setTransientBadge("arrow.triangle.2.circlepath")
+        let killCmd = "if [ -x /usr/local/bin/cc-session-relay ]; then /usr/local/bin/cc-session-relay --kill-session '\(sessionName)'; else tmux kill-session -t '=\(sessionName)'; fi"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (rc, _) = runProcess("/usr/bin/ssh", args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", sshAlias(), "tmux kill-session -t '=\(sessionName)'"], timeoutSec: 8.0)
+            let (rc, _) = runProcess("/usr/bin/ssh", args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", sshAlias(), killCmd], timeoutSec: 10.0)
             _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
             let updated = loadCachedStatus(maxAgeSec: 60)
             DispatchQueue.main.async {

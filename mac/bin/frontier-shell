@@ -652,7 +652,9 @@ run_interactive_cmd() {
 run_interactive_roaming_ssh() {
   local pty_wrap=""
   if [[ -t 0 && -t 1 && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" ]] && pty_wrap="$(resolve_pty_wrapper)"; then
-    python3 "$pty_wrap" --roaming-ssh -- "$@"
+    local extra=()
+    [[ -n "${CLIENT_TAB_TOKEN:-}" ]] && extra+=(--tab-token "$CLIENT_TAB_TOKEN")
+    python3 "$pty_wrap" --roaming-ssh "${extra[@]+"${extra[@]}"}" -- "$@"
   else
     "$@"
   fi
@@ -2416,6 +2418,7 @@ fi
 _register_tty_tabref() {{
   _ftty="$(tty 2>/dev/null | tr '/' '_' || true)"
   [ -n "$_ftty" ] && printf '%s\\n' "$TAB_FILE" > "$RDIR/frontier-tty-${{_ftty}}.tabref" 2>/dev/null || true
+  [ -n "${{TGT:-}}" ] && tmux set-option -t "=$TGT" -qu @frontier_keep_bg 2>/dev/null || true
   tmux set-option -g @frontier_loc {shlex.quote(cf_loc)} 2>/dev/null || true
   tmux set-option -g set-titles on 2>/dev/null || true
   tmux set-option -g set-titles-string '[VPS · #{{@frontier_loc}}] #S' 2>/dev/null || true
@@ -2427,7 +2430,8 @@ if [ -f "$TAB_FILE" ]; then
   RC_FILE="$RDIR/frontier-rc-$TGT"
   if [ -n "$TGT" ] && tmux has-session -t "=$TGT" 2>/dev/null; then
     _register_tty_tabref
-    tmux attach-session -d -t "=$TGT" || true
+    _att_rc=0
+    tmux attach-session -d -t "=$TGT" || _att_rc=$?
     if ! tmux has-session -t "=$TGT" 2>/dev/null; then
       _erc=0
       if [ -f "$RC_FILE" ]; then
@@ -2437,6 +2441,13 @@ if [ -f "$TAB_FILE" ]; then
       [ "${{_erc:-0}}" -ne 0 ] && printf '%s\\n' "${{_erc}}" > "$TABRC_FILE" 2>/dev/null || true
       rm -f "$TAB_FILE" 2>/dev/null || true
       exit "${{_erc:-0}}"
+    fi
+    if [ "$_att_rc" -eq 0 ]; then
+      # Only mark intentional `Ctrl+B, d` background opt-in if NO other window took over via `-d`
+      if [ -z "$(tmux list-clients -t "=$TGT" -F '#{{client_pid}}' 2>/dev/null || true)" ]; then
+        tmux set-option -t "=$TGT" -q @frontier_keep_bg 1 2>/dev/null || true
+      fi
+      rm -f "$TAB_FILE" 2>/dev/null || true
     fi
     exit 0
   fi
@@ -2475,7 +2486,8 @@ TGT="$(
 [ -n "$TGT" ] || TGT={shlex.quote(base_sess)}
 RC_FILE="$RDIR/frontier-rc-$TGT"
 _register_tty_tabref
-tmux attach-session -d -t "=$TGT" || true
+_att_rc=0
+tmux attach-session -d -t "=$TGT" || _att_rc=$?
 if ! tmux has-session -t "=$TGT" 2>/dev/null; then
   _erc=0
   if [ -f "$RC_FILE" ]; then
@@ -2485,6 +2497,13 @@ if ! tmux has-session -t "=$TGT" 2>/dev/null; then
   [ "${{_erc:-0}}" -ne 0 ] && printf '%s\\n' "${{_erc}}" > "$TABRC_FILE" 2>/dev/null || true
   rm -f "$TAB_FILE" 2>/dev/null || true
   exit "${{_erc:-0}}"
+fi
+if [ "$_att_rc" -eq 0 ]; then
+  # Only mark intentional `Ctrl+B, d` background opt-in if NO other window took over via `-d`
+  if [ -z "$(tmux list-clients -t "=$TGT" -F '#{{client_pid}}' 2>/dev/null || true)" ]; then
+    tmux set-option -t "=$TGT" -q @frontier_keep_bg 1 2>/dev/null || true
+  fi
+  rm -f "$TAB_FILE" 2>/dev/null || true
 fi
 exit 0
 """

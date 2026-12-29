@@ -4897,6 +4897,190 @@ elif args and args[0] == "kill-session":
                 p_vl.terminate()
                 p_vl.wait(timeout=3.0)
 
+    def test_wave14_native_window_close_lifecycle_and_offline_lease_reap(self):
+        import pty as _pty14
+        import select
+        import signal
+        import time
+
+        relay_py = REPO / "vps" / "bin" / "cc-session-relay.py"
+        pty_wrap_py = REPO / "mac" / "bin" / "cc-pty-wrap.py"
+        pw_mod = load_mod("cc_port_watcher_w14", WATCHER_PATH)
+
+        # 1. Explicit local Terminal window close (closing PTY master + SIGHUP) in --session-relay:
+        #    MUST send FT_CLOSE, exit cleanly with 0 termios.error traceback, kill server broker + child,
+        #    unlink relay socket, and remove local tab-*.json lease immediately.
+        with tempfile.TemporaryDirectory() as td14:
+            td_p = Path(td14)
+            rdir = td_p / "run"
+            ldir = td_p / "clients"
+            rdir.mkdir()
+            ldir.mkdir()
+            tab_tok = "w14close01abcdef"
+            child_pid_file = td_p / "child.pid"
+            child_code = (
+                "import os, sys, time\n"
+                f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "print('W14_CHILD_READY', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            runner_code = (
+                "import importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('pw14', {str(pty_wrap_py)!r})\n"
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+                f"rc = mod.run_session_relay(tab_token={tab_tok!r}, ssh_alias='a', tty_alias='b', "
+                f"carrier_cmd_builder=lambda w: [sys.executable, '-I', {str(relay_py)!r}, '--connect', '--rdir', {str(rdir)!r}], "
+                f"extra_hello={{'test_cmd': [sys.executable, '-u', '-c', {child_code!r}]}})\n"
+                "sys.exit(rc)\n"
+            )
+            m_fd, s_fd = _pty14.openpty()
+            env14 = {**os.environ, "FRONTIER_LEASE_DIR": str(ldir), "FRONTIER_NO_BG_REFRESH": "1"}
+            p14 = subprocess.Popen(
+                [sys.executable, "-c", runner_code],
+                stdin=s_fd, stdout=s_fd, stderr=subprocess.PIPE, env=env14, close_fds=True,
+            )
+            os.close(s_fd)
+            os.set_blocking(m_fd, False)
+            out14 = bytearray()
+            dl14 = time.monotonic() + 8.0
+            try:
+                while b"W14_CHILD_READY" not in out14 and time.monotonic() < dl14:
+                    rr, _, _ = select.select([m_fd], [], [], 0.05)
+                    if m_fd in rr:
+                        try:
+                            ch = os.read(m_fd, 4096)
+                            if ch:
+                                out14.extend(ch)
+                        except OSError:
+                            break
+                self.assertIn(b"W14_CHILD_READY", out14)
+                lease_f = ldir / f"tab-{tab_tok}.json"
+                self.assertTrue(lease_f.is_file(), "Live session must write local tab lease")
+                child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+                # Simulate exact Terminal.app Cmd+W: close PTY master + SIGHUP
+                os.close(m_fd)
+                m_fd = -1
+                try:
+                    os.kill(p14.pid, signal.SIGHUP)
+                except OSError:
+                    pass
+                rc14 = p14.wait(timeout=5.0)
+                stderr14 = p14.stderr.read().decode("utf-8", errors="replace") if p14.stderr else ""
+                self.assertNotIn("termios.error", stderr14, f"tcsetattr EIO traceback leaked: {stderr14}")
+                self.assertEqual(rc14, 0, f"Unexpected exit {rc14}, stderr={stderr14}")
+                # Lease file must be deleted after FT_CLOSE ACK
+                self.assertFalse(lease_f.exists(), "Lease file should be removed after FT_CLOSE ACK")
+                # Broker socket & child process must be gone quickly
+                dl_dead = time.monotonic() + 3.0
+                child_alive = True
+                while time.monotonic() < dl_dead:
+                    try:
+                        os.kill(child_pid, 0)
+                        time.sleep(0.03)
+                    except ProcessLookupError:
+                        child_alive = False
+                        break
+                self.assertFalse(child_alive, f"Server child PID {child_pid} survived FT_CLOSE")
+                self.assertFalse(list(rdir.glob("fr-*.sock")), f"Relay socket left after FT_CLOSE: {list(rdir.glob('*'))}")
+            finally:
+                if m_fd >= 0:
+                    try:
+                        os.close(m_fd)
+                    except OSError:
+                        pass
+                if p14.poll() is None:
+                    p14.kill()
+                    p14.wait(timeout=2)
+
+            # 2. Offline / hard-crash path (kill -9 on cc-pty-wrap.py -> no FT_CLOSE sent):
+            #    `_collect_dead_tab_leases()` MUST detect the dead local PID and `--reap-tab` MUST kill the orphan daemon.
+            rdir2 = td_p / "run2"
+            ldir2 = td_p / "clients2"
+            rdir2.mkdir()
+            ldir2.mkdir()
+            tab_cr = "w14crash02abcdef"
+            child2_pid_file = td_p / "child2.pid"
+            child2_code = (
+                "import os, sys, time\n"
+                f"open({str(child2_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "print('W14_CRASH_READY', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            runner2_code = (
+                "import importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('pw14c', {str(pty_wrap_py)!r})\n"
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+                f"rc = mod.run_session_relay(tab_token={tab_cr!r}, ssh_alias='a', tty_alias='b', "
+                f"carrier_cmd_builder=lambda w: [sys.executable, '-I', {str(relay_py)!r}, '--connect', '--rdir', {str(rdir2)!r}], "
+                f"extra_hello={{'test_cmd': [sys.executable, '-u', '-c', {child2_code!r}]}})\n"
+                "sys.exit(rc)\n"
+            )
+            m2, s2 = _pty14.openpty()
+            env14_2 = {**os.environ, "FRONTIER_LEASE_DIR": str(ldir2), "FRONTIER_NO_BG_REFRESH": "1"}
+            p14_2 = subprocess.Popen(
+                [sys.executable, "-c", runner2_code],
+                stdin=s2, stdout=s2, stderr=subprocess.DEVNULL, env=env14_2, close_fds=True,
+            )
+            os.close(s2)
+            os.set_blocking(m2, False)
+            out2 = bytearray()
+            dl2 = time.monotonic() + 8.0
+            try:
+                while b"W14_CRASH_READY" not in out2 and time.monotonic() < dl2:
+                    rr, _, _ = select.select([m2], [], [], 0.05)
+                    if m2 in rr:
+                        try:
+                            ch = os.read(m2, 4096)
+                            if ch:
+                                out2.extend(ch)
+                        except OSError:
+                            break
+                self.assertIn(b"W14_CRASH_READY", out2)
+                # While alive (simulating laptop sleep!), lease MUST NOT be considered dead
+                # Note: test runner is `python -c ...` not `cc-pty-wrap`, so verify live PID detection via closed=False + kill -9
+                p14_2.kill()
+                p14_2.wait(timeout=3.0)
+                os.close(m2)
+                m2 = -1
+                dead_leases = pw_mod._collect_dead_tab_leases(clients_dir=ldir2)
+                self.assertEqual([tok for _, tok in dead_leases], [tab_cr])
+                # Reap via cc-session-relay --reap-tab
+                r_rp = subprocess.run(
+                    [sys.executable, "-I", str(relay_py), "--reap-tab", tab_cr, "--rdir", str(rdir2)],
+                    text=True, capture_output=True, timeout=5.0,
+                )
+                self.assertEqual(r_rp.returncode, 0, r_rp.stderr)
+                self.assertFalse(list(rdir2.glob("fr-*.sock")), "Orphan relay socket survived --reap-tab")
+            finally:
+                if m2 >= 0:
+                    try:
+                        os.close(m2)
+                    except OSError:
+                        pass
+                if p14_2.poll() is None:
+                    p14_2.kill()
+                    p14_2.wait(timeout=2)
+                try:
+                    c2pid = int(child2_pid_file.read_text(encoding="utf-8").strip())
+                    os.kill(c2pid, signal.SIGTERM)
+                except Exception:
+                    pass
+
+        # 3. Verify FrontierApp.swift Option-alternate session close, frontier-shell @frontier_keep_bg
+        #    0-client guard, and cc-session-relay explicit --kill-session override (skip_if_other_clients=False)
+        app_src = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
+        fs_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        rel_src = relay_py.read_text(encoding="utf-8")
+        pw_src14 = pty_wrap_py.read_text(encoding="utf-8")
+        self.assertIn("--kill-session", app_src)
+        self.assertIn("Завершить «\\(s.name)»", app_src)
+        self.assertIn("@frontier_keep_bg 1", fs_src)
+        self.assertIn("-qu @frontier_keep_bg", fs_src)
+        self.assertIn('tmux list-clients -t "=$TGT"', fs_src)
+        self.assertIn("skip_if_other_clients=False", rel_src)
+        self.assertIn("_proc_starttime", rel_src)
+        self.assertNotIn("if not active.tx_buf:\n                                close_acked = True", pw_src14)
+
 
 if __name__ == "__main__":
     unittest.main()
