@@ -95,6 +95,14 @@ install -m 755 "$INSTALL_ROOT/bin/frontier" "$HOME/.frontier/bin/frontier"
 install -m 644 "$INSTALL_ROOT/mac/shell/init.zsh" "$HOME/.frontier/shell/init.zsh"
 install -m 644 "$INSTALL_ROOT/mac/shell/init.bash" "$HOME/.frontier/shell/init.bash"
 install -m 644 "$INSTALL_ROOT/mac/shell/frontier.fish" "$HOME/.frontier/shell/init.fish"
+BRIDGE_BIN_CHANGED=1
+CUA_BIN_CHANGED=1
+LINK_BIN_CHANGED=1
+PORT_BIN_CHANGED=1
+if [[ -f "$HOME/.frontier/bin/cc-mac-bridge.py" ]] && cmp -s "$INSTALL_ROOT/mac/bin/cc-mac-bridge.py" "$HOME/.frontier/bin/cc-mac-bridge.py"; then BRIDGE_BIN_CHANGED=0; fi
+if [[ -f "$HOME/.frontier/bin/cc-cua-bridge.py" ]] && cmp -s "$INSTALL_ROOT/mac/bin/cc-cua-bridge.py" "$HOME/.frontier/bin/cc-cua-bridge.py"; then CUA_BIN_CHANGED=0; fi
+if [[ -f "$HOME/.frontier/bin/cc-vps-link" ]] && cmp -s "$INSTALL_ROOT/mac/bin/cc-vps-link" "$HOME/.frontier/bin/cc-vps-link"; then LINK_BIN_CHANGED=0; fi
+if [[ -f "$HOME/.frontier/bin/cc-port-watcher.py" ]] && cmp -s "$INSTALL_ROOT/mac/bin/cc-port-watcher.py" "$HOME/.frontier/bin/cc-port-watcher.py"; then PORT_BIN_CHANGED=0; fi
 for f in frontier-shell cc-ssh-dial.py cc-vps-link cc-pty-wrap.py cc-auth-browser cc-smart-paste cc-push-clip-image cc-push-drop-file cc-mac-bridge.py cc-cua-bridge.py cc-port-watcher.py; do
   ln -sf "$INSTALL_ROOT/mac/bin/$f" "$HOME/.local/bin/$f"
   install -m 755 "$INSTALL_ROOT/mac/bin/$f" "$HOME/.frontier/bin/$f"
@@ -135,13 +143,23 @@ if (( NO_SHELL_RC == 0 )); then
 fi
 
 DOMAIN="gui/$(id -u)"
+APPS_DIR_PRE="/Applications"
+[[ -w "$APPS_DIR_PRE" ]] || APPS_DIR_PRE="$HOME/Applications"
+OLD_APP_SHA="$(cat "$APPS_DIR_PRE/Frontier.app/Contents/Resources/.build-sha256" 2>/dev/null || true)"
 "$INSTALL_ROOT/mac/app/build-apps.sh"
 if [[ -w /Applications && -x /Applications/Frontier.app/Contents/MacOS/Frontier ]]; then
   APP_BIN="/Applications/Frontier.app/Contents/MacOS/Frontier"
+  NEW_APP_SHA="$(cat "/Applications/Frontier.app/Contents/Resources/.build-sha256" 2>/dev/null || true)"
 elif [[ -x "$HOME/Applications/Frontier.app/Contents/MacOS/Frontier" ]]; then
   APP_BIN="$HOME/Applications/Frontier.app/Contents/MacOS/Frontier"
+  NEW_APP_SHA="$(cat "$HOME/Applications/Frontier.app/Contents/Resources/.build-sha256" 2>/dev/null || true)"
 else
   APP_BIN="/Applications/Frontier.app/Contents/MacOS/Frontier"
+  NEW_APP_SHA=""
+fi
+MENU_BIN_CHANGED=1
+if [[ "${FRONTIER_FORCE_REBUILD:-0}" != "1" && -n "$OLD_APP_SHA" && "$OLD_APP_SHA" == "$NEW_APP_SHA" ]]; then
+  MENU_BIN_CHANGED=0
 fi
 
 # 2. Merge target parameters safely into ~/.frontier/target.env (atomic 0600, shlex-quoted)
@@ -500,8 +518,18 @@ rebootstrap_agent() {
   launchctl bootstrap "$dom" "$plist"
 }
 
-rebootstrap_agent "$DOMAIN" "com.frontier.mac-bridge" "$BRIDGE_PLIST" "$BRIDGE_CHANGED"
-rebootstrap_agent "$DOMAIN" "com.frontier.cua-bridge" "$CUA_BRIDGE_PLIST" "$CUA_CHANGED"
+is_agent_running() {
+  local _out=""
+  _out="$(launchctl print "${1}/${2}" 2>/dev/null || true)"
+  [[ "$_out" == *"state = running"* ]]
+}
+
+if (( BRIDGE_CHANGED == 1 || BRIDGE_BIN_CHANGED == 1 )) || ! is_agent_running "$DOMAIN" "com.frontier.mac-bridge"; then
+  rebootstrap_agent "$DOMAIN" "com.frontier.mac-bridge" "$BRIDGE_PLIST" "$BRIDGE_CHANGED"
+fi
+if (( CUA_CHANGED == 1 || CUA_BIN_CHANGED == 1 )) || ! is_agent_running "$DOMAIN" "com.frontier.cua-bridge"; then
+  rebootstrap_agent "$DOMAIN" "com.frontier.cua-bridge" "$CUA_BRIDGE_PLIST" "$CUA_CHANGED"
+fi
 
 VPS_REACHABLE=0
 if ssh -o BatchMode=yes -o ConnectTimeout=10 frontier-vps true 2>/dev/null; then
@@ -518,20 +546,26 @@ if ssh -o BatchMode=yes -o ConnectTimeout=10 frontier-vps true 2>/dev/null; then
     sleep 1
     : > "$HOME/.frontier/vps-link.err.log"
     rebootstrap_agent "$DOMAIN" "com.frontier.vps-link" "$LINK_PLIST" 1
-  else
+    sleep 2
+    ssh -o BatchMode=yes frontier-vps true >/dev/null 2>&1 || true
+  elif (( LINK_BIN_CHANGED == 1 )) || ! is_agent_running "$DOMAIN" "com.frontier.vps-link"; then
     : > "$HOME/.frontier/vps-link.err.log"
     rebootstrap_agent "$DOMAIN" "com.frontier.vps-link" "$LINK_PLIST" 0
+    sleep 2
+    ssh -o BatchMode=yes frontier-vps true >/dev/null 2>&1 || true
   fi
-  sleep 2
-  ssh -o BatchMode=yes frontier-vps true >/dev/null 2>&1 || true
 
-  rebootstrap_agent "$DOMAIN" "com.frontier.port-watcher" "$PORT_PLIST" "$PORT_CHANGED"
-  sleep 1
+  if (( PORT_CHANGED == 1 || PORT_BIN_CHANGED == 1 )) || ! is_agent_running "$DOMAIN" "com.frontier.port-watcher"; then
+    rebootstrap_agent "$DOMAIN" "com.frontier.port-watcher" "$PORT_PLIST" "$PORT_CHANGED"
+    sleep 1
+  fi
 else
   echo "WARNING: frontier-vps (${VPS_IP}) is currently unreachable over SSH; run 'frontier on' once the server is online." >&2
 fi
 
-rebootstrap_agent "$DOMAIN" "com.frontier.menubar" "$MENU_PLIST" "$MENU_CHANGED"
+if (( MENU_CHANGED == 1 || MENU_BIN_CHANGED == 1 )) || ! is_agent_running "$DOMAIN" "com.frontier.menubar"; then
+  rebootstrap_agent "$DOMAIN" "com.frontier.menubar" "$MENU_PLIST" "$MENU_CHANGED"
+fi
 
 # 9. Configure VS Code, Cursor, and Windsurf Remote-SSH + Claude wrapper (string-aware JSONC)
 for editor_dir in \

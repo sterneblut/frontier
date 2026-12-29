@@ -910,6 +910,164 @@ def _collect_dead_mosh_tombstones() -> list[tuple[Path, str]]:
     return dead
 
 
+def reconcile_client_leases(
+    clients_dir: Path | None = None,
+    ps_rows: list[tuple[int, int, str]] | None = None,
+) -> tuple[int, int]:
+    """Sweep dead per-PID client artifacts and backfill `tab-<tok>.json` for live pre-upgrade tabs.
+
+    Returns `(cleaned_files, adopted_tabs)`.
+    Strictly requires `ppid in live_shell_pids` (a live `<ppid>.lease` inside `clients_dir`)
+    before adopting any `cc-pty-wrap` child so unrelated/test processes are never touched.
+    """
+    cdir = clients_dir if clients_dir is not None else (FRONTIER_DIR / "clients")
+    try:
+        if cdir.is_symlink() or not cdir.is_dir():
+            return 0, 0
+        # Snapshot directory entries BEFORE invoking `ps` so any newly launched `frontier-shell`
+        # writing `<pid>.lease` / `entry-<pid>.sh` concurrently can never be absent from `ps`.
+        entries = sorted(cdir.iterdir())
+    except OSError:
+        return 0, 0
+
+    proc_by_pid: dict[int, tuple[int, str]] = {}
+    ps_ok = False
+    if ps_rows is not None:
+        ps_ok = True
+        for p_i, pp_i, a_s in ps_rows:
+            if int(p_i) > 1:
+                proc_by_pid[int(p_i)] = (int(pp_i), str(a_s))
+    else:
+        try:
+            r = subprocess.run(
+                ["ps", "-ww", "-u", str(os.getuid()), "-o", "pid=,ppid=,args="],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if r.returncode == 0:
+                for ln in r.stdout.splitlines():
+                    parts = ln.strip().split(None, 2)
+                    if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                        p_i = int(parts[0])
+                        if p_i > 1:
+                            proc_by_pid[p_i] = (int(parts[1]), parts[2])
+                ps_ok = bool(proc_by_pid)
+        except Exception:
+            ps_ok = False
+
+    def _is_live_frontier_proc(pid: int) -> bool:
+        if pid <= 1:
+            return False
+        if ps_ok:
+            info = proc_by_pid.get(pid)
+            return bool(info and ("frontier-shell" in info[1] or "cc-pty-wrap" in info[1]))
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+
+    live_shell_pids: set[int] = set()
+    cleaned = 0
+
+    for p in entries:
+        name = p.name
+        is_link = False
+        try:
+            is_link = p.is_symlink()
+        except OSError:
+            continue
+        if name.endswith(".lease") and p.stem.isdigit():
+            pid = int(p.stem)
+            if not is_link and _is_live_frontier_proc(pid):
+                live_shell_pids.add(pid)
+            else:
+                try:
+                    p.unlink()
+                    cleaned += 1
+                except OSError:
+                    pass
+            continue
+        m_conn = re.fullmatch(r"conn-(\d+)\.ok", name)
+        if m_conn:
+            if is_link or not _is_live_frontier_proc(int(m_conn.group(1))):
+                try:
+                    p.unlink()
+                    cleaned += 1
+                except OSError:
+                    pass
+            continue
+        m_ent = re.fullmatch(r"entry-(\d+)\.sh", name)
+        if m_ent:
+            if is_link or not _is_live_frontier_proc(int(m_ent.group(1))):
+                try:
+                    p.unlink()
+                    cleaned += 1
+                except OSError:
+                    pass
+            continue
+
+    adopted = 0
+    if ps_ok and live_shell_pids:
+        for pid, (ppid, args) in sorted(proc_by_pid.items()):
+            if ppid not in live_shell_pids:
+                continue
+            if "cc-pty-wrap" not in args:
+                continue
+            if "frontier-login" in args or "frontier-entry-login-" in args:
+                continue
+            tok = ""
+            m_tok = re.search(r"(?:^|\s)--tab-token(?:=|\s+)([A-Za-z0-9_-]{8,64})(?:\s|$)", args)
+            if m_tok:
+                tok = m_tok.group(1)
+            elif "--roaming-ssh" in args or "--mosh-udp" in args:
+                m_ent_tok = re.search(
+                    r"frontier-entry-[A-Za-z0-9_-]+\.sh['\"]?\s+['\"]?([0-9a-f]{16})['\"]?(?:\s|$|\|)",
+                    args,
+                )
+                if m_ent_tok:
+                    tok = m_ent_tok.group(1)
+            if not tok or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", tok):
+                continue
+            lp = cdir / f"tab-{tok}.json"
+            if lp.exists() or lp.is_symlink():
+                continue
+            payload = {"tab": tok, "pid": ppid, "closed": False, "ts": int(time.time())}
+            fd = -1
+            tmp_name = ""
+            try:
+                fd, tmp_name = tempfile.mkstemp(dir=str(cdir), prefix=f".tab-{tok}.", suffix=".tmp")
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    fd = -1
+                    f.write(json.dumps(payload) + "\n")
+                # Non-destructive atomic publish: fails with FileExistsError if cc-pty-wrap concurrently
+                # wrote tab-<tok>.json (e.g. closed=True on Cmd+W), never clobbering it.
+                try:
+                    os.link(tmp_name, str(lp))
+                    adopted += 1
+                except FileExistsError:
+                    pass
+            except OSError:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            finally:
+                if tmp_name:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+
+    return cleaned, adopted
+
+
 def _collect_dead_tab_leases(clients_dir: Path | None = None) -> list[tuple[Path, str]]:
     """Return (lease_path, tab_token) for local terminal leases whose window closed or crashed."""
     cdir = clients_dir if clients_dir is not None else (FRONTIER_DIR / "clients")
@@ -1475,6 +1633,9 @@ def main() -> None:
                 tenv.get("CC_UPSTREAM_SOCKS_PORT") or os.environ.get("CC_UPSTREAM_SOCKS_PORT"),
                 socks_port + 1,
             )
+
+            if once or local_tick % 5 == 0:
+                reconcile_client_leases()
 
             used_stream = False
             if once or _collect_dead_mosh_tombstones() or _collect_dead_tab_leases():

@@ -46,9 +46,9 @@
   inset: (x: 5pt, y: 3.1pt),
   stroke: (x: none, y: 0.4pt + rgb("#e2e8f0")),
   align: left + horizon,
-  [*Start working*], [Run #mono("claude") (or #mono("cc")). Roaming TCP SSH (`tmux` + Happy-Eyeballs `:22`/`:443`) survives sleep, Wi-Fi ↔ hotspot handoffs and VPN switches silently in place while buffering keystrokes; `/usr/bin/cc` and `~/.local/bin/claude` stay untouched. Use #mono("--new") for a parallel tab or #mono("cc --shell") for bash.],
+  [*Start working*], [Run #mono("claude") (or #mono("cc")). Lossless session broker (`cc-session-relay` + `tmux` + Happy-Eyeballs `:22`/`:443`) survives sleep, Wi-Fi ↔ hotspot and VPN switches silently in place. Closing a window (`Cmd+W`) closes its server session (history stays for `/resume`); #mono("Ctrl+B, d") detaches to background. Use #mono("--new") or #mono("cc --shell").],
   [*Open any folder*], [Run #mono("frontier open") (interactive picker), #mono("frontier open my-app"), or #mono("frontier open --import ./dir") (one-way upload). Server workspaces under `/home/claude/projects` stay independent of local folders, so server cleanups never touch local files.],
-  [*Menu bar (macOS)*], [`Frontier.app` shows server region, latency, active email, 1-click live sessions right at top, *New Terminal*, *Open Folder ▸* (projects, native server browser, upload from Mac), *claude.ai*, `localhost:<port>` QR links, *Switch Account…* and *Turn Off Frontier* (Spotlight `⌘Space → Frontier`; `Option`-click for diagnostics).],
+  [*Menu bar (macOS)*], [`Frontier.app` shows server region, latency, active email, 1-click live sessions right at top (`Option`-click to close any session), *New Terminal*, *Open Folder ▸* (projects, native server browser, upload from Mac), *claude.ai*, `localhost:<port>` QR links, *Switch Account…* and *Turn Off Frontier* (Spotlight `⌘Space → Frontier`).],
   [*VS Code & Cursor*], [Run #mono("code .") or #mono("cursor src/app.ts:42") on the server to open your local editor over Remote-SSH at that exact file and line. `anthropic.claude-code` stays pinned to the server.],
 )
 
@@ -61,7 +61,7 @@
   [*Text*], [Normal #mono("Cmd+C") / #mono("Cmd+V") work both ways (server `pbcopy` and `tmux` copy work even in `Terminal.app`). Newline: #mono("Shift+Enter") in Ghostty/WezTerm (#mono("Ctrl+J") in `Terminal.app`).],
   [*Screenshots*], [Take a screenshot and press #mono("Cmd+V") or #mono("Ctrl+V") directly in `Terminal.app`, Ghostty, iTerm2, WezTerm, Kitty, Alacritty or Warp. Uploads run strictly on demand.],
   [*Send to server*], [Drag 1–20 files or folders from Finder straight into the terminal or onto the menu bar icon (uploaded one-way to `~/.frontier/inbox/`; dotfiles/secrets refused), copy in Finder + #mono("Ctrl+V"), or run #mono("frontier push <path...>").],
-  [*Open & take back*], [On the server, #mono("open report.pdf") previews safe docs/images/URLs locally; #mono("to-mac <file_or_dir>") (or #mono("open -R")) saves any file or folder of any size straight into `~/Downloads` (resumable via `rsync --partial`) and reveals it in Finder. From your computer: #mono("frontier pull [-R] <remote> [dest]"). Dev ports: `localhost:<port>` (phone QR: #mono("frontier preview 3000")).],
+  [*Open & take back*], [On the server, #mono("open report.pdf") previews safe docs/images/URLs locally (`.html`/`.svg` in isolated read-only `127.0.0.1` preview); #mono("to-mac <file_or_dir>") (or #mono("open -R")) saves any file or folder of any size to `~/Downloads` (`rsync --partial`) and reveals it in Finder. From Mac/Linux: #mono("frontier pull [-R] <remote> [dest]"). Ports: `localhost:<port>`, QR: #mono("frontier preview 3000").],
   [*Computer Use*], [Connects in the background to your local `cua-driver` (zero cursor/focus theft; blocks Keychain, password managers, terminals and restricted sessions; toggle via #mono("frontier cua on|off")) and keeps a persistent `2560x1440` virtual desktop on the server when your laptop is closed.],
 )
 

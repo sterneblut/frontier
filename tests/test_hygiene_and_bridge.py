@@ -5081,6 +5081,266 @@ elif args and args[0] == "kill-session":
         self.assertIn("_proc_starttime", rel_src)
         self.assertNotIn("if not active.tx_buf:\n                                close_acked = True", pw_src14)
 
+    def test_wave15_client_lease_reconcile_backfill_and_mosh_close(self):
+        import pty as _pty15
+        import select
+        import shlex
+        import signal
+        import socket as _sock15
+        import time
+        from unittest import mock
+
+        pw_mod = load_mod("cc_port_watcher_w15", WATCHER_PATH)
+        pty_wrap_py = REPO / "mac" / "bin" / "cc-pty-wrap.py"
+        fs_src = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        mac_setup_src = (REPO / "mac" / "setup-mac.sh").read_text(encoding="utf-8")
+
+        # 1. reconcile_client_leases(): sweeps dead per-PID artifacts, preserves live ones,
+        #    backfills tab-<tok>.json (pid=ppid, closed=False, 0600) for pre-upgrade --session-relay
+        #    and --roaming-ssh tabs owned by live <ppid>.lease, skips test/unowned cc-pty-wrap and
+        #    frontier-login, never overwrites closed=True leases, and fails safe when ps fails.
+        with tempfile.TemporaryDirectory() as td15:
+            cdir = Path(td15) / "clients"
+            cdir.mkdir(mode=0o700)
+            # Live shell PIDs: 54895 (roaming-ssh dashbord) & 62230 (session-relay lendos-sapfir)
+            # Dead shell PID: 73074; recycled PID: 88888 (unrelated vim)
+            for name, content in (
+                ("54895.lease", "com.apple.Terminal\n"),
+                ("conn-54895.ok", "1\n"),
+                ("62230.lease", "com.apple.Terminal\n"),
+                ("conn-62230.ok", "1\n"),
+                ("entry-62230.sh", "#!/bin/bash\n"),
+                ("73074.lease", "com.apple.Terminal\n"),
+                ("conn-73074.ok", "1\n"),
+                ("entry-73074.sh", "#!/bin/bash\n"),
+                ("88888.lease", "com.apple.Terminal\n"),
+                ("conn-88888.ok", "1\n"),
+                ("entry-88888.sh", "#!/bin/bash\n"),
+            ):
+                (cdir / name).write_text(content, encoding="utf-8")
+            # Pre-existing closed lease must NEVER be overwritten
+            closed_tok = "alreadyclosed123"
+            closed_lp = cdir / f"tab-{closed_tok}.json"
+            closed_lp.write_text(json.dumps({"tab": closed_tok, "pid": 62230, "closed": True, "ts": 100}) + "\n", encoding="utf-8")
+
+            fake_ps = [
+                (54895, 50000, "bash /Users/you/.frontier/bin/frontier-shell -- dashbord"),
+                (55466, 54895, "Python /Users/you/.frontier/bin/cc-pty-wrap.py --roaming-ssh -- env TERM=xterm-256color ssh -t frontier-vps-tty [ -r '/run/user/1001/frontier-entry-h-9f5c49015da5e9f7.sh' ] && exec bash '/run/user/1001/frontier-entry-h-9f5c49015da5e9f7.sh' 'e27c096afa6b5c74' || exit 254"),
+                (62230, 50000, "bash /Users/you/.frontier/bin/frontier-shell --dir /home/claude/projects/lendos-sapfir"),
+                (62737, 62230, "Python /Users/you/.frontier/bin/cc-pty-wrap.py --session-relay --tab-token 964c96778e0dda11 --ssh-alias frontier-vps"),
+                (62738, 62230, f"Python /Users/you/.frontier/bin/cc-pty-wrap.py --session-relay --tab-token {closed_tok} --ssh-alias frontier-vps"),
+                (62739, 62230, "Python /Users/you/.frontier/bin/cc-pty-wrap.py --roaming-ssh -- ssh -t frontier-vps-tty bash /run/user/1001/frontier-entry-login-deadbeef12345678.sh"),
+                (77777, 99999, "Python /Users/you/.frontier/bin/cc-pty-wrap.py --session-relay --tab-token unittest12345678 --ssh-alias a"),
+                (88888, 1, "/usr/bin/vim notes.txt"),
+            ]
+            cleaned, adopted = pw_mod.reconcile_client_leases(clients_dir=cdir, ps_rows=fake_ps)
+            self.assertEqual(cleaned, 6, f"Expected 6 dead/recycled files swept, got {cleaned}")
+            self.assertEqual(adopted, 2, f"Expected 2 pre-upgrade tabs adopted, got {adopted}")
+            self.assertTrue((cdir / "54895.lease").is_file() and (cdir / "conn-54895.ok").is_file())
+            self.assertTrue((cdir / "62230.lease").is_file() and (cdir / "entry-62230.sh").is_file())
+            for dead_n in ("73074.lease", "conn-73074.ok", "entry-73074.sh", "88888.lease", "conn-88888.ok", "entry-88888.sh"):
+                self.assertFalse((cdir / dead_n).exists(), f"Dead artifact {dead_n} was not swept")
+
+            d_dash = json.loads((cdir / "tab-e27c096afa6b5c74.json").read_text(encoding="utf-8"))
+            self.assertEqual(d_dash["pid"], 54895)
+            self.assertFalse(d_dash["closed"])
+            self.assertEqual((cdir / "tab-e27c096afa6b5c74.json").stat().st_mode & 0o777, 0o600)
+
+            d_lend = json.loads((cdir / "tab-964c96778e0dda11.json").read_text(encoding="utf-8"))
+            self.assertEqual(d_lend["pid"], 62230)
+            self.assertFalse(d_lend["closed"])
+
+            self.assertFalse((cdir / "tab-unittest12345678.json").exists(), "Unowned unit-test cc-pty-wrap must never be adopted")
+            self.assertFalse((cdir / "tab-deadbeef12345678.json").exists(), "Login helper must never be adopted")
+            self.assertTrue(json.loads(closed_lp.read_text(encoding="utf-8"))["closed"], "Existing closed=True lease must not be overwritten")
+
+            # Fail-safe when ps fails transiently: live PID (os.getpid()) must NOT be swept
+            live_pid_s = str(os.getpid())
+            (cdir / f"{live_pid_s}.lease").write_text("com.apple.Terminal\n", encoding="utf-8")
+            with mock.patch.object(pw_mod.subprocess, "run", return_value=subprocess.CompletedProcess(["ps"], 1, "", "err")):
+                _, ad_fail = pw_mod.reconcile_client_leases(clients_dir=cdir)
+            self.assertEqual(ad_fail, 0)
+            self.assertTrue((cdir / f"{live_pid_s}.lease").is_file(), "ps failure must not delete live PID lease")
+
+        # 2. frontier-shell HUP/TERM signal-safe cleanup removes $$.lease, conn-$$.ok, entry-$$.sh
+        self.assertIn("trap 'cleanup_client_session; trap - HUP; kill -HUP $$' HUP", fs_src)
+        self.assertIn("trap 'cleanup_client_session; trap - TERM; kill -TERM $$' TERM", fs_src)
+        self.assertIn("_CLIENT_SESSION_CLEANED=0", fs_src)
+        self.assertIn('--tab-token "$CLIENT_TAB_TOKEN"', fs_src)
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            with tempfile.TemporaryDirectory() as td_sig:
+                cdir_s = Path(td_sig)
+                harness = (
+                    "set -euo pipefail\n"
+                    f"CLIENT_LEASE_FILE={shlex.quote(str(cdir_s))}/$$.lease\n"
+                    f"CLIENT_CONNECTED_FLAG={shlex.quote(str(cdir_s))}/conn-$$.ok\n"
+                    f"CLIENT_ENTRY_FILE={shlex.quote(str(cdir_s))}/entry-$$.sh\n"
+                    "touch \"$CLIENT_LEASE_FILE\" \"$CLIENT_CONNECTED_FLAG\" \"$CLIENT_ENTRY_FILE\"\n"
+                    "_CLIENT_SESSION_CLEANED=0\n"
+                    "cleanup_client_session() {\n"
+                    "  (( _CLIENT_SESSION_CLEANED == 1 )) && return 0\n"
+                    "  _CLIENT_SESSION_CLEANED=1\n"
+                    "  rm -f \"$CLIENT_LEASE_FILE\" \"$CLIENT_CONNECTED_FLAG\" \"$CLIENT_ENTRY_FILE\" 2>/dev/null || true\n"
+                    "}\n"
+                    "trap cleanup_client_session EXIT\n"
+                    "trap 'cleanup_client_session; trap - HUP; kill -HUP $$' HUP\n"
+                    "trap 'cleanup_client_session; trap - TERM; kill -TERM $$' TERM\n"
+                    "echo READY\n"
+                    "sleep 10 & wait $!\n"
+                )
+                sp = subprocess.Popen(["/bin/bash", "-c", harness], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                try:
+                    line = sp.stdout.readline().strip() if sp.stdout else ""
+                    self.assertEqual(line, "READY")
+                    self.assertEqual(len(list(cdir_s.iterdir())), 3)
+                    os.kill(sp.pid, sig)
+                    sp.wait(timeout=4.0)
+                    self.assertEqual(list(cdir_s.iterdir()), [], f"Signal {sig} left client artifacts behind")
+                finally:
+                    if sp.stdout is not None:
+                        sp.stdout.close()
+                    if sp.poll() is None:
+                        sp.kill()
+                        sp.wait(timeout=2)
+
+        # 3. cc-pty-wrap.py --mosh-udp --tab-token:
+        #    (a) marks tab-<tok>.json closed=True on SIGHUP window close;
+        #    (b) unlinks tab-<tok>.json (does NOT mark closed=True) on UDP connect_timed_out (exit 75) fallback!
+        with tempfile.TemporaryDirectory() as td_m:
+            ldir_m = Path(td_m) / "clients"
+            ldir_m.mkdir()
+            env_m = {**os.environ, "FRONTIER_LEASE_DIR": str(ldir_m), "FRONTIER_NO_BG_REFRESH": "1"}
+            udp_s = _sock15.socket(_sock15.AF_INET, _sock15.SOCK_DGRAM)
+            udp_s.bind(("127.0.0.1", 0))
+            udp_port = udp_s.getsockname()[1]
+            try:
+                # (a) Connected mosh child closed by SIGHUP -> closed=True
+                tok_m1 = "w15moshclose1234"
+                m1_child = (
+                    "import sys, time\n"
+                    "sys.stdout.buffer.write(b'\\x1b]2;[VPS \\xc2\\xb7 SG] mosh1\\x07')\n"
+                    "sys.stdout.buffer.flush()\n"
+                    "time.sleep(30)\n"
+                )
+                m_fd, s_fd = _pty15.openpty()
+                pm1 = subprocess.Popen(
+                    [
+                        sys.executable, str(pty_wrap_py),
+                        "--connect-timeout", "4.0",
+                        "--mosh-udp", f"127.0.0.1:{udp_port}",
+                        "--mosh-force-relay",
+                        "--tab-token", tok_m1,
+                        "--", sys.executable, "-c", m1_child,
+                    ],
+                    stdin=s_fd, stdout=s_fd, stderr=subprocess.DEVNULL, env=env_m, close_fds=True,
+                )
+                os.close(s_fd)
+                os.set_blocking(m_fd, False)
+                out_m1 = bytearray()
+                dl_m1 = time.monotonic() + 5.0
+                try:
+                    while b"mosh1" not in out_m1 and time.monotonic() < dl_m1:
+                        rr, _, _ = select.select([m_fd], [], [], 0.04)
+                        if m_fd in rr:
+                            try:
+                                ch = os.read(m_fd, 4096)
+                                if ch:
+                                    out_m1.extend(ch)
+                            except OSError:
+                                break
+                    self.assertIn(b"mosh1", out_m1)
+                    lp1 = ldir_m / f"tab-{tok_m1}.json"
+                    self.assertTrue(lp1.is_file())
+                    self.assertFalse(json.loads(lp1.read_text(encoding="utf-8"))["closed"])
+                    os.close(m_fd)
+                    m_fd = -1
+                    os.kill(pm1.pid, signal.SIGHUP)
+                    pm1.wait(timeout=4.0)
+                    self.assertTrue(lp1.is_file() and json.loads(lp1.read_text(encoding="utf-8"))["closed"])
+                finally:
+                    if m_fd >= 0:
+                        try:
+                            os.close(m_fd)
+                        except OSError:
+                            pass
+                    if pm1.poll() is None:
+                        pm1.kill()
+                        pm1.wait(timeout=2)
+
+                # (b) Mid-session UDP connect_timed_out (exit 75 fallback to SSH) -> MUST unlink lease, NOT closed=True!
+                tok_m2 = "w15moshfb567890a"
+                m2_child = (
+                    "import sys, time\n"
+                    "sys.stdout.buffer.write(b'\\x1b]2;[VPS \\xc2\\xb7 SG] mosh2\\x07')\n"
+                    "sys.stdout.buffer.flush()\n"
+                    "time.sleep(0.05)\n"
+                    "sys.stdout.buffer.write(b'mosh: Last contact 15 seconds ago.')\n"
+                    "sys.stdout.buffer.flush()\n"
+                    "time.sleep(10)\n"
+                )
+                m2_fd, s2_fd = _pty15.openpty()
+                pm2 = subprocess.Popen(
+                    [
+                        sys.executable, str(pty_wrap_py),
+                        "--connect-timeout", "4.0",
+                        "--mosh-stall-timeout", "0.5",
+                        "--mosh-udp", f"127.0.0.1:{udp_port}",
+                        "--mosh-force-relay",
+                        "--tab-token", tok_m2,
+                        "--", sys.executable, "-c", m2_child,
+                    ],
+                    stdin=s2_fd, stdout=s2_fd, stderr=subprocess.DEVNULL, env=env_m, close_fds=True,
+                )
+                os.close(s2_fd)
+                os.set_blocking(m2_fd, False)
+                dl_m2 = time.monotonic() + 8.0
+                try:
+                    while pm2.poll() is None and time.monotonic() < dl_m2:
+                        rr, _, _ = select.select([m2_fd], [], [], 0.05)
+                        if m2_fd in rr:
+                            try:
+                                if not os.read(m2_fd, 4096):
+                                    break
+                            except OSError:
+                                break
+                    rc_m2 = pm2.wait(timeout=2.0)
+                    self.assertEqual(rc_m2, 75, f"Expected mosh stall fallback exit 75, got {rc_m2}")
+                    self.assertFalse(
+                        (ldir_m / f"tab-{tok_m2}.json").exists(),
+                        "Mosh->SSH fallback (exit 75) must remove lease instead of marking closed=True",
+                    )
+                finally:
+                    try:
+                        os.close(m2_fd)
+                    except OSError:
+                        pass
+                    if pm2.poll() is None:
+                        pm2.kill()
+                        pm2.wait(timeout=2)
+            finally:
+                udp_s.close()
+
+        # 4. Selective zero-downtime setup-mac.sh, race-free reconcile order & truthful docs
+        pw_src15 = WATCHER_PATH.read_text(encoding="utf-8")
+        self.assertLess(
+            pw_src15.index("entries = sorted(cdir.iterdir())"),
+            pw_src15.index('["ps", "-ww", "-u"'),
+            "reconcile_client_leases must snapshot directory entries BEFORE running ps",
+        )
+        self.assertIn("os.link(tmp_name, str(lp))", pw_src15)
+        self.assertIn('"${FRONTIER_FORCE_REBUILD:-0}" != "1"', mac_setup_src)
+        self.assertIn('[[ "$_out" == *"state = running"* ]]', mac_setup_src)
+        for token in ("BRIDGE_BIN_CHANGED", "CUA_BIN_CHANGED", "LINK_BIN_CHANGED", "PORT_BIN_CHANGED", "MENU_BIN_CHANGED", "is_agent_running"):
+            self.assertIn(token, mac_setup_src)
+        r_dry = subprocess.run(["/bin/bash", str(REPO / "mac" / "setup-mac.sh"), "--dry-run"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        for doc_rel in ("README.md", "README.ru.md", "docs/cheatsheet.md", "docs/cheatsheet.ru.md"):
+            txt = (REPO / doc_rel).read_text(encoding="utf-8")
+            self.assertNotIn("Executables, `.html` and `.svg` are refused", txt)
+            self.assertNotIn("executables, `.html` and `.svg` refused", txt)
+            self.assertNotIn("Исполняемые файлы, `.html` и `.svg` отклоняются", txt)
+            self.assertNotIn("исполняемые, `.html` и `.svg` отклоняются", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

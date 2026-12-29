@@ -1112,7 +1112,8 @@ def run_pty(
     connected_flag_path = (os.environ.get("FRONTIER_CONNECTED_FLAG") or "").strip()
     connected_marked = False
     connected_tail = b""
-    roam_lease_dir = _resolve_tab_lease_dir(allow_default=bool(roaming_ssh and tab_token))
+    track_tab_lease = bool(tab_token and (roaming_ssh or mosh_udp is not None))
+    roam_lease_dir = _resolve_tab_lease_dir(allow_default=track_tab_lease)
     roam_lease_path: Path | None = None
 
     def check_connected_marker(chunk: bytes) -> None:
@@ -1121,13 +1122,13 @@ def run_pty(
             return
         if connected_marked:
             return
-        if not connected_flag_path and connect_timeout_s is None and not roaming_ssh:
+        if not connected_flag_path and connect_timeout_s is None and not roaming_ssh and not track_tab_lease:
             return
         combined = connected_tail + chunk
         if any(m in combined for m in CONNECTED_OSC_MARKERS):
             connected_marked = True
             connected_tail = b""
-            if roaming_ssh and tab_token:
+            if track_tab_lease:
                 roam_lease_path = _write_tab_lease(roam_lease_dir, tab_token, closed=False)
             if connected_flag_path:
                 try:
@@ -1520,12 +1521,12 @@ def run_pty(
                     if exc.errno == errno.EINTR:
                         continue
                     stdin_eof = True
-                    if roaming_ssh:
+                    if roaming_ssh or mosh_udp is not None:
                         child_status = _terminate_child(pid)
                     break
                 if not data:
                     stdin_eof = True
-                    if roaming_ssh:
+                    if roaming_ssh or mosh_udp is not None:
                         child_status = _terminate_child(pid)
                         break
                     continue
@@ -1679,8 +1680,8 @@ def run_pty(
         signal.signal(signal.SIGWINCH, prev_winch)
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGHUP, prev_hup)
-        if roaming_ssh and tab_token:
-            if connected_marked and (stop_requested or stdin_eof or (child_status == (130 << 8))):
+        if track_tab_lease:
+            if connected_marked and not connect_timed_out and (stop_requested or stdin_eof or (child_status == (130 << 8))):
                 _write_tab_lease(roam_lease_dir, tab_token, closed=True)
                 _trigger_status_refresh_bg()
             else:
