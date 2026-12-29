@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import re
 import select
@@ -27,12 +28,16 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from pathlib import Path
 
 DARWIN_IP_BOUND_IF = 25
 CHUNK_SIZE = 65536
 HIGH_WATER = 262144
+DIAL_CACHE_TTL_S = 6 * 3600.0
+DIAL_CACHE_FILE = Path.home() / ".frontier" / "dial-cache.json"
 UTUN_RE = re.compile(r"^utun\d+$")
 ROUTE_IF_RE = re.compile(r"^\s*interface:\s*(\S+)")
 IFCONFIG_HDR_RE = re.compile(r"^([a-zA-Z0-9._-]+):\s+flags=.*<([^>]*)>")
@@ -200,7 +205,7 @@ def _resolve_ipv4(host: str, port: int) -> list[tuple[int, int, int, tuple[str, 
 
 
 def _configure_keepalive(sock: socket.socket) -> None:
-    """Configure low-latency TCP_NODELAY and fast dead-peer keepalive timers on the winning socket."""
+    """Configure low-latency TCP_NODELAY and cellular-safe TCP keepalive timers on the winning socket."""
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
@@ -213,7 +218,7 @@ def _configure_keepalive(sock: socket.socket) -> None:
         tcp_keepalive = getattr(socket, "TCP_KEEPALIVE", 0x10)
         tcp_keepintvl = getattr(socket, "TCP_KEEPINTVL", 0x101)
         tcp_keepcnt = getattr(socket, "TCP_KEEPCNT", 0x102)
-        for opt, val in ((tcp_keepalive, 10), (tcp_keepintvl, 3), (tcp_keepcnt, 3)):
+        for opt, val in ((tcp_keepalive, 20), (tcp_keepintvl, 5), (tcp_keepcnt, 4)):
             try:
                 sock.setsockopt(socket.IPPROTO_TCP, opt, val)
             except OSError:
@@ -224,10 +229,10 @@ def _configure_keepalive(sock: socket.socket) -> None:
         tcp_keepcnt = getattr(socket, "TCP_KEEPCNT", 6)
         tcp_user_timeout = getattr(socket, "TCP_USER_TIMEOUT", 18)
         for opt, val in (
-            (tcp_keepidle, 10),
-            (tcp_keepintvl, 3),
-            (tcp_keepcnt, 3),
-            (tcp_user_timeout, 8000),
+            (tcp_keepidle, 20),
+            (tcp_keepintvl, 5),
+            (tcp_keepcnt, 4),
+            (tcp_user_timeout, 45000),
         ):
             try:
                 sock.setsockopt(socket.IPPROTO_TCP, opt, val)
@@ -235,25 +240,89 @@ def _configure_keepalive(sock: socket.socket) -> None:
                 pass
 
 
+def _load_cached_port(host: str, cache_path: Path | None = None) -> int | None:
+    path = cache_path or DIAL_CACHE_FILE
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        ent = data.get(host)
+        if not isinstance(ent, dict):
+            return None
+        ts = float(ent.get("ts") or 0.0)
+        port = int(ent.get("port") or 0)
+        if (time.time() - ts) <= DIAL_CACHE_TTL_S and port in (22, 443):
+            return port
+    except Exception:
+        return None
+    return None
+
+
+def _save_cached_port(host: str, port: int, cache_path: Path | None = None) -> None:
+    if port not in (22, 443):
+        return
+    path = cache_path or DIAL_CACHE_FILE
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        data: dict[str, dict[str, object]] = {}
+        if path.is_file() and not path.is_symlink():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        prev = data.get(host)
+        now_ts = time.time()
+        if isinstance(prev, dict) and prev.get("port") == port and (now_ts - float(prev.get("ts") or 0.0)) < 600.0:
+            return
+        data[host] = {"port": port, "ts": int(now_ts)}
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".dial-cache.", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(data) + "\n")
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def build_utun_race_plan(
     port: int,
     utuns: list[str],
+    *,
+    preferred_port: int | None = None,
 ) -> tuple[list[tuple[int, str | None]], tuple[float, ...]]:
-    """Build staggered `[443, 22, 443, 22]` Happy-Eyeballs `(port, iface)` plan across live utuns."""
+    """Build calm single-SYN-first Happy-Eyeballs `(port, iface)` plan across live utuns.
+
+    Waits 1.10s (> typical 2-RTT intercontinental SSH banner) before launching the backup port
+    so steady-state dials send 1 TCP SYN instead of 4.
+    """
+    first_p = preferred_port if preferred_port in (22, 443) else 443
+    second_p = 22 if first_p == 443 else 443
     if not utuns:
         if port == 22:
-            return [(443, None), (22, None)], (0.0, 0.08)
+            return [(first_p, None), (second_p, None)], (0.0, 1.10)
         return [(port, None)], (0.0,)
     if port == 22:
-        ports = [443, 22, 443, 22]
-        delays = (0.0, 0.08, 0.50, 0.60)
         if len(utuns) == 1:
-            ifaces: list[str | None] = [utuns[0], utuns[0], utuns[0], utuns[0]]
-        else:
-            ifaces = [utuns[0], utuns[0], utuns[1], utuns[1]]
-        return list(zip(ports, ifaces)), delays
-    second = utuns[1] if len(utuns) >= 2 else utuns[0]
-    return [(port, utuns[0]), (port, second)], (0.0, 0.35)
+            return [(first_p, utuns[0]), (second_p, utuns[0])], (0.0, 1.10)
+        return [
+            (first_p, utuns[0]),
+            (second_p, utuns[0]),
+            (first_p, utuns[1]),
+            (second_p, utuns[1]),
+        ], (0.0, 1.10, 2.20, 3.00)
+    if len(utuns) >= 2:
+        return [(port, utuns[0]), (port, utuns[1])], (0.0, 1.25)
+    return [(port, utuns[0])], (0.0,)
 
 
 def _verify_ssh_banner(sock: socket.socket, timeout: float = 2.5) -> bool:
@@ -531,23 +600,37 @@ def _race_connect_ipv4(
 
 
 def dial(host: str, port: int) -> socket.socket:
-    total_deadline = time.monotonic() + 10.0
+    total_deadline = time.monotonic() + 13.5
     is_loopback = host == "localhost" or host.startswith("127.")
-    fallback_ports = [443, 22] if port == 22 else [port]
-    fallback_delays = (0.0, 0.08) if port == 22 else (0.0,)
+    cached_port = None if (is_loopback or port != 22) else _load_cached_port(host)
+    first_p = cached_port if cached_port in (22, 443) else 443
+    second_p = 22 if first_p == 443 else 443
+    fallback_ports = [first_p, second_p] if port == 22 else [port]
+    fallback_delays = (0.0, 1.10) if port == 22 else (0.0,)
+
+    def _record_win(sock: socket.socket) -> socket.socket:
+        if not is_loopback and port == 22:
+            try:
+                peer_port = int(sock.getpeername()[1])
+                _save_cached_port(host, peer_port)
+            except OSError:
+                pass
+        return sock
 
     utuns = detect_darwin_active_utuns() if (sys.platform == "darwin" and not is_loopback) else []
     if utuns:
-        plan, utun_delays = build_utun_race_plan(port, utuns)
+        plan, utun_delays = build_utun_race_plan(port, utuns, preferred_port=cached_port)
         try:
-            rem_utun = max(1.0, total_deadline - time.monotonic() - 3.5)
-            return _race_connect_ipv4(
-                host,
-                [p for p, _ in plan],
-                candidates=plan,
-                delays=utun_delays,
-                total_timeout=min(4.8, rem_utun),
-                verify_banner=True,
+            rem_utun = max(1.5, total_deadline - time.monotonic() - 2.5)
+            return _record_win(
+                _race_connect_ipv4(
+                    host,
+                    [p for p, _ in plan],
+                    candidates=plan,
+                    delays=utun_delays,
+                    total_timeout=min(9.0, rem_utun),
+                    verify_banner=True,
+                )
             )
         except OSError:
             pass
@@ -558,25 +641,29 @@ def dial(host: str, port: int) -> socket.socket:
         if phys_if:
             try:
                 rem_phys = max(0.8, total_deadline - time.monotonic() - 1.5)
-                return _race_connect_ipv4(
-                    host,
-                    fallback_ports,
-                    utun=phys_if,
-                    delays=fallback_delays,
-                    total_timeout=min(2.5, rem_phys),
-                    verify_banner=True,
+                return _record_win(
+                    _race_connect_ipv4(
+                        host,
+                        fallback_ports,
+                        utun=phys_if,
+                        delays=fallback_delays,
+                        total_timeout=min(2.5, rem_phys),
+                        verify_banner=True,
+                    )
                 )
             except OSError:
                 pass
 
     rem_fb = max(0.8, total_deadline - time.monotonic())
-    return _race_connect_ipv4(
-        host,
-        fallback_ports,
-        utun=None,
-        delays=fallback_delays,
-        total_timeout=min(3.8, rem_fb),
-        verify_banner=True,
+    return _record_win(
+        _race_connect_ipv4(
+            host,
+            fallback_ports,
+            utun=None,
+            delays=fallback_delays,
+            total_timeout=min(9.0, rem_fb),
+            verify_banner=True,
+        )
     )
 
 
@@ -659,7 +746,7 @@ def pump(sock: socket.socket) -> int:
                         return 0
                 except OSError:
                     return 0
-            if half_closed_since is not None and not to_out and (time.monotonic() - half_closed_since) > 8.0:
+            if half_closed_since is not None and not to_out and (time.monotonic() - half_closed_since) > 20.0:
                 return 0
             sync_reg()
             if not sel.get_map():
@@ -764,13 +851,26 @@ def self_test() -> int:
     assert parse_darwin_physical_if("  interface: en0\n", ifconfig_sample) == "en0"
     assert parse_darwin_physical_if("  interface: utun6\n", ifconfig_sample) == "en0"
 
-    # 2. Verify `[443, 22, 443, 22]` candidate ordering & staggered delays `(0.0, 0.08, 0.50, 0.60)`
+    # 2. Verify calm single-SYN-first Happy-Eyeballs candidate ordering & staggered delays
     plan1, delays1 = build_utun_race_plan(22, ["utun6"])
-    assert plan1 == [(443, "utun6"), (22, "utun6"), (443, "utun6"), (22, "utun6")], plan1
-    assert delays1 == (0.0, 0.08, 0.50, 0.60), delays1
+    assert plan1 == [(443, "utun6"), (22, "utun6")], plan1
+    assert delays1 == (0.0, 1.10), delays1
+    plan1_pref, delays1_pref = build_utun_race_plan(22, ["utun6"], preferred_port=22)
+    assert plan1_pref == [(22, "utun6"), (443, "utun6")], plan1_pref
+    assert delays1_pref == (0.0, 1.10), delays1_pref
     plan2, delays2 = build_utun_race_plan(22, ["utun6", "utun7"])
     assert plan2 == [(443, "utun6"), (22, "utun6"), (443, "utun7"), (22, "utun7")], plan2
-    assert delays2 == (0.0, 0.08, 0.50, 0.60), delays2
+    assert delays2 == (0.0, 1.10, 2.20, 3.00), delays2
+
+    # 2b. Verify dial-cache roundtrip and cellular-safe Linux TCP_USER_TIMEOUT (>= 40000ms)
+    with tempfile.TemporaryDirectory() as td_cache:
+        cpath = Path(td_cache) / "dial-cache.json"
+        _save_cached_port("203.0.113.10", 22, cache_path=cpath)
+        assert _load_cached_port("203.0.113.10", cache_path=cpath) == 22
+        assert _load_cached_port("203.0.113.99", cache_path=cpath) is None
+    import inspect as _insp
+    ka_src = _insp.getsource(_configure_keepalive)
+    assert "(tcp_user_timeout, 45000)" in ka_src, "Linux TCP_USER_TIMEOUT must be >= 45000ms for cellular spikes"
 
     # 3. IPv4 literal fast path must skip `socket.getaddrinfo` completely
     assert _is_ipv4_literal("203.0.113.10")

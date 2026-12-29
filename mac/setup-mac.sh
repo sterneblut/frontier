@@ -254,10 +254,10 @@ Host frontier-vps
     ControlPath ~/.frontier/cm-%r@%h:%p
     ControlPersist 24h
     ConnectTimeout 14
-    ServerAliveInterval 3
-    ServerAliveCountMax 2
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
     TCPKeepAlive yes
-    IPQoS ef
+    IPQoS none
 
 Host frontier-vps-tty
     HostName {ip}
@@ -274,10 +274,10 @@ Host frontier-vps-tty
     ControlPath ~/.frontier/cm-tty-%r@%h:%p
     ControlPersist 24h
     ConnectTimeout 14
-    ServerAliveInterval 3
-    ServerAliveCountMax 2
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
     TCPKeepAlive yes
-    IPQoS ef
+    IPQoS none
 
 Host frontier-vps-sync
     HostName {ip}
@@ -313,7 +313,7 @@ Host frontier-vps-admin
     ConnectTimeout 14
     ServerAliveInterval 15
     ServerAliveCountMax 3
-    IPQoS ef
+    IPQoS none
 # <<< FRONTIER VPS END <<<
 """
 pattern = re.compile(r"\n?# >>> FRONTIER VPS START >>>.*?# <<< FRONTIER VPS END <<<\n?", re.S)

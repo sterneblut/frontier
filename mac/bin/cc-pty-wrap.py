@@ -25,6 +25,7 @@ import json
 import os
 import pty
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -38,6 +39,20 @@ import time
 import tty
 from pathlib import Path
 from typing import Callable
+
+RELAY_MAGIC = b"FRLY1\n"
+RELAY_HDR_FMT = "!BI"
+RELAY_HDR_LEN = struct.calcsize(RELAY_HDR_FMT)
+RELAY_MAX_FRAME = 131072
+RELAY_FT_HELLO = 0x01
+RELAY_FT_WELCOME = 0x02
+RELAY_FT_DATA_C2S = 0x03
+RELAY_FT_DATA_S2C = 0x04
+RELAY_FT_PING = 0x05
+RELAY_FT_PONG = 0x06
+RELAY_FT_WINCH = 0x07
+RELAY_FT_EXIT = 0x08
+RELAY_FT_SUPERSEDED = 0x09
 
 DARWIN_IP_BOUND_IF = 25
 DARWIN_SIOCGIFADDR = 0xC0206921
@@ -236,6 +251,19 @@ def parse_darwin_vpn_utun(netstat_output: str) -> str | None:
 def detect_darwin_vpn_utun() -> str | None:
     if sys.platform != "darwin":
         return None
+    try:
+        out = subprocess.check_output(
+            ["/sbin/route", "-n", "get", "-net", "0.0.0.0/1"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.4,
+        )
+        for line in out.splitlines():
+            m = re.match(r"^\s*interface:\s*(utun\d+)\s*$", line)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
     try:
         out = subprocess.check_output(
             ["/usr/sbin/netstat", "-rn", "-f", "inet"],
@@ -439,9 +467,13 @@ def run_helper_draining_pty(
     timeout_s: float,
     master_fd: int | None = None,
     udp_relay: _MoshUdpRelay | None = None,
+    drain_fds_fn: Callable[[], list[int]] | None = None,
+    drain_cb: Callable[[], None] | None = None,
 ) -> tuple[int, str]:
-    """Run a local helper subprocess while continuously draining master_fd -> stdout so streaming TUI never stalls."""
-    if master_fd is None or master_fd < 0:
+    """Run a local helper subprocess while continuously draining remote output so streaming TUI never stalls."""
+    has_master = master_fd is not None and master_fd >= 0
+    has_cb = drain_cb is not None and drain_fds_fn is not None
+    if not has_master and not has_cb:
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
             return r.returncode, r.stdout
@@ -471,7 +503,18 @@ def run_helper_draining_pty(
             except Exception:
                 pass
             break
-        rlist: list[object] = [master_fd] if out_eof else [master_fd, out_fd]
+        rlist: list[object] = [] if out_eof else [out_fd]
+        if has_master and master_fd is not None:
+            rlist.append(master_fd)
+        cur_drain_fds: list[int] = []
+        if has_cb and drain_fds_fn is not None:
+            try:
+                cur_drain_fds = [dfd for dfd in drain_fds_fn() if dfd >= 0]
+            except Exception:
+                cur_drain_fds = []
+            for dfd in cur_drain_fds:
+                if dfd not in rlist:
+                    rlist.append(dfd)
         rem_sock_snap = udp_relay.rem_sock if udp_relay is not None else None
         if udp_relay is not None:
             rlist.append(udp_relay.local_sock)
@@ -482,6 +525,8 @@ def run_helper_draining_pty(
         except OSError as exc:
             if exc.errno == errno.EINTR:
                 continue
+            if exc.errno == errno.EBADF and has_cb:
+                continue
             break
         now_h = time.monotonic()
         if udp_relay is not None:
@@ -489,12 +534,17 @@ def run_helper_draining_pty(
                 udp_relay.handle_local_readable(now_h)
             if rem_sock_snap is not None and rem_sock_snap in ready and udp_relay.rem_sock is rem_sock_snap:
                 udp_relay.handle_rem_readable(now_h)
-        if master_fd in ready:
+        if has_master and master_fd is not None and master_fd in ready:
             try:
                 pty_data = os.read(master_fd, 65536)
                 if pty_data:
                     write_all(1, pty_data)
             except OSError:
+                pass
+        if has_cb and drain_cb is not None and cur_drain_fds and any(dfd in ready for dfd in cur_drain_fds):
+            try:
+                drain_cb()
+            except Exception:
                 pass
         if out_fd in ready:
             try:
@@ -524,7 +574,17 @@ def run_helper_draining_pty(
         proc.stdout.close()
     except OSError:
         pass
-    rc = proc.wait(timeout=1) if proc.poll() is None else (proc.returncode or 0)
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=0.5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+    rc = proc.returncode if proc.returncode is not None else 1
     return rc, chunks.decode("utf-8", errors="replace")
 
 
@@ -533,6 +593,8 @@ def push_dropped_files(
     pusher: str | None = None,
     master_fd: int | None = None,
     udp_relay: _MoshUdpRelay | None = None,
+    drain_fds_fn: Callable[[], list[int]] | None = None,
+    drain_cb: Callable[[], None] | None = None,
 ) -> list[str] | None:
     helper = pusher or resolve_helper("cc-push-drop-file")
     if not helper:
@@ -540,7 +602,14 @@ def push_dropped_files(
     remote_paths: list[str] = []
     for f in files:
         to_s = 120.0 if (f.is_dir() or (f.is_file() and f.stat().st_size > 10 * 1024 * 1024)) else 25.0
-        rc, out = run_helper_draining_pty([helper, "--", str(f)], timeout_s=to_s, master_fd=master_fd, udp_relay=udp_relay)
+        rc, out = run_helper_draining_pty(
+            [helper, "--", str(f)],
+            timeout_s=to_s,
+            master_fd=master_fd,
+            udp_relay=udp_relay,
+            drain_fds_fn=drain_fds_fn,
+            drain_cb=drain_cb,
+        )
         if rc != 0 or not out.strip():
             return None
         remote_paths.append(out.strip())
@@ -569,6 +638,8 @@ def handle_ctrl_v(
     enqueue: Callable[[bytes], None],
     master_fd: int | None = None,
     udp_relay: _MoshUdpRelay | None = None,
+    drain_fds_fn: Callable[[], list[int]] | None = None,
+    drain_cb: Callable[[], None] | None = None,
 ) -> None:
     ru = is_ru_lang()
     if sys.platform == "darwin":
@@ -577,7 +648,12 @@ def handle_ctrl_v(
             enqueue(b"\x16")
             return
         rc, raw_out = run_helper_draining_pty(
-            [pb_bin, "--mode", "smart-paste"], timeout_s=15.0, master_fd=master_fd, udp_relay=udp_relay
+            [pb_bin, "--mode", "smart-paste"],
+            timeout_s=15.0,
+            master_fd=master_fd,
+            udp_relay=udp_relay,
+            drain_fds_fn=drain_fds_fn,
+            drain_cb=drain_cb,
         )
         out = raw_out.strip() if rc == 0 else ""
         if out == "IMAGE_PUSHED":
@@ -641,7 +717,13 @@ def handle_ctrl_v(
                     raw_paths.append(shlex.quote(p_str))
         valid_files = classify_dropped_files(" ".join(raw_paths[:20])) if raw_paths else None
         if valid_files:
-            pushed = push_dropped_files(valid_files, master_fd=master_fd, udp_relay=udp_relay)
+            pushed = push_dropped_files(
+                valid_files,
+                master_fd=master_fd,
+                udp_relay=udp_relay,
+                drain_fds_fn=drain_fds_fn,
+                drain_cb=drain_cb,
+            )
             if pushed:
                 enqueue(BRACKET_START + (" ".join(pushed) + " ").encode("utf-8") + BRACKET_END)
                 return
@@ -651,7 +733,14 @@ def handle_ctrl_v(
     if img_idx is not None and (text_idx is None or img_idx < text_idx):
         clip_bin = resolve_helper("cc-push-clip-image")
         if clip_bin:
-            run_helper_draining_pty([clip_bin], timeout_s=15.0, master_fd=master_fd, udp_relay=udp_relay)
+            run_helper_draining_pty(
+                [clip_bin],
+                timeout_s=15.0,
+                master_fd=master_fd,
+                udp_relay=udp_relay,
+                drain_fds_fn=drain_fds_fn,
+                drain_cb=drain_cb,
+            )
     enqueue(b"\x16")
 
 
@@ -718,9 +807,47 @@ def _darwin_default_phys_if() -> str:
     return "en0"
 
 
+def _linux_default_phys_ip() -> str:
+    """Zero-subprocess Linux `/proc/net/route` + `SIOCGIFADDR` (0x8915) underlay IPv4 lookup."""
+    if not sys.platform.startswith("linux"):
+        return ""
+    iface = ""
+    try:
+        with open("/proc/net/route", "r", encoding="utf-8", errors="ignore") as f:
+            next(f, None)
+            for line in f:
+                cols = line.split()
+                if len(cols) >= 4 and cols[1] == "00000000":
+                    cand = cols[0]
+                    if not cand.startswith(("wg", "tun", "tailscale", "lo", "docker", "br-")):
+                        iface = cand
+                        break
+                    if not iface:
+                        iface = cand
+    except OSError:
+        return ""
+    if not iface:
+        return ""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        req = struct.pack("256s", iface.encode("ascii", "ignore")[:15])
+        res = fcntl.ioctl(s.fileno(), 0x8915, req)
+        ip = socket.inet_ntoa(res[20:24])
+        return "" if ip.startswith(("127.", "169.254.")) else ip
+    except OSError:
+        return ""
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
 def _local_network_fingerprint(phys_if_hint: str = "en0") -> tuple[str, str]:
     """Return `(route_ip, phys_if_ip)` so physical Wi-Fi/hotspot changes are detected even under split-VPN."""
     route_ip = _local_route_ipv4()
+    if sys.platform.startswith("linux"):
+        return route_ip, _linux_default_phys_ip()
     if sys.platform != "darwin":
         return route_ip, ""
     phys_ip = _darwin_iface_ipv4(phys_if_hint)
@@ -971,6 +1098,7 @@ def run_pty(
     roam_verify_deadline: float | None = None
     roam_forced_kill = False
     roam_kill_deadline: float | None = None
+    roam_reconnecting_since: float | None = None
 
     def _check_double_ctrl_c(chunk: bytes) -> bool:
         nonlocal last_ctrl_c_ts
@@ -1131,6 +1259,7 @@ def run_pty(
                 flush_chunk = bytes(roam_buf[first_idx:])
                 roam_buf.clear()
                 roam_reconnecting = False
+                roam_reconnecting_since = None
                 roam_backoff_s = 0.15
                 roam_verify_deadline = None
                 roam_route_changed_ts = 0.0
@@ -1217,9 +1346,18 @@ def run_pty(
                 child_status = _terminate_child(pid)
                 break
 
+            # Watchdog against permanent freeze inside roam_reconnecting (e.g., half-dead cm-tty)
+            if roaming_ssh and roam_reconnecting and roam_reconnecting_since is not None and not stop_requested:
+                if (now - roam_reconnecting_since) >= 10.0 and roam_kill_deadline is None:
+                    roam_reconnecting_since = now
+                    roam_forced_kill = True
+                    roam_kill_deadline = now + 1.0
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
             # Roaming TCP supervisor: fast recovery on lid sleep-wake or route/underlay change with active TX
-            # (never kills a healthy idle session on an unrelated split-VPN interface change;
-            #  OpenSSH ServerAliveInterval=3 / CountMax=2 reaps genuinely dead idle links in ~6s).
+            # (never kills a healthy idle session on an unrelated split-VPN interface change).
             if roaming_ssh and connected_marked and not roam_reconnecting and not stop_requested:
                 if (now - roam_last_probe_mono) >= 0.5:
                     wall_now = time.time()
@@ -1403,9 +1541,12 @@ def run_pty(
                 master_fd = -1
                 if not roam_reconnecting:
                     roam_reconnecting = True
+                    roam_reconnecting_since = time.monotonic()
                     winch_dirty = True
                     write_all(1, ROAM_ANSI_RESET + b"\x1b]0;[VPS \xc2\xb7 ...]\x07")
                     send_ui_hud("loading", "Переподключение" if is_ru_lang() else "Reconnecting")
+                else:
+                    roam_reconnecting_since = time.monotonic()
                 # Wait roam_backoff_s while continuing to read fd 0 (buffer typing; double Ctrl+C exits cleanly)
                 wait_until = time.monotonic() + roam_backoff_s
                 abort_reconnect = False
@@ -1439,7 +1580,8 @@ def run_pty(
                 if abort_reconnect or stop_requested or stdin_eof:
                     child_status = (130 << 8)
                     break
-                _evict_dead_cm_tty(forced=was_forced_kill)
+                # Never force-evict shared cm-tty across sibling tabs; only evict if ssh -O check reports dead
+                _evict_dead_cm_tty(forced=False)
                 roam_backoff_s = min(1.6, roam_backoff_s * 1.8)
                 roam_buf.clear()
                 roam_verify_deadline = None
@@ -1476,6 +1618,798 @@ def run_pty(
     if os.WIFSIGNALED(status):
         return 128 + os.WTERMSIG(status)
     return 1
+
+
+def _relay_pack(ftype: int, payload: bytes = b"") -> bytes:
+    return struct.pack(RELAY_HDR_FMT, ftype, len(payload)) + payload
+
+
+def _relay_try_pop(buf: bytearray) -> tuple[int, bytes] | None:
+    if len(buf) < RELAY_HDR_LEN:
+        return None
+    ftype, flen = struct.unpack(RELAY_HDR_FMT, buf[:RELAY_HDR_LEN])
+    if flen > RELAY_MAX_FRAME:
+        raise ValueError(f"relay frame too large: {flen}")
+    total = RELAY_HDR_LEN + flen
+    if len(buf) < total:
+        return None
+    body = bytes(buf[RELAY_HDR_LEN:total])
+    del buf[:total]
+    return ftype, body
+
+
+def _get_tty_winsize(fd: int = 0) -> tuple[int, int, int, int]:
+    try:
+        ws = fcntl.ioctl(fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+        r, c, xp, yp = struct.unpack("HHHH", ws)
+        return (r or 40, c or 136, xp, yp)
+    except OSError:
+        return (40, 136, 0, 0)
+
+
+class _RelayCarrier:
+    """One non-blocking `ssh -T ... cc-session-relay --connect` carrier subprocess."""
+
+    def __init__(self, cmd: list[str], *, use_warm_mux: bool) -> None:
+        self.cmd = cmd
+        self.use_warm_mux = use_warm_mux
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.in_fd = self.proc.stdin.fileno()
+        self.out_fd = self.proc.stdout.fileno()
+        os.set_blocking(self.in_fd, False)
+        os.set_blocking(self.out_fd, False)
+        self.tx_buf = bytearray()
+        self.rx_buf = bytearray()
+        self.got_magic = False
+        self.welcomed = False
+        self.eof = False
+        self.spawn_mono = time.monotonic()
+
+    def queue_frame(self, ftype: int, payload: bytes = b"") -> None:
+        self.tx_buf.extend(_relay_pack(ftype, payload))
+
+    def flush_tx(self) -> bool:
+        if not self.tx_buf:
+            return True
+        try:
+            n = os.write(self.in_fd, self.tx_buf)
+            if n > 0:
+                del self.tx_buf[:n]
+            return True
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            self.eof = True
+            return False
+
+    def read_rx(self) -> bool:
+        try:
+            chunk = os.read(self.out_fd, 65536)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            self.eof = True
+            return False
+        if not chunk:
+            self.eof = True
+            return False
+        self.rx_buf.extend(chunk)
+        return True
+
+    def close(self, *, wait_natural_s: float = 0.0) -> int | None:
+        for stream in (self.proc.stdin, self.proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if self.proc.poll() is None and wait_natural_s > 0.0:
+            try:
+                self.proc.wait(timeout=wait_natural_s)
+            except subprocess.TimeoutExpired:
+                pass
+        if self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    self.proc.terminate()
+                except OSError:
+                    pass
+            dl = time.monotonic() + 0.12
+            while time.monotonic() < dl:
+                if self.proc.poll() is not None:
+                    break
+                time.sleep(0.015)
+            if self.proc.poll() is None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    try:
+                        self.proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    self.proc.wait(timeout=1.5)
+                except Exception:
+                    pass
+        else:
+            try:
+                self.proc.wait(timeout=0.5)
+            except Exception:
+                pass
+        return self.proc.returncode
+
+
+def run_session_relay(
+    *,
+    tab_token: str,
+    ssh_alias: str,
+    tty_alias: str,
+    remote_term: str = "xterm-256color",
+    staged_entry: str = "",
+    entry_script_file: str = "",
+    carrier_cmd_builder: Callable[[bool], list[str]] | None = None,
+    extra_hello: dict | None = None,
+) -> int:
+    """Lossless Make-Before-Break sequenced terminal client talking to VPS `cc-session-relay`."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return 126
+
+    entry_script_text = ""
+    if entry_script_file:
+        try:
+            entry_script_text = Path(entry_script_file).read_text(encoding="utf-8")
+        except OSError:
+            entry_script_text = ""
+
+    session_key = secrets.token_hex(32)
+    remote_relay_exec = (
+        "if [ -x /usr/local/bin/cc-session-relay ]; then exec /usr/local/bin/cc-session-relay --connect; else exit 127; fi"
+    )
+
+    def _default_cmd_builder(use_warm_mux: bool) -> list[str]:
+        if use_warm_mux and tty_alias and tty_alias != ssh_alias:
+            return [
+                "ssh",
+                "-T",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=14",
+                tty_alias,
+                remote_relay_exec,
+            ]
+        return [
+            "ssh",
+            "-T",
+            "-o", "BatchMode=yes",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "IPQoS=none",
+            "-o", "ConnectTimeout=14",
+            ssh_alias,
+            remote_relay_exec,
+        ]
+
+    build_cmd = carrier_cmd_builder or _default_cmd_builder
+
+    # Tunables (overridable via env for deterministic chaos tests)
+    def _env_float(name: str, default: float, lo: float) -> float:
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            return default
+        try:
+            return max(lo, float(raw))
+        except ValueError:
+            return default
+
+    tx_suspect_override = _env_float("FRONTIER_RELAY_TX_SUSPECT_S", 0.0, 0.0)
+    idle_ping_interval_s = _env_float("FRONTIER_RELAY_PING_INTERVAL_S", 12.0, 0.2)
+    idle_ping_timeout_s = _env_float("FRONTIER_RELAY_PING_TIMEOUT_S", 4.0, 0.2)
+    cold_standby_s = _env_float("FRONTIER_RELAY_COLD_STANDBY_S", 1.8, 0.2)
+
+    old_tty = termios.tcgetattr(0)
+    connected_flag_path = (os.environ.get("FRONTIER_CONNECTED_FLAG") or "").strip()
+
+    cli_tx_ring = bytearray()
+    cli_tx_base = 0
+    cli_tx_head = 0
+    cli_tx_sent_off = 0
+    oldest_unacked_tx_mono: float | None = None
+    cli_rx_seq = 0
+    connected_marked = False
+    smoothed_rtt_s = 0.50
+
+    active: _RelayCarrier | None = None
+    standby: _RelayCarrier | None = None
+    last_standby_spawn_mono = -1e9
+    last_rx_mono = time.monotonic()
+    pending_ping_mono: float | None = None
+    pending_ping_ts_us = 0
+    pending_ping_timeout_s = idle_ping_timeout_s
+    roam_hud_active = False
+    cold_direct_tried = False
+    reconnect_backoff_s = 0.15
+    next_reconnect_mono = 0.0
+    final_exit_code: int | None = None
+
+    winch_dirty = False
+    stop_requested = False
+
+    def _on_winch(_signum: int, _frame: object) -> None:
+        nonlocal winch_dirty
+        winch_dirty = True
+
+    def _on_term(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    prev_winch = signal.signal(signal.SIGWINCH, _on_winch)
+    prev_term = signal.signal(signal.SIGTERM, _on_term)
+    prev_hup = signal.signal(signal.SIGHUP, _on_term)
+
+    roam_phys_if = _darwin_default_phys_if()
+    roam_last_phys_refresh = time.monotonic()
+    roam_last_net = _local_network_fingerprint(roam_phys_if)
+    roam_last_probe_mono = time.monotonic()
+    roam_last_wall = time.time()
+
+    in_paste = False
+    passthrough_paste = False
+    passthrough_tail = b""
+    paste_buf = bytearray()
+    paste_start_ts = 0.0
+    pending_esc = bytearray()
+    esc_ts = 0.0
+    stdin_eof = False
+    last_ctrl_c_ts = 0.0
+
+    def _check_double_ctrl_c(chunk: bytes) -> bool:
+        nonlocal last_ctrl_c_ts
+        cnt = chunk.count(b"\x03")
+        if cnt == 0:
+            return False
+        now_c = time.monotonic()
+        if cnt >= 2 or (now_c - last_ctrl_c_ts) < 0.6:
+            return True
+        last_ctrl_c_ts = now_c
+        return False
+
+    def _make_hello_payload() -> bytes:
+        rows, cols, _, _ = _get_tty_winsize(0)
+        obj: dict[str, object] = {
+            "v": 1,
+            "tab": tab_token,
+            "key": session_key,
+            "rx_off": cli_rx_seq,
+            "rows": rows,
+            "cols": cols,
+            "term": remote_term,
+            "entry": staged_entry,
+            "entry_script": entry_script_text,
+            "allow_create": True,
+        }
+        if extra_hello:
+            obj.update(extra_hello)
+        return json.dumps(obj).encode("utf-8")
+
+    def _spawn_carrier(use_warm_mux: bool) -> _RelayCarrier:
+        c = _RelayCarrier(build_cmd(use_warm_mux), use_warm_mux=use_warm_mux)
+        c.queue_frame(RELAY_FT_HELLO, _make_hello_payload())
+        return c
+
+    def _advance_tx_ack(ack_cli: int) -> None:
+        nonlocal cli_tx_base, cli_tx_sent_off, oldest_unacked_tx_mono
+        if ack_cli <= cli_tx_base:
+            return
+        clamped = min(ack_cli, cli_tx_head)
+        adv = clamped - cli_tx_base
+        if adv > 0:
+            del cli_tx_ring[:adv]
+            cli_tx_base = clamped
+            if cli_tx_sent_off < cli_tx_base:
+                cli_tx_sent_off = cli_tx_base
+        if cli_tx_base >= cli_tx_head:
+            oldest_unacked_tx_mono = None
+
+    def _send_pending_tx(carrier: _RelayCarrier | None) -> None:
+        nonlocal cli_tx_sent_off
+        if carrier is None or not carrier.welcomed:
+            return
+        if cli_tx_sent_off < cli_tx_base:
+            cli_tx_sent_off = cli_tx_base
+        while cli_tx_sent_off < cli_tx_head:
+            start_idx = cli_tx_sent_off - cli_tx_base
+            chunk = bytes(cli_tx_ring[start_idx : start_idx + 32768])
+            if not chunk:
+                break
+            carrier.queue_frame(RELAY_FT_DATA_C2S, struct.pack("!QQ", cli_tx_sent_off, cli_rx_seq) + chunk)
+            cli_tx_sent_off += len(chunk)
+
+    def queue_client_bytes(data: bytes) -> None:
+        nonlocal cli_tx_head, oldest_unacked_tx_mono
+        if not data:
+            return
+        was_empty = (cli_tx_head == cli_tx_base)
+        # Never front-truncate unacked bytes (backpressure is enforced on fd 0 read size)
+        cli_tx_ring.extend(data)
+        cli_tx_head += len(data)
+        if was_empty:
+            oldest_unacked_tx_mono = time.monotonic()
+        _send_pending_tx(active)
+
+    def _drain_carrier(c: _RelayCarrier, is_standby: bool) -> None:
+        nonlocal active, standby, connected_marked, cli_rx_seq, cli_tx_base, cli_tx_head, cli_tx_sent_off
+        nonlocal last_rx_mono, smoothed_rtt_s, pending_ping_mono, pending_ping_ts_us, oldest_unacked_tx_mono
+        nonlocal roam_hud_active, reconnect_backoff_s, final_exit_code, winch_dirty
+        if not c.read_rx():
+            return
+        now = time.monotonic()
+        if not c.got_magic:
+            if len(c.rx_buf) < len(RELAY_MAGIC):
+                return
+            if not c.rx_buf.startswith(RELAY_MAGIC):
+                c.eof = True
+                return
+            del c.rx_buf[: len(RELAY_MAGIC)]
+            c.got_magic = True
+
+        while True:
+            try:
+                fr = _relay_try_pop(c.rx_buf)
+            except ValueError:
+                c.eof = True
+                return
+            if fr is None:
+                return
+            ftype, payload = fr
+            if ftype == RELAY_FT_WELCOME:
+                try:
+                    w = json.loads(payload.decode("utf-8"))
+                except Exception:
+                    c.eof = True
+                    return
+                if not isinstance(w, dict) or not w.get("ok"):
+                    c.eof = True
+                    return
+                was_connected = connected_marked
+                c.welcomed = True
+                last_rx_mono = now
+                reconnect_backoff_s = 0.15
+                pending_ping_mono = None
+                pending_ping_ts_us = 0
+                if not connected_marked:
+                    connected_marked = True
+                    if connected_flag_path:
+                        try:
+                            Path(connected_flag_path).parent.mkdir(parents=True, exist_ok=True)
+                            Path(connected_flag_path).write_text("1\n", encoding="utf-8")
+                        except OSError:
+                            pass
+                if is_standby:
+                    old = active
+                    active = c
+                    standby = None
+                    is_standby = False
+                    if old is not None and old is not c:
+                        old.close()
+                elif standby is not None and standby is not c:
+                    standby.close()
+                    standby = None
+                if roam_hud_active:
+                    roam_hud_active = False
+                    send_ui_hud("info", "Подключено" if is_ru_lang() else "Reconnected")
+
+                if was_connected and w.get("mode") == "created":
+                    # Fresh broker after VPS reboot or broker restart -> cleanly rebase RX & TX offsets to 0
+                    write_all(1, ROAM_ANSI_RESET)
+                    cli_rx_seq = int(w.get("srv_base") or 0)
+                    cli_tx_base = 0
+                    cli_tx_head = len(cli_tx_ring)
+                    cli_tx_sent_off = 0
+                else:
+                    _advance_tx_ack(int(w.get("client_tx_ack") or 0))
+                    if w.get("resync"):
+                        write_all(1, ROAM_ANSI_RESET)
+                        cli_rx_seq = max(cli_rx_seq, int(w.get("srv_base") or cli_rx_seq))
+                    cli_tx_sent_off = cli_tx_base
+                _send_pending_tx(active)
+                oldest_unacked_tx_mono = now if cli_tx_head > cli_tx_base else None
+                if winch_dirty and active is not None:
+                    winch_dirty = False
+                    r, col, xp, yp = _get_tty_winsize(0)
+                    active.queue_frame(RELAY_FT_WINCH, struct.pack("!HHHH", r, col, xp, yp))
+                continue
+
+            if is_standby or c is not active:
+                continue
+
+            if ftype == RELAY_FT_DATA_S2C:
+                if len(payload) < 16:
+                    continue
+                seq, ack_cli = struct.unpack("!QQ", payload[:16])
+                raw = payload[16:]
+                last_rx_mono = now
+                _advance_tx_ack(ack_cli)
+                if standby is not None and not standby.welcomed and cli_tx_head == cli_tx_base and pending_ping_mono is None:
+                    # Carrier A recovered on its own (transient RTT spike) -> cancel standby!
+                    standby.close()
+                    standby = None
+                if seq < cli_rx_seq:
+                    skip = cli_rx_seq - seq
+                    if skip >= len(raw):
+                        continue
+                    raw = raw[skip:]
+                if raw:
+                    cli_rx_seq += len(raw)
+                    write_all(1, raw)
+            elif ftype == RELAY_FT_PONG:
+                if len(payload) == 16:
+                    ts_us, ack_cli = struct.unpack("!QQ", payload)
+                    last_rx_mono = now
+                    _advance_tx_ack(ack_cli)
+                    if ts_us > 0 and pending_ping_mono is not None and ts_us == pending_ping_ts_us:
+                        rtt = max(0.01, now - pending_ping_mono)
+                        smoothed_rtt_s = 0.7 * smoothed_rtt_s + 0.3 * min(3.0, rtt)
+                        pending_ping_mono = None
+                        pending_ping_ts_us = 0
+                    if standby is not None and not standby.welcomed and cli_tx_head == cli_tx_base and pending_ping_mono is None:
+                        standby.close()
+                        standby = None
+            elif ftype == RELAY_FT_EXIT:
+                if len(payload) == 4:
+                    final_exit_code = struct.unpack("!i", payload)[0]
+                else:
+                    final_exit_code = 0
+                return
+            elif ftype == RELAY_FT_SUPERSEDED:
+                c.eof = True
+                return
+
+    def _helper_drain_fds() -> list[int]:
+        fds: list[int] = []
+        if active is not None and not active.eof:
+            fds.append(active.out_fd)
+        if standby is not None and not standby.eof:
+            fds.append(standby.out_fd)
+        return fds
+
+    def _helper_drain_cb() -> None:
+        orig_active = active
+        if standby is not None and not standby.eof:
+            _drain_carrier(standby, True)
+        if orig_active is not None and orig_active is active and not orig_active.eof:
+            _drain_carrier(orig_active, False)
+
+    def flush_pending_esc() -> None:
+        if pending_esc:
+            queue_client_bytes(bytes(pending_esc))
+            pending_esc.clear()
+
+    def process_input_bytes(raw: bytes) -> None:
+        nonlocal in_paste, passthrough_paste, passthrough_tail, paste_buf, paste_start_ts, pending_esc, esc_ts
+        buf = bytes(pending_esc) + raw
+        pending_esc.clear()
+        i = 0
+        n = len(buf)
+        ru = is_ru_lang()
+
+        while i < n:
+            if passthrough_paste:
+                combined = passthrough_tail + buf[i:]
+                end_pos = combined.find(BRACKET_END)
+                if end_pos != -1:
+                    advance = end_pos + len(BRACKET_END) - len(passthrough_tail)
+                    if advance > 0:
+                        queue_client_bytes(buf[i : i + advance])
+                        i += advance
+                    passthrough_tail = b""
+                    passthrough_paste = False
+                else:
+                    queue_client_bytes(buf[i:])
+                    keep = len(BRACKET_END) - 1
+                    passthrough_tail = combined[-keep:] if len(combined) >= keep else combined
+                    i = n
+                continue
+
+            if in_paste:
+                paste_buf.extend(buf[i:])
+                i = n
+                end_pos = paste_buf.find(BRACKET_END)
+                if end_pos != -1:
+                    inner = bytes(paste_buf[:end_pos])
+                    trailing = bytes(paste_buf[end_pos + len(BRACKET_END) :])
+                    paste_buf.clear()
+                    in_paste = False
+                    rewritten: bytes | None = None
+                    try:
+                        inner_text = inner.decode("utf-8")
+                    except UnicodeDecodeError:
+                        inner_text = ""
+                    files = classify_dropped_files(inner_text) if inner_text else None
+                    if files:
+                        pushed = push_dropped_files(
+                            files,
+                            drain_fds_fn=_helper_drain_fds,
+                            drain_cb=_helper_drain_cb,
+                        )
+                        if pushed:
+                            rewritten = (" ".join(pushed) + " ").encode("utf-8")
+                            label = (
+                                f"Передано файлов: {len(pushed)}" if len(pushed) > 1 else f"Файл передан: {files[0].name}"
+                            ) if ru else (
+                                f"Uploaded {len(pushed)} files" if len(pushed) > 1 else f"Uploaded {files[0].name}"
+                            )
+                            send_ui_hud("success", label)
+                    queue_client_bytes(BRACKET_START + (rewritten if rewritten is not None else inner) + BRACKET_END)
+                    if trailing:
+                        process_input_bytes(trailing)
+                elif len(paste_buf) > MAX_DROP_PASTE_BYTES:
+                    keep = len(BRACKET_END) - 1
+                    passthrough_tail = bytes(paste_buf[-keep:]) if len(paste_buf) >= keep else bytes(paste_buf)
+                    queue_client_bytes(BRACKET_START + bytes(paste_buf))
+                    paste_buf.clear()
+                    in_paste = False
+                    passthrough_paste = True
+                continue
+
+            next_ctrl_v = buf.find(b"\x16", i)
+            next_esc = buf.find(b"\x1b", i)
+            candidates = [p for p in (next_ctrl_v, next_esc) if p != -1]
+            if not candidates:
+                queue_client_bytes(buf[i:])
+                break
+            pos = min(candidates)
+            if pos > i:
+                queue_client_bytes(buf[i:pos])
+                i = pos
+
+            if buf[i : i + 1] == b"\x16":
+                handle_ctrl_v(
+                    queue_client_bytes,
+                    drain_fds_fn=_helper_drain_fds,
+                    drain_cb=_helper_drain_cb,
+                )
+                i += 1
+                continue
+
+            rem = buf[i:]
+            if rem.startswith(BRACKET_START):
+                in_paste = True
+                paste_buf.clear()
+                paste_start_ts = time.monotonic()
+                i += len(BRACKET_START)
+                continue
+            if len(rem) < len(BRACKET_START) and BRACKET_START.startswith(rem):
+                pending_esc.extend(rem)
+                esc_ts = time.monotonic()
+                break
+            queue_client_bytes(b"\x1b")
+            i += 1
+
+    def _trigger_standby(now: float) -> None:
+        nonlocal standby, last_standby_spawn_mono
+        min_gap = 0.25 if (tx_suspect_override > 0.0 and tx_suspect_override < 1.0) else 1.5
+        if standby is not None or (now - last_standby_spawn_mono) < min_gap:
+            return
+        last_standby_spawn_mono = now
+        standby = _spawn_carrier(use_warm_mux=False)
+
+    try:
+        tty.setraw(0)
+        active = _spawn_carrier(use_warm_mux=True)
+        while not stop_requested and final_exit_code is None:
+            now = time.monotonic()
+
+            # Check dead/exited carriers (wait briefly before SIGTERM so exit 127 fallback is never raced)
+            if active is not None and (active.eof or active.proc.poll() is not None):
+                was_magic = active.got_magic
+                was_warm = active.use_warm_mux
+                rc_a = active.close(wait_natural_s=0.35 if not was_magic else 0.0)
+                active = None
+                if not connected_marked:
+                    if rc_a == 127 and not was_magic:
+                        return 126
+                    if standby is not None:
+                        active = standby
+                        standby = None
+                        cold_direct_tried = True
+                    elif was_warm and not cold_direct_tried:
+                        cold_direct_tried = True
+                        active = _spawn_carrier(use_warm_mux=False)
+                    else:
+                        return 255
+                else:
+                    if standby is not None:
+                        active = standby
+                        standby = None
+                    else:
+                        next_reconnect_mono = now + reconnect_backoff_s
+                        reconnect_backoff_s = min(1.6, reconnect_backoff_s * 1.8)
+                        if not roam_hud_active:
+                            roam_hud_active = True
+                            send_ui_hud("loading", "Переподключение" if is_ru_lang() else "Reconnecting")
+
+            if standby is not None and (standby.eof or standby.proc.poll() is not None):
+                s_magic = standby.got_magic
+                rc_s = standby.close(wait_natural_s=0.35 if not s_magic else 0.0)
+                standby = None
+                if not connected_marked:
+                    if rc_s == 127 and not s_magic:
+                        if active is not None:
+                            active.close()
+                            active = None
+                        return 126
+                    # Cold direct standby failed while warm active never welcomed -> server unreachable (don't loop 45s)
+                    if active is None or (active.use_warm_mux and not active.welcomed):
+                        if active is not None:
+                            active.close()
+                            active = None
+                        return 255
+
+            if standby is not None and not standby.welcomed and (now - standby.spawn_mono) >= 16.0:
+                standby.close()
+                standby = None
+
+            if active is None and connected_marked and now >= next_reconnect_mono:
+                active = _spawn_carrier(use_warm_mux=False)
+
+            # Speculative Make-Before-Break triggers (NEVER kills live Carrier A until Carrier B completes WELCOME!)
+            if active is not None:
+                if not active.welcomed:
+                    if not connected_marked and active.use_warm_mux and (now - active.spawn_mono) >= 15.0:
+                        active.close()
+                        active = None
+                        if standby is None:
+                            return 255
+                    elif active.use_warm_mux and (now - active.spawn_mono) >= cold_standby_s:
+                        _trigger_standby(now)
+                    elif not active.use_warm_mux and connected_marked and (now - active.spawn_mono) >= 12.0:
+                        active.close()
+                        active = None
+                        next_reconnect_mono = now + reconnect_backoff_s
+                        reconnect_backoff_s = min(1.6, reconnect_backoff_s * 1.8)
+                else:
+                    if winch_dirty:
+                        winch_dirty = False
+                        r, col, xp, yp = _get_tty_winsize(0)
+                        active.queue_frame(RELAY_FT_WINCH, struct.pack("!HHHH", r, col, xp, yp))
+
+                    # 1. Active unacked keystrokes -> speculative Make-Before-Break after adaptive threshold
+                    tx_thresh = (
+                        tx_suspect_override
+                        if tx_suspect_override > 0.0
+                        else max(1.8, min(3.5, 2.6 * smoothed_rtt_s))
+                    )
+                    if oldest_unacked_tx_mono is not None and (now - oldest_unacked_tx_mono) >= tx_thresh:
+                        _trigger_standby(now)
+
+                    # 2. Lid-wake or local route/IP change -> immediate non-destructive in-band PING
+                    if (now - roam_last_probe_mono) >= 0.5:
+                        wall_now = time.time()
+                        sleep_jump = (wall_now - roam_last_wall) - (now - roam_last_probe_mono)
+                        cur_net = _local_network_fingerprint(roam_phys_if)
+                        if sys.platform == "darwin" and not cur_net[1] and (now - roam_last_phys_refresh) >= 5.0:
+                            roam_phys_if = _darwin_default_phys_if()
+                            roam_last_phys_refresh = now
+                            cur_net = _local_network_fingerprint(roam_phys_if)
+                        roam_last_probe_mono = now
+                        roam_last_wall = wall_now
+                        net_changed = (
+                            (bool(cur_net[0]) and bool(roam_last_net[0]) and cur_net[0] != roam_last_net[0])
+                            or (bool(cur_net[1]) and bool(roam_last_net[1]) and cur_net[1] != roam_last_net[1])
+                        )
+                        roam_last_net = (cur_net[0] or roam_last_net[0], cur_net[1] or roam_last_net[1])
+                        if (sleep_jump > 2.5 or net_changed) and pending_ping_mono is None:
+                            pending_ping_ts_us = max(1, int(now * 1_000_000))
+                            pending_ping_mono = now
+                            pending_ping_timeout_s = min(idle_ping_timeout_s, 1.8)
+                            active.queue_frame(RELAY_FT_PING, struct.pack("!QQ", pending_ping_ts_us, cli_rx_seq))
+
+                    # 3. Idle periodic in-band PING (16 bytes every 12s)
+                    if pending_ping_mono is None and (now - last_rx_mono) >= idle_ping_interval_s:
+                        pending_ping_ts_us = max(1, int(now * 1_000_000))
+                        pending_ping_mono = now
+                        pending_ping_timeout_s = idle_ping_timeout_s
+                        active.queue_frame(RELAY_FT_PING, struct.pack("!QQ", pending_ping_ts_us, cli_rx_seq))
+                    elif pending_ping_mono is not None and (now - pending_ping_mono) >= pending_ping_timeout_s:
+                        _trigger_standby(now)
+
+            if pending_esc and (now - esc_ts) >= ESC_HOLD_TIMEOUT_S:
+                flush_pending_esc()
+            if in_paste and (now - paste_start_ts) >= DROP_PASTE_TIMEOUT_S:
+                keep = len(BRACKET_END) - 1
+                passthrough_tail = bytes(paste_buf[-keep:]) if len(paste_buf) >= keep else bytes(paste_buf)
+                queue_client_bytes(BRACKET_START + bytes(paste_buf))
+                paste_buf.clear()
+                in_paste = False
+                passthrough_paste = True
+
+            rlist: list[object] = [] if (stdin_eof or len(cli_tx_ring) >= 262144) else [0]
+            wlist: list[object] = []
+            if active is not None and not active.eof:
+                rlist.append(active.out_fd)
+                if active.tx_buf:
+                    wlist.append(active.in_fd)
+            if standby is not None and not standby.eof:
+                rlist.append(standby.out_fd)
+                if standby.tx_buf:
+                    wlist.append(standby.in_fd)
+
+            timeout = 0.15
+            if pending_esc:
+                timeout = min(timeout, max(0.005, ESC_HOLD_TIMEOUT_S - (now - esc_ts)))
+            if in_paste:
+                timeout = min(timeout, max(0.01, DROP_PASTE_TIMEOUT_S - (now - paste_start_ts)))
+
+            try:
+                rr, ww, _ = select.select(rlist, wlist, [], timeout)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                break
+
+            orig_active = active
+            if standby is not None and standby.out_fd in rr:
+                _drain_carrier(standby, True)
+            if orig_active is not None and orig_active is active and orig_active.out_fd in rr:
+                _drain_carrier(orig_active, False)
+            if active is not None and not active.eof and active.in_fd in ww:
+                active.flush_tx()
+            if standby is not None and not standby.eof and standby.in_fd in ww:
+                standby.flush_tx()
+
+            if 0 in rr:
+                try:
+                    room = max(1, 262144 - len(cli_tx_ring))
+                    data = os.read(0, min(65536, room))
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        continue
+                    break
+                if not data:
+                    stdin_eof = True
+                    continue
+                offline_now = (active is None or not active.welcomed)
+                if offline_now and b"\x03" in data:
+                    if _check_double_ctrl_c(data):
+                        final_exit_code = 130
+                        break
+                    rem_data = data.replace(b"\x03", b"")
+                    if rem_data:
+                        queue_client_bytes(rem_data)
+                elif offline_now:
+                    queue_client_bytes(data)
+                else:
+                    process_input_bytes(data)
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, old_tty)
+        signal.signal(signal.SIGWINCH, prev_winch)
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGHUP, prev_hup)
+        if active is not None:
+            active.close()
+        if standby is not None:
+            standby.close()
+
+    return final_exit_code if final_exit_code is not None else 0
 
 
 def self_test() -> int:
@@ -1838,6 +2772,124 @@ def self_test() -> int:
                 proc.kill()
                 proc.wait(timeout=2)
 
+    # 9. Verify Make-Before-Break --session-relay recovers from a SILENT NAT BLACKHOLE with
+    #    ZERO lost keystrokes, ZERO duplicate bytes, and ZERO screen flash!
+    relay_py = Path(__file__).resolve().parents[2] / "vps" / "bin" / "cc-session-relay.py"
+    if relay_py.is_file():
+        with tempfile.TemporaryDirectory() as td_mbb:
+            td_p = Path(td_mbb)
+            rdir = td_p / "run"
+            rdir.mkdir()
+            spawns_f = td_p / "spawns.txt"
+            # Mock carrier wrapper: Carrier #1 blackholes C2S after receiving "BEFORE_HOLE\n"
+            # (never exits, never reads/writes — simulating silent VPN NAT exit rotation!);
+            # Carrier #2 connects cleanly to the SAME broker -> Make-Before-Break must replay
+            # "DURING_BLACKHOLE\n" losslessly with 0 duplicates!
+            mock_carrier = td_p / "mock_carrier.py"
+            mock_carrier.write_text(
+                "import os, select, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(spawns_f)!r})\n"
+                "n = int(sf.read_text()) + 1 if sf.exists() else 1\n"
+                "sf.write_text(str(n))\n"
+                f"proc = subprocess.Popen([sys.executable, '-I', {str(relay_py)!r}, '--connect', '--rdir', {str(rdir)!r}], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n"
+                "in_fd = sys.stdin.fileno(); out_fd = sys.stdout.fileno()\n"
+                "p_in = proc.stdin.fileno(); p_out = proc.stdout.fileno()\n"
+                "for fd in (in_fd, out_fd, p_in, p_out):\n"
+                "    os.set_blocking(fd, False)\n"
+                "blackholed = False\n"
+                "seen_c2s = bytearray()\n"
+                "while True:\n"
+                "    rlist = [p_out] if blackholed else [in_fd, p_out]\n"
+                "    rr, _, _ = select.select(rlist, [], [], 0.05)\n"
+                "    if not blackholed and in_fd in rr:\n"
+                "        d = os.read(in_fd, 65536)\n"
+                "        if not d: break\n"
+                "        seen_c2s.extend(d)\n"
+                "        if n == 1 and b'DURING_BLACKHOLE' in seen_c2s:\n"
+                "            # Drop this frame silently and freeze forever (exact silent NAT blackhole!)\n"
+                "            blackholed = True\n"
+                "            continue\n"
+                "        os.write(p_in, d)\n"
+                "    if p_out in rr:\n"
+                "        d = os.read(p_out, 65536)\n"
+                "        if not d: break\n"
+                "        if not blackholed:\n"
+                "            os.write(out_fd, d)\n"
+                "proc.terminate()\n",
+                encoding="utf-8",
+            )
+            child_py = (
+                "import sys\n"
+                "sys.stdout.write('RELAY_READY\\n')\n"
+                "sys.stdout.flush()\n"
+                "for ln in sys.stdin:\n"
+                "  s = ln.strip()\n"
+                "  sys.stdout.write('GOT:' + s + '\\n')\n"
+                "  sys.stdout.flush()\n"
+                "  if s == 'DONE_EXIT':\n"
+                "    sys.exit(0)\n"
+            )
+            runner_code = (
+                "import importlib.util, json, sys\n"
+                f"spec = importlib.util.spec_from_file_location('pw_mbb', {str(Path(__file__).resolve())!r})\n"
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+                f"rc = mod.run_session_relay(tab_token='mbbtest12345', ssh_alias='a', tty_alias='b', "
+                f"carrier_cmd_builder=lambda w: [sys.executable, '-u', {str(mock_carrier)!r}], "
+                f"extra_hello={{'test_cmd': [sys.executable, '-u', '-c', {child_py!r}]}})\n"
+                "sys.exit(rc)\n"
+            )
+            m_fd, s_fd = pty.openpty()
+            env_mbb = {**os.environ, "FRONTIER_RELAY_TX_SUSPECT_S": "0.35", "FRONTIER_RELAY_COLD_STANDBY_S": "2.0"}
+            proc = subprocess.Popen(
+                [sys.executable, "-c", runner_code],
+                stdin=s_fd,
+                stdout=s_fd,
+                stderr=s_fd,
+                env=env_mbb,
+                close_fds=True,
+            )
+            os.close(s_fd)
+            os.set_blocking(m_fd, False)
+            out_mbb = bytearray()
+            stage = 0
+            dl_mbb = time.monotonic() + 10.0
+            try:
+                while time.monotonic() < dl_mbb:
+                    rr, _, _ = select.select([m_fd], [], [], 0.03)
+                    if m_fd in rr:
+                        try:
+                            ch = os.read(m_fd, 4096)
+                            if ch:
+                                out_mbb.extend(ch)
+                        except OSError:
+                            pass
+                    if stage == 0 and b"RELAY_READY" in out_mbb:
+                        os.write(m_fd, b"BEFORE_HOLE\n")
+                        stage = 1
+                    elif stage == 1 and b"GOT:BEFORE_HOLE" in out_mbb:
+                        # This line triggers Carrier #1 silent blackhole; Make-Before-Break MUST deliver it via Carrier #2!
+                        os.write(m_fd, b"DURING_BLACKHOLE\n")
+                        stage = 2
+                    elif stage == 2 and b"GOT:DURING_BLACKHOLE" in out_mbb:
+                        os.write(m_fd, b"DONE_EXIT\n")
+                        stage = 3
+                    if proc.poll() is not None:
+                        break
+                rc_mbb = proc.wait(timeout=3.0)
+                assert rc_mbb == 0, f"Make-Before-Break relay exited {rc_mbb}; out={out_mbb!r}"
+                assert b"GOT:DURING_BLACKHOLE" in out_mbb, f"Keystroke typed during blackhole was lost! out={out_mbb!r}"
+                assert out_mbb.count(b"GOT:BEFORE_HOLE") == 1, f"Duplicate delivery detected: {out_mbb!r}"
+                assert int(spawns_f.read_text().strip()) >= 2, "Standby carrier was not spawned on blackhole"
+            finally:
+                try:
+                    os.close(m_fd)
+                except OSError:
+                    pass
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+
     print("PTY_WRAP_SELF_TEST_OK")
     return 0
 
@@ -1855,7 +2907,7 @@ def parse_mosh_udp_arg(raw: str) -> tuple[str, int]:
 def main() -> int:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: cc-pty-wrap.py [--self-test] [--roaming-ssh] [--connect-timeout <sec>] [--mosh-udp <host>:<port>] [--mosh-stall-timeout <sec>] [--mosh-force-relay] -- <command> [args...]")
+        print("Usage: cc-pty-wrap.py [--self-test] [--session-relay --tab-token <tok> --ssh-alias <a> --tty-alias <ta> --remote-term <t> [--staged-entry <p>] [--entry-script-file <f>]] [--roaming-ssh] [--connect-timeout <sec>] [--mosh-udp <host>:<port>] [--mosh-stall-timeout <sec>] [--mosh-force-relay] -- <command> [args...]")
         return 0
     if args[0] == "--self-test":
         return self_test()
@@ -1864,6 +2916,13 @@ def main() -> int:
     mosh_force_relay = False
     mosh_stall_timeout_s: float = 0.0
     roaming_ssh = False
+    session_relay = False
+    sr_tab_token = ""
+    sr_ssh_alias = "frontier-vps"
+    sr_tty_alias = "frontier-vps-tty"
+    sr_remote_term = "xterm-256color"
+    sr_staged_entry = ""
+    sr_entry_script_file = ""
     while args and args[0] != "--":
         if args[0] == "--connect-timeout" and len(args) >= 2:
             try:
@@ -1892,8 +2951,41 @@ def main() -> int:
         elif args[0] == "--roaming-ssh":
             roaming_ssh = True
             args = args[1:]
+        elif args[0] == "--session-relay":
+            session_relay = True
+            args = args[1:]
+        elif args[0] == "--tab-token" and len(args) >= 2:
+            sr_tab_token = args[1]
+            args = args[2:]
+        elif args[0] == "--ssh-alias" and len(args) >= 2:
+            sr_ssh_alias = args[1]
+            args = args[2:]
+        elif args[0] == "--tty-alias" and len(args) >= 2:
+            sr_tty_alias = args[1]
+            args = args[2:]
+        elif args[0] == "--remote-term" and len(args) >= 2:
+            sr_remote_term = args[1]
+            args = args[2:]
+        elif args[0] == "--staged-entry" and len(args) >= 2:
+            sr_staged_entry = args[1]
+            args = args[2:]
+        elif args[0] == "--entry-script-file" and len(args) >= 2:
+            sr_entry_script_file = args[1]
+            args = args[2:]
         else:
             break
+    if session_relay:
+        if not sr_tab_token:
+            print("Missing --tab-token for --session-relay", file=sys.stderr)
+            return 2
+        return run_session_relay(
+            tab_token=sr_tab_token,
+            ssh_alias=sr_ssh_alias,
+            tty_alias=sr_tty_alias,
+            remote_term=sr_remote_term,
+            staged_entry=sr_staged_entry,
+            entry_script_file=sr_entry_script_file,
+        )
     if args and args[0] == "--":
         args = args[1:]
     if not args:

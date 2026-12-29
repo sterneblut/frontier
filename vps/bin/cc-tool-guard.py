@@ -35,6 +35,7 @@ PROTECTED_PATH_PREFIXES = (
     "/usr/local/bin/cc-hygiene",
     "/usr/local/bin/cc-tool-guard.py",
     "/usr/local/bin/cc-prompt-guard.py",
+    "/usr/local/bin/cc-session-relay",
     "/usr/local/bin/claude",
     "/usr/local/lib/frontier/claude-real",
     "/usr/local/libexec",
@@ -58,7 +59,7 @@ BASH_PROTECTED_RE = re.compile(
     r"/etc/systemd(?:/|\s|$|['\"`;&|])|/etc/sysctl\.d(?:/|\s|$|['\"`;&|])|"
     r"/etc/profile\.d/00-frontier-locale\.sh|"
     r"/opt/frontier|/usr/local/bin/cc-hygiene|/usr/local/bin/cc-tool-guard\.py|"
-    r"/usr/local/bin/cc-prompt-guard\.py|/usr/local/bin/claude(?:/|\s|$|['\"`;&|])|"
+    r"/usr/local/bin/cc-prompt-guard\.py|/usr/local/bin/cc-session-relay(?:/|\s|$|['\"`;&|])|/usr/local/bin/claude(?:/|\s|$|['\"`;&|])|"
     r"/usr/local/lib/frontier/claude-real|/usr/local/libexec(?:/|\s|$|['\"`;&|])|"
     r"/run/cc-hygiene|/var/log/cc-hygiene|"
     r"\.claude/settings(?:\.local)?\.json|\.claude/\.credentials\.json|\.ssh/id_(?:ed25519|rsa|ecdsa)|"
@@ -84,7 +85,7 @@ BASH_SUBINTERP_RE = re.compile(
 )
 
 BASH_SENSITIVE_BASENAME_RE = re.compile(
-    r"(?:\b(?:cc-hygiene|cc-tool-guard|cc-prompt-guard|nftables\.conf|"
+    r"(?:\b(?:cc-hygiene|cc-tool-guard|cc-prompt-guard|cc-session-relay|nftables\.conf|"
     r"00-frontier\.conf|claude-real)\b|(?:\.claude/|managed-)settings(?:\.local)?\.json\b)"
 )
 

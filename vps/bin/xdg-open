@@ -358,19 +358,33 @@ def _retry_budget_s() -> float:
 def send_request(payload: dict, *, timeout_s: float = 40.0) -> dict:
     raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     has_req_id = bool(payload.get("req_id"))
+    idempotent_actions = {"open_url", "open_synced", "open_synced_dir", "pull_to_downloads"}
+    is_idempotent_action = str(payload.get("action") or "") in idempotent_actions
     base_budget = _retry_budget_s()
     has_custom_retry = os.environ.get("CC_BRIDGE_RETRY_SEC") is not None
     idempotent_reconnect = has_req_id and base_budget > 0.0 and (SOCK_PATH.startswith("/run/user/") or has_custom_retry)
     reconnect_window = max(base_budget, 12.0) if (idempotent_reconnect and not has_custom_retry) else base_budget
-    overall_deadline = time.monotonic() + (max(timeout_s + 20.0, reconnect_window) if idempotent_reconnect else max(base_budget, 0.1))
+    if idempotent_reconnect:
+        overall_budget = max(timeout_s + 20.0, reconnect_window)
+    elif is_idempotent_action and base_budget > 0.0:
+        overall_budget = max(timeout_s + 15.0, base_budget)
+    else:
+        overall_budget = max(base_budget, 0.1)
+    overall_deadline = time.monotonic() + overall_budget
     attempt_deadline = time.monotonic() + reconnect_window
     reconnect_cycles = 0
     last_err: Exception | None = None
     while True:
         sent_ok = False
+        sock_target_before = ""
         try:
             if not os.path.exists(SOCK_PATH):
                 raise FileNotFoundError(f"Client bridge socket unavailable at {SOCK_PATH} (check com.frontier.vps-link)")
+            if os.path.islink(SOCK_PATH):
+                try:
+                    sock_target_before = os.readlink(SOCK_PATH)
+                except OSError:
+                    sock_target_before = ""
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 eff_timeout = max(1.0, min(timeout_s, overall_deadline - time.monotonic())) if idempotent_reconnect else timeout_s
                 s.settimeout(eff_timeout)
@@ -394,7 +408,18 @@ def send_request(payload: dict, *, timeout_s: float = 40.0) -> dict:
         except OSError as exc:
             last_err = exc
             if isinstance(exc, (TimeoutError, socket.timeout)) and sent_ok:
-                break
+                sock_target_after = ""
+                if os.path.islink(SOCK_PATH):
+                    try:
+                        sock_target_after = os.readlink(SOCK_PATH)
+                    except OSError:
+                        sock_target_after = ""
+                symlink_flipped = bool(sock_target_before and sock_target_after and sock_target_after != sock_target_before)
+                if not (is_idempotent_action and symlink_flipped and reconnect_cycles < 2 and time.monotonic() < overall_deadline):
+                    break
+                reconnect_cycles += 1
+                time.sleep(0.2)
+                continue
             now = time.monotonic()
             if idempotent_reconnect and sent_ok and reconnect_cycles < 6 and now < overall_deadline:
                 # vps-link reset mid-download: start a fresh reconnect window to re-join the same req_id

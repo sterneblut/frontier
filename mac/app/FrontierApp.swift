@@ -303,6 +303,42 @@ func sshAlias() -> String {
     return "frontier-vps"
 }
 
+func isRelevantNetworkInterface(_ name: String) -> Bool {
+    let ignoredPrefixes = ["lo", "awdl", "llw", "bridge", "ap", "anpi", "vmenet", "gif", "stf", "ipsec", "XHC"]
+    for pref in ignoredPrefixes {
+        if name.hasPrefix(pref) { return false }
+    }
+    return true
+}
+
+func readVpsLinkLastPongEpoch() -> Double {
+    let healthPath = "\(FRONTIER_DIR)/vps-link-health.json"
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: healthPath)),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return 0.0
+    }
+    if let d = obj["lastPongEpoch"] as? Double { return d }
+    if let i = obj["lastPongEpoch"] as? Int { return Double(i) }
+    return 0.0
+}
+
+func pokeVpsLinkSupervisor() -> Bool {
+    let healthPath = "\(FRONTIER_DIR)/vps-link-health.json"
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: healthPath)),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let pidNum = obj["pid"] as? Int, pidNum > 1 else {
+        return false
+    }
+    let upd: Double = (obj["updatedEpoch"] as? Double) ?? Double((obj["updatedEpoch"] as? Int) ?? 0)
+    if upd > 0.0 && (Date().timeIntervalSince1970 - upd) > 90.0 {
+        return false
+    }
+    let pid = pid_t(pidNum)
+    let (rc, out) = runProcess("/bin/ps", args: ["-ww", "-o", "args=", "-p", String(pid)], timeoutSec: 1.5, mergeStderr: false)
+    guard rc == 0, out.contains("cc-vps-link") else { return false }
+    return Darwin.kill(pid, SIGUSR1) == 0
+}
+
 func activeInterfaceIPv4Signature() -> String {
     var ifaddr: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return "" }
@@ -317,9 +353,14 @@ func activeInterfaceIPv4Signature() -> String {
            let addr = cur.pointee.ifa_addr,
            addr.pointee.sa_family == UInt8(AF_INET) {
             let name = String(cString: cur.pointee.ifa_name)
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                entries.append("\(name)=\(String(cString: host))")
+            if isRelevantNetworkInterface(name) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if !ip.hasPrefix("169.254.") {
+                        entries.append("\(name)=\(ip)")
+                    }
+                }
             }
         }
         ptr = cur.pointee.ifa_next
@@ -958,10 +999,10 @@ func loadCachedStatus(maxAgeSec: Int = 20) -> FrontierStatus? {
 }
 
 func loadOrProbeStatus() -> FrontierStatus {
-    if let cached = loadCachedStatus(maxAgeSec: 15) {
+    if let cached = loadCachedStatus(maxAgeSec: 30) {
         return cached
     }
-    _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 8.0)
+    _ = runProcess("/usr/bin/python3", args: [resolveHelper("cc-port-watcher.py"), "--once"], timeoutSec: 12.0)
     if let fresh = loadCachedStatus(maxAgeSec: 60) {
         return fresh
     }
@@ -1889,7 +1930,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
 
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard let self = self else { return }
-            let ifaces = path.availableInterfaces.map { $0.name }.sorted().joined(separator: ",")
+            let ifaces = path.availableInterfaces
+                .map { $0.name }
+                .filter { isRelevantNetworkInterface($0) }
+                .sorted()
+                .joined(separator: ",")
             let ips = activeInterfaceIPv4Signature()
             let sig = "\(path.status):\(ifaces):\(ips)"
             if self.lastNetSignature == nil {
@@ -1958,16 +2003,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuDel
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             guard isServerConfigured() && isWrapClaudeEnabled() else { return }
-            if !force && Date().timeIntervalSince(self.lastHealTime) < 8.0 {
+            if !force && Date().timeIntervalSince(self.lastHealTime) < 12.0 {
                 return
             }
             self.lastHealTime = Date()
-            let args = force ? ["--reconnect", "--force"] : ["--reconnect"]
-            _ = runProcess(resolveHelper("frontier-shell"), args: args, timeoutSec: 12.0)
+            // Send non-destructive SIGUSR1 in-band probe to cc-vps-link first; if a fresh post-poke
+            // PONG confirms the link survived the network blip, skip running frontier-shell --reconnect.
+            let pokeEpoch = Date().timeIntervalSince1970
+            let poked = pokeVpsLinkSupervisor()
+            if !force && poked {
+                Thread.sleep(forTimeInterval: 2.2)
+                if readVpsLinkLastPongEpoch() >= pokeEpoch - 0.1 {
+                    DispatchQueue.main.async { self.refreshUI() }
+                    return
+                }
+            }
+            let args = force ? ["--reconnect", "--force"] : ["--reconnect", "--no-restart-watcher"]
+            _ = runProcess(resolveHelper("frontier-shell"), args: args, timeoutSec: 25.0)
             DispatchQueue.main.async { self.refreshUI() }
         }
         pendingHealWork = work
-        netQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
+        netQueue.asyncAfter(deadline: .now() + 2.0, execute: work)
     }
 
     // MARK: - Zero-TCC Dynamic Cmd+V for Clipboard Screenshots

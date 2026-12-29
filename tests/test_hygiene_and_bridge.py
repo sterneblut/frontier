@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -3019,8 +3020,10 @@ EXPECTED_SETTINGS_SHA256=""
         mac_setup_src = (REPO / "mac" / "setup-mac.sh").read_text(encoding="utf-8")
         linux_setup_src = (REPO / "linux" / "setup-linux-client.sh").read_text(encoding="utf-8")
         for s_name, s_src in (("mac/setup-mac.sh", mac_setup_src), ("linux/setup-linux-client.sh", linux_setup_src)):
-            self.assertIn("ServerAliveInterval 3", s_src, f"{s_name} must use 3s keepalive for 6s dead-peer detection")
-            self.assertIn("ServerAliveCountMax 2", s_src, f"{s_name} must use count 2 for 6s dead-peer detection")
+            self.assertIn("ServerAliveInterval 15", s_src, f"{s_name} must use cellular-safe 15s keepalive")
+            self.assertIn("ServerAliveCountMax 3", s_src, f"{s_name} must use count 3 (45s cellular tolerance)")
+            self.assertIn("IPQoS none", s_src, f"{s_name} must use IPQoS none to avoid mobile carrier DSCP drops")
+            self.assertNotIn("ServerAliveInterval 3", s_src, f"{s_name} must not use hair-trigger 3s keepalive")
 
         pw_src = (REPO / "mac" / "bin" / "cc-port-watcher.py").read_text(encoding="utf-8")
         self.assertIn("_evict_dead_control_master", pw_src)
@@ -3549,9 +3552,9 @@ elif args and args[0] == "kill-session":
         # 4. cc-mac-bridge checks daemon.sock before invoking mutagen sync flush
         self.assertIn("mut_sock.is_socket()", bridge_src)
 
-        # 5. Wave-9.4: cc-port-watcher 2.5s reverse-socket probe + 2-strike guard, cc-ssh-dial EINTR safety, scoped umask 077
+        # 5. Wave-9.4/12: cc-port-watcher zero-boomerang local stat + 2-strike guard, cc-ssh-dial EINTR safety, scoped umask 077
         dial_src = (REPO / "mac" / "bin" / "cc-ssh-dial.py").read_text(encoding="utf-8")
-        self.assertIn("_s.settimeout(2.5)", pw_src)
+        self.assertIn("_is_live_unix_sock", pw_src)
         self.assertIn("consec_bridge_failures >= 2", pw_src)
         self.assertIn("consec_local_socks_failures >= 2", pw_src)
         self.assertIn("(errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK)", dial_src)
@@ -3572,7 +3575,8 @@ elif args and args[0] == "kill-session":
         self.assertIn("--partial", push_src)
         self.assertIn("RS_RC == 12 || RS_RC == 30 || RS_RC == 255", push_src)
         self.assertIn("PULL_RC == 12 || PULL_RC == 30 || PULL_RC == 255", cli_src)
-        self.assertIn("for _ in range(5):", fs_src)
+        self.assertIn("for _ in range(6):", fs_src)
+        self.assertIn("poke_vps_link_sigusr1()", fs_src)
         self.assertIn('"req_id": secrets.token_hex(16)', xdg_src)
         self.assertIn("CC_BRIDGE_RETRY_SEC", xdg_src)
         self.assertNotIn("CC_MAC_BRIDGE_RETRY_SEC", xdg_src)
@@ -4444,6 +4448,344 @@ elif args and args[0] == "kill-session":
         self.assertIn("stage_or_load_cached_entry", fs_w11b)
         self.assertIn('_TAB_TOK="${{1:-default}}"', fs_w11b)
         self.assertIn("exec bash '${STAGED_TCP_ENTRY}' '${CLIENT_TAB_TOKEN}'", fs_w11b)
+
+    def test_wave12_sla_roaming_and_stability(self) -> None:
+        import select
+        import time
+
+        # 1. cc-session-relay.py full self-test (SO_PEERCRED, wrong-key auth reject, Make-Before-Break SUPERSEDED,
+        #    dedup, 1.2 MiB detached burst drain, exit code propagation)
+        r_rel = subprocess.run(
+            [sys.executable, "-I", str(REPO / "vps" / "bin" / "cc-session-relay.py"), "--self-test"],
+            text=True, capture_output=True, timeout=20,
+        )
+        self.assertEqual(r_rel.returncode, 0, r_rel.stderr)
+        self.assertIn("CC_SESSION_RELAY_SELF_TEST_OK", r_rel.stdout)
+
+        # 2. RTT-spike resilience: Carrier A stalls 0.7s (> tx_suspect 0.3s) then recovers BEFORE slow Carrier B
+        #    -> Carrier A stays active, Carrier B is cancelled, 0 disconnects, 0 lost/duplicate keystrokes!
+        relay_py = REPO / "vps" / "bin" / "cc-session-relay.py"
+        pty_wrap_py = REPO / "mac" / "bin" / "cc-pty-wrap.py"
+        with tempfile.TemporaryDirectory() as td_sp:
+            td_p = Path(td_sp)
+            rdir = td_p / "run"
+            rdir.mkdir()
+            spawns_f = td_p / "spawns.txt"
+            spike_carrier = td_p / "spike_carrier.py"
+            spike_carrier.write_text(
+                "import os, select, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(spawns_f)!r})\n"
+                "n = int(sf.read_text()) + 1 if sf.exists() else 1\n"
+                "sf.write_text(str(n))\n"
+                "if n >= 2:\n"
+                "    # Slow standby carrier: still mid-KEX when Carrier #1 recovers from cellular RTT spike\n"
+                "    time.sleep(2.5)\n"
+                f"proc = subprocess.Popen([sys.executable, '-I', {str(relay_py)!r}, '--connect', '--rdir', {str(rdir)!r}], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n"
+                "in_fd = sys.stdin.fileno(); out_fd = sys.stdout.fileno()\n"
+                "p_in = proc.stdin.fileno(); p_out = proc.stdout.fileno()\n"
+                "for fd in (in_fd, out_fd, p_in, p_out):\n"
+                "    os.set_blocking(fd, False)\n"
+                "delayed = False\n"
+                "seen = bytearray()\n"
+                "while True:\n"
+                "    rr, _, _ = select.select([in_fd, p_out], [], [], 0.05)\n"
+                "    if in_fd in rr:\n"
+                "        d = os.read(in_fd, 65536)\n"
+                "        if not d: break\n"
+                "        seen.extend(d)\n"
+                "        if n == 1 and not delayed and b'SPIKE_CMD' in seen:\n"
+                "            delayed = True\n"
+                "            time.sleep(0.65)\n"
+                "        os.write(p_in, d)\n"
+                "    if p_out in rr:\n"
+                "        d = os.read(p_out, 65536)\n"
+                "        if not d: break\n"
+                "        os.write(out_fd, d)\n"
+                "proc.terminate()\n",
+                encoding="utf-8",
+            )
+            child_py = (
+                "import sys\n"
+                "sys.stdout.write('SPIKE_READY\\n')\n"
+                "sys.stdout.flush()\n"
+                "for ln in sys.stdin:\n"
+                "  s = ln.strip()\n"
+                "  sys.stdout.write('OK:' + s + '\\n')\n"
+                "  sys.stdout.flush()\n"
+                "  if s == 'SPIKE_EXIT':\n"
+                "    sys.exit(0)\n"
+            )
+            runner_code = (
+                "import importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('pw_sp', {str(pty_wrap_py)!r})\n"
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+                f"rc = mod.run_session_relay(tab_token='spiketest123', ssh_alias='a', tty_alias='b', "
+                f"carrier_cmd_builder=lambda w: [sys.executable, '-u', {str(spike_carrier)!r}], "
+                f"extra_hello={{'test_cmd': [sys.executable, '-u', '-c', {child_py!r}]}})\n"
+                "sys.exit(rc)\n"
+            )
+            import pty as _pty_mod
+            m_fd, s_fd = _pty_mod.openpty()
+            env_sp = {**os.environ, "FRONTIER_RELAY_TX_SUSPECT_S": "0.30", "FRONTIER_RELAY_COLD_STANDBY_S": "3.0"}
+            p_sp = subprocess.Popen(
+                [sys.executable, "-c", runner_code],
+                stdin=s_fd, stdout=s_fd, stderr=s_fd, env=env_sp, close_fds=True,
+            )
+            os.close(s_fd)
+            os.set_blocking(m_fd, False)
+            out_sp = bytearray()
+            st = 0
+            dl_sp = time.monotonic() + 10.0
+            try:
+                while time.monotonic() < dl_sp:
+                    rr, _, _ = select.select([m_fd], [], [], 0.03)
+                    if m_fd in rr:
+                        try:
+                            ch = os.read(m_fd, 4096)
+                            if ch:
+                                out_sp.extend(ch)
+                        except OSError:
+                            pass
+                    if st == 0 and b"SPIKE_READY" in out_sp:
+                        os.write(m_fd, b"SPIKE_CMD\n")
+                        st = 1
+                    elif st == 1 and b"OK:SPIKE_CMD" in out_sp:
+                        os.write(m_fd, b"SPIKE_EXIT\n")
+                        st = 2
+                    if p_sp.poll() is not None:
+                        break
+                rc_sp = p_sp.wait(timeout=3.0)
+                self.assertEqual(rc_sp, 0, f"RTT spike test exited {rc_sp}; out={out_sp!r}")
+                self.assertEqual(out_sp.count(b"OK:SPIKE_CMD"), 1, out_sp)
+                self.assertGreaterEqual(int(spawns_f.read_text().strip()), 2, "Standby should have started speculatively then cancelled cleanly")
+            finally:
+                try:
+                    os.close(m_fd)
+                except OSError:
+                    pass
+                if p_sp.poll() is None:
+                    p_sp.kill()
+                    p_sp.wait(timeout=2)
+
+        # 3. Zero-boomerang cc-port-watcher REMOTE_PROBE_PY (local stat check, no WAN reverse-socket connects)
+        #    and working `--stream` NDJSON output mode
+        pw_w12 = load_mod("cc_port_watcher_w12", REPO / "mac" / "bin" / "cc-port-watcher.py")
+        self.assertNotIn('_s.settimeout(2.5)', pw_w12.REMOTE_PROBE_PY)
+        self.assertNotIn('_cs.settimeout(1.5)', pw_w12.REMOTE_PROBE_PY)
+        self.assertIn("S_ISSOCK", pw_w12.REMOTE_PROBE_PY)
+        p_st = subprocess.Popen(
+            [sys.executable, "-c", pw_w12.REMOTE_PROBE_PY, "--stream", "1.0"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert p_st.stdout is not None
+            line1 = p_st.stdout.readline()
+            self.assertTrue(line1.strip(), "Expected immediate NDJSON line in --stream mode")
+            obj1 = json.loads(line1)
+            self.assertIn("bridgeSockPresent", obj1)
+            self.assertIn("cuaSockPresent", obj1)
+        finally:
+            p_st.terminate()
+            p_st.wait(timeout=3.0)
+
+        # 4. Non-forced `frontier-shell --reconnect` MUST NEVER assassinate live `frontier-vps-tty`
+        fs_w12 = (REPO / "mac" / "bin" / "frontier-shell").read_text(encoding="utf-8")
+        reconn_start = fs_w12.index("if force or not cm_ok:")
+        reconn_block = fs_w12[reconn_start : reconn_start + 500]
+        self.assertIn("if force:\n            evict_stale_tty_mux(True)", reconn_block)
+        self.assertIn("run_interactive_session_relay", fs_w12)
+
+        # 5. Linux systemd units include StartLimitIntervalSec=0 and host-key scan uses cc-ssh-dial.py
+        linux_src = (REPO / "linux" / "setup-linux-client.sh").read_text(encoding="utf-8")
+        self.assertEqual(linux_src.count("StartLimitIntervalSec=0"), 4)
+        self.assertIn("DIAL_PY_PROXY", linux_src)
+
+        # 6. cc-tool-guard.py protects /usr/local/bin/cc-session-relay and cc-vps-link uses 15x3 + SIGUSR1
+        tg_w12 = load_mod("cc_tool_guard_w12", REPO / "vps" / "bin" / "cc-tool-guard.py")
+        self.assertIsNotNone(tg_w12.evaluate({"tool_name": "Read", "tool_input": {"file_path": "/usr/local/bin/cc-session-relay"}}))
+        self.assertIsNotNone(tg_w12.evaluate({"tool_name": "Bash", "tool_input": {"command": "cat /usr/local/bin/cc-session-relay"}}))
+        vlink_src = (REPO / "mac" / "bin" / "cc-vps-link").read_text(encoding="utf-8")
+        self.assertIn("SIGUSR1", vlink_src)
+        self.assertIn("ServerAliveInterval=15", vlink_src)
+        self.assertIn("IPQoS=none", vlink_src)
+
+        # 7. FrontierApp.swift filters AWDL/bridge interfaces and pokes vps-link before reconnecting
+        app_w12 = (REPO / "mac" / "app" / "FrontierApp.swift").read_text(encoding="utf-8")
+        self.assertIn("isRelevantNetworkInterface", app_w12)
+        self.assertIn("pokeVpsLinkSupervisor", app_w12)
+        self.assertIn("readVpsLinkLastPongEpoch", app_w12)
+        self.assertIn("timeoutSec: 25.0", app_w12)
+
+        # 8. Pass-2 Red-Team regressions:
+        #    (a) Fast non-zero child exit in cc-session-relay returns exact exit code 77 (no Popen.__del__ steal)
+        #    (b) _resolve_safe_entry_path rejects relative/untrusted paths & materializes stale cache under rdir
+        #    (c) Exit-127 remote missing-relay returns 126 reliably
+        #    (d) VPS reboot / broker restart (`mode="created"` while connected_marked=True) rebases RX/TX cleanly
+        rel_mod = load_mod("cc_session_relay_w12", relay_py)
+        with tempfile.TemporaryDirectory() as td_r2:
+            td_rp = Path(td_r2)
+            rdir2 = td_rp / "run"
+            rdir2.mkdir()
+            # (b) path safety + stale reboot fallback
+            self.assertIsNone(rel_mod._resolve_safe_entry_path(rdir2, "frontier-entry-rel.sh", "echo hi"))
+            self.assertIsNone(rel_mod._resolve_safe_entry_path(rdir2, "/etc/frontier-entry-bad.sh", ""))
+            mat = rel_mod._resolve_safe_entry_path(rdir2, "/nonexistent-reboot-tmp/frontier-entry-h-1234.sh", "echo ok")
+            self.assertIsNotNone(mat)
+            assert mat is not None
+            self.assertEqual(mat.parent.resolve(), rdir2.resolve())
+            self.assertTrue(mat.is_file())
+
+            # (a) fast exit 77 propagation
+            tab77 = "fast77_" + "a" * 12
+            key77 = "b" * 64
+            p77 = subprocess.Popen(
+                [sys.executable, "-I", str(relay_py), "--connect", "--rdir", str(rdir2)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                assert p77.stdin is not None and p77.stdout is not None
+                h77 = {"v": 1, "tab": tab77, "key": key77, "rx_off": 0, "rows": 24, "cols": 80, "term": "xterm-256color", "test_cmd": [sys.executable, "-c", "import sys; sys.exit(77)"]}
+                p77.stdin.write(rel_mod.pack_frame(rel_mod.FT_HELLO, json.dumps(h77).encode("utf-8")))
+                p77.stdin.flush()
+                raw_out = p77.stdout.read()
+                self.assertTrue(raw_out.startswith(rel_mod.MAGIC))
+                buf77 = bytearray(raw_out[len(rel_mod.MAGIC):])
+                seen_exit77 = None
+                while True:
+                    fr = rel_mod.try_pop_frame(buf77)
+                    if fr is None:
+                        break
+                    if fr[0] == rel_mod.FT_EXIT:
+                        seen_exit77 = struct.unpack("!i", fr[1])[0]
+                self.assertEqual(seen_exit77, 77, f"Fast exit 77 was lost/fabricated as {seen_exit77}")
+            finally:
+                p77.wait(timeout=3.0)
+
+            # (c) exit 127 fallback -> returns 126 reliably
+            import pty as _pty2
+            m127, s127 = _pty2.openpty()
+            rc127_code = (
+                "import importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('pw127', {str(pty_wrap_py)!r})\n"
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+                "rc = mod.run_session_relay(tab_token='miss127test1', ssh_alias='a', tty_alias='b', "
+                "carrier_cmd_builder=lambda w: [sys.executable, '-c', 'import sys; sys.exit(127)'])\n"
+                "sys.exit(rc)\n"
+            )
+            p127 = subprocess.Popen([sys.executable, "-c", rc127_code], stdin=s127, stdout=s127, stderr=s127, close_fds=True)
+            os.close(s127)
+            try:
+                self.assertEqual(p127.wait(timeout=5.0), 126)
+            finally:
+                os.close(m127)
+                if p127.poll() is None:
+                    p127.kill()
+                    p127.wait(timeout=2)
+
+            # (d) VPS reboot / broker restart (`mode="created"` after connected_marked=True) rebases RX/TX cleanly
+            rdir_a = td_rp / "boot_a"
+            rdir_b = td_rp / "boot_b"
+            rdir_a.mkdir()
+            rdir_b.mkdir()
+            sp_rb = td_rp / "rb_spawns.txt"
+            rb_carrier = td_rp / "rb_carrier.py"
+            rb_carrier.write_text(
+                "import os, select, subprocess, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sp_rb)!r})\n"
+                "n = int(sf.read_text()) + 1 if sf.exists() else 1\n"
+                "sf.write_text(str(n))\n"
+                f"rdir = {str(rdir_a)!r} if n == 1 else {str(rdir_b)!r}\n"
+                f"proc = subprocess.Popen([sys.executable, '-I', {str(relay_py)!r}, '--connect', '--rdir', rdir], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n"
+                "in_fd = sys.stdin.fileno(); out_fd = sys.stdout.fileno()\n"
+                "p_in = proc.stdin.fileno(); p_out = proc.stdout.fileno()\n"
+                "for fd in (in_fd, out_fd, p_in, p_out):\n"
+                "    os.set_blocking(fd, False)\n"
+                "seen = bytearray()\n"
+                "while True:\n"
+                "    rr, _, _ = select.select([in_fd, p_out], [], [], 0.05)\n"
+                "    if in_fd in rr:\n"
+                "        d = os.read(in_fd, 65536)\n"
+                "        if not d: break\n"
+                "        seen.extend(d)\n"
+                "        if n == 1 and b'TRIGGER_REBOOT' in seen:\n"
+                "            # Simulate sudden VPS reboot killing Carrier #1\n"
+                "            proc.kill()\n"
+                "            sys.exit(255)\n"
+                "        os.write(p_in, d)\n"
+                "    if p_out in rr:\n"
+                "        d = os.read(p_out, 65536)\n"
+                "        if not d: break\n"
+                "        os.write(out_fd, d)\n"
+                "proc.terminate()\n",
+                encoding="utf-8",
+            )
+            rb_child = (
+                "import sys\n"
+                "sys.stdout.write('BOOT_READY\\n')\n"
+                "sys.stdout.flush()\n"
+                "for ln in sys.stdin:\n"
+                "  s = ln.strip()\n"
+                "  sys.stdout.write('RB:' + s + '\\n')\n"
+                "  sys.stdout.flush()\n"
+                "  if s == 'RB_DONE':\n"
+                "    sys.exit(0)\n"
+            )
+            rb_runner = (
+                "import importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('pw_rb', {str(pty_wrap_py)!r})\n"
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+                f"rc = mod.run_session_relay(tab_token='reboottest99', ssh_alias='a', tty_alias='b', "
+                f"carrier_cmd_builder=lambda w: [sys.executable, '-u', {str(rb_carrier)!r}], "
+                f"extra_hello={{'test_cmd': [sys.executable, '-u', '-c', {rb_child!r}]}})\n"
+                "sys.exit(rc)\n"
+            )
+            m_rb, s_rb = _pty2.openpty()
+            p_rb = subprocess.Popen([sys.executable, "-c", rb_runner], stdin=s_rb, stdout=s_rb, stderr=s_rb, close_fds=True)
+            os.close(s_rb)
+            os.set_blocking(m_rb, False)
+            out_rb = bytearray()
+            st_rb = 0
+            dl_rb = time.monotonic() + 10.0
+            try:
+                while time.monotonic() < dl_rb:
+                    rr, _, _ = select.select([m_rb], [], [], 0.03)
+                    if m_rb in rr:
+                        try:
+                            ch = os.read(m_rb, 4096)
+                            if ch:
+                                out_rb.extend(ch)
+                        except OSError:
+                            pass
+                    if st_rb == 0 and b"BOOT_READY" in out_rb:
+                        os.write(m_rb, b"PRE_BOOT\n")
+                        st_rb = 1
+                    elif st_rb == 1 and b"RB:PRE_BOOT" in out_rb:
+                        os.write(m_rb, b"TRIGGER_REBOOT\n")
+                        st_rb = 2
+                    elif st_rb == 2 and b"RB:TRIGGER_REBOOT" in out_rb:
+                        os.write(m_rb, b"RB_DONE\n")
+                        st_rb = 3
+                    if p_rb.poll() is not None:
+                        break
+                self.assertEqual(p_rb.wait(timeout=3.0), 0, f"Post-reboot session failed; out={out_rb!r}")
+                self.assertIn(b"RB:TRIGGER_REBOOT", out_rb)
+                self.assertIn(b"RB:RB_DONE", out_rb)
+            finally:
+                os.close(m_rb)
+                if p_rb.poll() is None:
+                    p_rb.kill()
+                    p_rb.wait(timeout=2)
+
+        # 9. Pass-3 Red-Team regressions in cc-pty-wrap.py:
+        #    fresh oldest_unacked_tx_mono on WELCOME, pending_ping_mono standby guard,
+        #    standby-before-active select drain order, and process-group teardown in _RelayCarrier.close()
+        pw_src_w12 = pty_wrap_py.read_text(encoding="utf-8")
+        self.assertIn("oldest_unacked_tx_mono = now if cli_tx_head > cli_tx_base else None", pw_src_w12)
+        self.assertEqual(pw_src_w12.count("cli_tx_head == cli_tx_base and pending_ping_mono is None:"), 2)
+        self.assertIn("os.killpg(self.proc.pid, signal.SIGTERM)", pw_src_w12)
+        self.assertIn("if orig_active is not None and orig_active is active and orig_active.out_fd in rr:", pw_src_w12)
 
 
 if __name__ == "__main__":

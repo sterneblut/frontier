@@ -127,6 +127,11 @@ if [[ -f "$PREV_DIR/vps/bin/cc-x11-clip-sync.py" ]]; then
 else
   rm -f /usr/local/bin/cc-x11-clip-sync
 fi
+if [[ -f "$PREV_DIR/vps/bin/cc-session-relay.py" ]]; then
+  install -m 755 "$PREV_DIR/vps/bin/cc-session-relay.py" /usr/local/bin/cc-session-relay
+else
+  rm -f /usr/local/bin/cc-session-relay
+fi
 CLAUDE_UID=$(id -u claude)
 RB_SAFE_WRITE=""
 if [[ -x /usr/local/libexec/cc-safe-write ]]; then

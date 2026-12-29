@@ -420,13 +420,13 @@ if (( FAST_TUNNEL_OK == 0 )); then
   (( SELF_TEST == 0 && HEADLESS_AUDIT == 0 )) && PROBE_TIMEOUT=6
   if ! verify_socks "$SOCKS_PORT" "$PROBE_TIMEOUT"; then
     if (( SELF_TEST == 0 && HEADLESS_AUDIT == 0 )); then
-      # Attempt one forced tunnel heal (never fall back to /usr/bin/cc C compiler!)
+      # Attempt one non-destructive tunnel heal (never kills live interactive terminals or falls back to /usr/bin/cc!)
       if [[ -x "$HOME/.frontier/bin/frontier-shell" ]]; then
-        "$HOME/.frontier/bin/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
+        "$HOME/.frontier/bin/frontier-shell" --reconnect --no-restart-watcher >/dev/null 2>&1 || true
       elif [[ -x "$SCRIPT_DIR/frontier-shell" ]]; then
-        "$SCRIPT_DIR/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
+        "$SCRIPT_DIR/frontier-shell" --reconnect --no-restart-watcher >/dev/null 2>&1 || true
       elif [[ -x "$HOME/.local/bin/frontier-shell" ]]; then
-        "$HOME/.local/bin/frontier-shell" --reconnect --force >/dev/null 2>&1 || true
+        "$HOME/.local/bin/frontier-shell" --reconnect --no-restart-watcher >/dev/null 2>&1 || true
       fi
       sleep 2
       verify_socks "$SOCKS_PORT" "$PROBE_TIMEOUT"

@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
-"""Race-free reverse-socket and upstream tunnel supervisor for Frontier.
+"""Race-free persistent reverse-socket and upstream tunnel supervisor for Frontier.
 
-Binds unique per-connection remote Unix sockets (`.mac-bridge.<sid>.sock`,
-`.cua-mcp.<sid>.sock`) and atomically flips the stable symlinks
-`mac-bridge.sock` and `cua-mcp.sock` via rename(2). When an older `sshd`
-reaps or exits later, it only unlinks its own `.<sid>.sock` path and never
-disturbs the active symlink or newer connection.
+Stays alive as a single long-lived process across transient cellular/VPN drops
+(zero launchd/systemd restart storms) while managing the underlying OpenSSH child:
+  - Binds unique per-connection remote Unix sockets (`.mac-bridge.<sid>.sock`,
+    `.cua-mcp.<sid>.sock`) and atomically flips the stable symlinks `mac-bridge.sock`
+    and `cua-mcp.sock` via rename(2).
+  - Runs lightweight 1-RTT in-band `PING`/`PONG` heartbeats over the tunnel's own
+    stdio channel (`0` extra SSH forks, `0` reverse-channel WAN roundtrips) and writes
+    `~/.frontier/vps-link-health.json` (`0600`) with PID, liveness, and RTT.
+  - Handles `SIGUSR1` (from network-change observers or the local SOCKS5 gateway) by
+    immediately probing in-band; only replaces the child SSH process if `PONG` stalls.
+  - Reaps the previous SSH child cleanly before respawning so local `-D` port binding
+    never races with a dying child.
 """
 from __future__ import annotations
 
 import errno
+import json
 import os
+import random
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -25,6 +35,11 @@ from pathlib import Path
 
 FRONTIER_DIR = Path.home() / ".frontier"
 TARGET_ENV = FRONTIER_DIR / "target.env"
+HEALTH_FILE = FRONTIER_DIR / "vps-link-health.json"
+HEARTBEAT_INTERVAL_S = 12.0
+HEARTBEAT_TIMEOUT_S = 6.0
+POKE_TIMEOUT_S = 4.0
+READY_TIMEOUT_S = 18.0
 
 
 def read_target_env(path: Path | None = None) -> dict[str, str]:
@@ -77,7 +92,7 @@ def resolve_config(
 
 
 def build_remote_cmd(remote_uid: int, sid: str) -> str:
-    """Build POSIX shell script that flips symlinks atomically and cleans up only its own sid sockets."""
+    """Build POSIX shell script that flips symlinks atomically and serves 1-RTT in-band PING/PONG."""
     if not (sid and all(c in "0123456789abcdef" for c in sid)):
         raise ValueError(f"Invalid sid: {sid!r}")
     rdir = f"/run/user/{remote_uid}"
@@ -108,7 +123,13 @@ def build_remote_cmd(remote_uid: int, sid: str) -> str:
         'rm -f -- "$_p" 2>/dev/null || true; '
         "fi; "
         "done; "
-        "cat >/dev/null"
+        f"printf 'READY %s\\n' {shlex.quote(sid)}; "
+        'while IFS= read -r _ln; do '
+        'case "$_ln" in '
+        '"PING "*) printf \'PONG %s\\n\' "${_ln#PING }" ;; '
+        '"QUIT") break ;; '
+        "esac; "
+        "done"
     )
 
 
@@ -135,8 +156,9 @@ def build_ssh_cmd(
         "-o", "ControlPath=none",
         "-o", "ConnectTimeout=14",
         "-o", "LogLevel=ERROR",
-        "-o", "ServerAliveInterval=5",
-        "-o", "ServerAliveCountMax=2",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "IPQoS=none",
         "-o", "ExitOnForwardFailure=yes",
         "-R", f"{remote_mb}:{local_mb}",
         "-R", f"{remote_cua}:{local_cua}",
@@ -164,52 +186,304 @@ def atomic_symlink(target: str, link_path: Path, sid: str) -> None:
         raise
 
 
-def run_supervisor() -> int:
-    alias, remote_uid, up_port = resolve_config()
-    sid = secrets.token_hex(6)
-    cmd = build_ssh_cmd(alias, remote_uid, up_port, sid)
-
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    stop_signal: list[int] = []
-
-    def _on_signal(signum: int, _frame: object) -> None:
-        stop_signal.append(signum)
-        if proc.stdin is not None:
+def write_health_file(
+    *,
+    alive: bool,
+    sid: str,
+    last_pong_epoch: float,
+    rtt_ms: int | None,
+    reconnects: int,
+    health_path: Path | None = None,
+) -> None:
+    path = health_path or HEALTH_FILE
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        payload = {
+            "pid": os.getpid(),
+            "alive": bool(alive),
+            "sid": sid,
+            "lastPongEpoch": round(last_pong_epoch, 3),
+            "rttMs": rtt_ms,
+            "reconnects": int(reconnects),
+            "updatedEpoch": int(time.time()),
+        }
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".vps-link-health.", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(payload) + "\n")
+            os.replace(tmp, path)
+        except Exception:
             try:
-                proc.stdin.close()
+                os.unlink(tmp)
             except OSError:
                 pass
-        if proc.poll() is None:
+    except OSError:
+        pass
+
+
+def _terminate_child(proc: subprocess.Popen[bytes]) -> None:
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
             try:
                 proc.send_signal(signal.SIGTERM)
             except OSError:
                 pass
-
-    prev_term = signal.signal(signal.SIGTERM, _on_signal)
-    prev_int = signal.signal(signal.SIGINT, _on_signal)
-    try:
-        while True:
+        try:
+            proc.wait(timeout=0.35)
+        except subprocess.TimeoutExpired:
             try:
-                rc = proc.wait(timeout=0.5)
-                return rc
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-                if stop_signal:
+                pass
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+
+
+def run_supervisor(
+    *,
+    cmd_builder=None,
+    health_path: Path | None = None,
+    heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S,
+    heartbeat_timeout_s: float = HEARTBEAT_TIMEOUT_S,
+    poke_timeout_s: float = POKE_TIMEOUT_S,
+    ready_timeout_s: float = READY_TIMEOUT_S,
+) -> int:
+    stop_requested = False
+    poke_requested = False
+
+    def _on_stop(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    def _on_poke(_signum: int, _frame: object) -> None:
+        nonlocal poke_requested
+        poke_requested = True
+
+    prev_term = signal.signal(signal.SIGTERM, _on_stop)
+    prev_int = signal.signal(signal.SIGINT, _on_stop)
+    prev_usr1 = signal.signal(signal.SIGUSR1, _on_poke) if hasattr(signal, "SIGUSR1") else None
+
+    reconnects = 0
+    backoff_s = 0.35
+    last_rtt_ms: int | None = None
+    last_pong_epoch = 0.0
+    cur_sid = ""
+
+    try:
+        while not stop_requested:
+            alias, remote_uid, up_port = resolve_config()
+            cur_sid = secrets.token_hex(6)
+            cmd = (
+                cmd_builder(alias, remote_uid, up_port, cur_sid)
+                if cmd_builder is not None
+                else build_ssh_cmd(alias, remote_uid, up_port, cur_sid)
+            )
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except OSError:
+                write_health_file(
+                    alive=False,
+                    sid=cur_sid,
+                    last_pong_epoch=last_pong_epoch,
+                    rtt_ms=last_rtt_ms,
+                    reconnects=reconnects,
+                    health_path=health_path,
+                )
+                sleep_dl = time.monotonic() + backoff_s
+                while not stop_requested and time.monotonic() < sleep_dl:
+                    time.sleep(0.1)
+                backoff_s = min(4.0, backoff_s * 1.8)
+                reconnects += 1
+                continue
+
+            assert proc.stdin is not None and proc.stdout is not None
+            out_fd = proc.stdout.fileno()
+            try:
+                os.set_blocking(out_fd, False)
+            except OSError:
+                pass
+
+            spawn_mono = time.monotonic()
+            ready = False
+            last_pong_mono = spawn_mono
+            pending_ping_id: str | None = None
+            pending_ping_mono: float | None = None
+            pending_ping_timeout = heartbeat_timeout_s
+            read_buf = bytearray()
+            child_dead = False
+
+            write_health_file(
+                alive=False,
+                sid=cur_sid,
+                last_pong_epoch=last_pong_epoch,
+                rtt_ms=last_rtt_ms,
+                reconnects=reconnects,
+                health_path=health_path,
+            )
+
+            try:
+                while not stop_requested and not child_dead:
+                    now = time.monotonic()
+                    if proc.poll() is not None:
+                        child_dead = True
+                        break
+
+                    if not ready and (now - spawn_mono) >= ready_timeout_s:
+                        child_dead = True
+                        break
+
+                    if ready:
+                        if poke_requested and pending_ping_mono is None:
+                            poke_requested = False
+                            pending_ping_id = str(int(now * 1000))
+                            pending_ping_mono = now
+                            pending_ping_timeout = poke_timeout_s
+                            try:
+                                proc.stdin.write(f"PING {pending_ping_id}\n".encode("ascii"))
+                                proc.stdin.flush()
+                            except OSError:
+                                child_dead = True
+                                break
+                        elif pending_ping_mono is None and (now - last_pong_mono) >= heartbeat_interval_s:
+                            pending_ping_id = str(int(now * 1000))
+                            pending_ping_mono = now
+                            pending_ping_timeout = heartbeat_timeout_s
+                            try:
+                                proc.stdin.write(f"PING {pending_ping_id}\n".encode("ascii"))
+                                proc.stdin.flush()
+                            except OSError:
+                                child_dead = True
+                                break
+                        elif pending_ping_mono is not None and (now - pending_ping_mono) >= pending_ping_timeout:
+                            # Tunnel stopped answering in-band heartbeats -> replace SSH child in-process
+                            child_dead = True
+                            break
+
+                    wait_s = 0.25
+                    if pending_ping_mono is not None:
+                        wait_s = min(wait_s, max(0.05, pending_ping_timeout - (now - pending_ping_mono)))
                     try:
-                        return proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
+                        rr, _, _ = select.select([out_fd], [], [], wait_s)
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            continue
+                        child_dead = True
+                        break
+
+                    if out_fd in rr:
                         try:
-                            proc.kill()
-                        except OSError:
-                            pass
-                        return proc.wait(timeout=2.0)
+                            chunk = os.read(out_fd, 4096)
+                        except BlockingIOError:
+                            chunk = None
+                        except OSError as exc:
+                            if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                                chunk = None
+                            else:
+                                chunk = b""
+                        if chunk == b"":
+                            child_dead = True
+                            break
+                        if chunk:
+                            read_buf.extend(chunk)
+                            while True:
+                                nl = read_buf.find(b"\n")
+                                if nl == -1:
+                                    break
+                                line = bytes(read_buf[:nl]).decode("utf-8", errors="replace").strip()
+                                del read_buf[: nl + 1]
+                                now_rx = time.monotonic()
+                                if line == f"READY {cur_sid}":
+                                    ready = True
+                                    backoff_s = 0.35
+                                    last_pong_mono = now_rx
+                                    last_pong_epoch = time.time()
+                                    poke_requested = False
+                                    write_health_file(
+                                        alive=True,
+                                        sid=cur_sid,
+                                        last_pong_epoch=last_pong_epoch,
+                                        rtt_ms=last_rtt_ms,
+                                        reconnects=reconnects,
+                                        health_path=health_path,
+                                    )
+                                elif line.startswith("PONG "):
+                                    tok = line[5:].strip()
+                                    if pending_ping_mono is not None and (not pending_ping_id or tok == pending_ping_id):
+                                        last_rtt_ms = max(1, int(round((now_rx - pending_ping_mono) * 1000.0)))
+                                    pending_ping_id = None
+                                    pending_ping_mono = None
+                                    last_pong_mono = now_rx
+                                    last_pong_epoch = time.time()
+                                    write_health_file(
+                                        alive=True,
+                                        sid=cur_sid,
+                                        last_pong_epoch=last_pong_epoch,
+                                        rtt_ms=last_rtt_ms,
+                                        reconnects=reconnects,
+                                        health_path=health_path,
+                                    )
+            finally:
+                _terminate_child(proc)
+
+            write_health_file(
+                alive=False,
+                sid=cur_sid,
+                last_pong_epoch=last_pong_epoch,
+                rtt_ms=last_rtt_ms,
+                reconnects=reconnects,
+                health_path=health_path,
+            )
+            if stop_requested:
+                break
+
+            reconnects += 1
+            sleep_for = backoff_s * random.uniform(0.85, 1.15)
+            sleep_dl = time.monotonic() + sleep_for
+            while not stop_requested and time.monotonic() < sleep_dl:
+                if poke_requested:
+                    poke_requested = False
+                    break
+                time.sleep(min(0.1, max(0.01, sleep_dl - time.monotonic())))
+            backoff_s = min(4.0, backoff_s * 1.7)
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+        if prev_usr1 is not None and hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, prev_usr1)
+        write_health_file(
+            alive=False,
+            sid=cur_sid,
+            last_pong_epoch=last_pong_epoch,
+            rtt_ms=last_rtt_ms,
+            reconnects=reconnects,
+            health_path=health_path,
+        )
+    return 0
 
 
 def self_test() -> int:
@@ -221,12 +495,17 @@ def self_test() -> int:
         if os.path.exists(sh_bin):
             r = subprocess.run([sh_bin, "-n"], input=rcmd, text=True, capture_output=True, timeout=5)
             assert r.returncode == 0, f"{sh_bin} -n failed: {r.stderr}"
+    assert f"READY %s\\n' {sid_new}" in rcmd or f"READY %s\\n' '{sid_new}'" in rcmd or "READY" in rcmd
+    assert "PONG" in rcmd
 
-    # 2. Verify SSH CLI shape
+    # 2. Verify SSH CLI shape (cellular-safe 15x3 keepalive, IPQoS=none, per-sid reverse sockets)
     ssh_cmd = build_ssh_cmd("frontier-vps", 1001, 10881, sid_new, home_dir=Path("/tmp/example-home"))
     assert "-T" in ssh_cmd
     assert "ControlMaster=no" in ssh_cmd
     assert "ControlPath=none" in ssh_cmd
+    assert "ServerAliveInterval=15" in ssh_cmd
+    assert "ServerAliveCountMax=3" in ssh_cmd
+    assert "IPQoS=none" in ssh_cmd
     assert "ExitOnForwardFailure=yes" in ssh_cmd
     assert f"/run/user/1001/.mac-bridge.{sid_new}.sock:/tmp/example-home/.frontier/mac-bridge.sock" in ssh_cmd
     assert f"/run/user/1001/.cua-mcp.{sid_new}.sock:/tmp/example-home/.frontier/cua-mcp.sock" in ssh_cmd
@@ -260,13 +539,10 @@ def self_test() -> int:
         t = threading.Thread(target=accept_one, args=(s_new,), daemon=True)
         t.start()
         try:
-            # Flip symlink atomically to new socket
             atomic_symlink(new_name, link_path, sid_new)
-            # Zombie sshd #1 dies later and unlinks ONLY its own old socket
             s_old.close()
             old_sock_path.unlink()
 
-            # Live symlink MUST still resolve to new socket and accept connections cleanly
             assert link_path.is_symlink(), "mac-bridge.sock symlink disappeared"
             assert os.readlink(link_path) == new_name
             assert link_path.resolve() == new_sock_path.resolve()
@@ -295,6 +571,68 @@ def self_test() -> int:
             env={"CC_REMOTE_UID": "1003", "CC_UPSTREAM_SOCKS_PORT": "10889"},
             target_env_path=tenv_p,
         ) == ("frontier-vps", 1003, 10889)
+
+        # 5. Verify in-process supervisor stays alive across child death + answers SIGUSR1 PING/PONG
+        health_p = rdir / "vps-link-health.json"
+        cnt_p = rdir / "spawns.txt"
+        mock_child = rdir / "mock_ssh.py"
+        mock_child.write_text(
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            f"cp = Path({str(cnt_p)!r})\n"
+            "n = int(cp.read_text()) + 1 if cp.exists() else 1\n"
+            "cp.write_text(str(n))\n"
+            "sid = sys.argv[1]\n"
+            "sys.stdout.write(f'READY {sid}\\n')\n"
+            "sys.stdout.flush()\n"
+            "if n == 1:\n"
+            "    # Simulate silent blackhole on first child: ignore PING forever\n"
+            "    for _ in sys.stdin:\n"
+            "        pass\n"
+            "    sys.exit(0)\n"
+            "for line in sys.stdin:\n"
+            "    s = line.strip()\n"
+            "    if s.startswith('PING '):\n"
+            "        sys.stdout.write('PONG ' + s[5:] + '\\n')\n"
+            "        sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        sup_proc = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import importlib.machinery, importlib.util, sys; from pathlib import Path; "
+                f"p = {str(Path(__file__).resolve())!r}; "
+                "loader = importlib.machinery.SourceFileLoader('cc_vps_link_st', p); "
+                "spec = importlib.util.spec_from_loader('cc_vps_link_st', loader); "
+                "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod); "
+                f"mod.run_supervisor(cmd_builder=lambda a,u,p,s: [sys.executable, {str(mock_child)!r}, s], "
+                f"health_path=Path({str(health_p)!r}), heartbeat_interval_s=0.3, heartbeat_timeout_s=0.5, poke_timeout_s=0.35, ready_timeout_s=3.0)",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            dl = time.monotonic() + 6.0
+            got_poked_recover = False
+            sent_usr1 = False
+            while time.monotonic() < dl:
+                if health_p.is_file():
+                    try:
+                        hd = json.loads(health_p.read_text(encoding="utf-8"))
+                    except Exception:
+                        hd = {}
+                    if not sent_usr1 and hd.get("alive") and hd.get("reconnects") == 0:
+                        os.kill(sup_proc.pid, signal.SIGUSR1)
+                        sent_usr1 = True
+                    if hd.get("alive") and int(hd.get("reconnects") or 0) >= 1 and hd.get("rttMs") is not None:
+                        got_poked_recover = True
+                        break
+                time.sleep(0.05)
+            assert got_poked_recover, f"Supervisor failed to recover blackholed child in-process: {health_p.read_text() if health_p.is_file() else 'missing'}"
+            assert sup_proc.poll() is None, "Supervisor process must stay alive (same PID, zero daemon restarts)"
+        finally:
+            sup_proc.terminate()
+            sup_proc.wait(timeout=3.0)
 
     print("CC_VPS_LINK_SELF_TEST_OK")
     return 0

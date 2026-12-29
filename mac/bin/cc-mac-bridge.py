@@ -2322,8 +2322,41 @@ def _is_ipv6_literal(host_bytes: bytes) -> bool:
         return False
 
 
-def trigger_vps_link_heal(min_interval_s: float = 6.0) -> bool:
-    """Debounced non-blocking restart of vps-link when upstream SOCKS5 is genuinely down."""
+def _poke_vps_link_sigusr1() -> bool:
+    import signal as _sig
+
+    if not hasattr(_sig, "SIGUSR1"):
+        return False
+    hp = FRONTIER_DIR / "vps-link-health.json"
+    try:
+        if not hp.is_file() or hp.is_symlink():
+            return False
+        data = json.loads(hp.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        pid = data.get("pid")
+        if not isinstance(pid, int) or pid <= 1:
+            return False
+        upd = float(data.get("updatedEpoch") or 0.0)
+        if upd > 0.0 and (time.time() - upd) > 90.0:
+            return False
+        ps = subprocess.run(
+            ["ps", "-ww", "-o", "args=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if ps.returncode != 0 or "cc-vps-link" not in ps.stdout:
+            return False
+        os.kill(pid, _sig.SIGUSR1)
+        return True
+    except Exception:
+        return False
+
+
+def trigger_vps_link_heal(min_interval_s: float = 10.0) -> bool:
+    """Debounced non-destructive poke (SIGUSR1) of vps-link, falling back to service restart only if dead."""
     global _LAST_VPS_LINK_HEAL_TS
     with SOCKS_HEAL_LOCK:
         now = time.monotonic()
@@ -2333,6 +2366,8 @@ def trigger_vps_link_heal(min_interval_s: float = 6.0) -> bool:
 
     def _run() -> None:
         try:
+            if _poke_vps_link_sigusr1():
+                return
             if sys.platform == "darwin":
                 subprocess.run(
                     ["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.frontier.vps-link"],

@@ -68,12 +68,13 @@ jobs:
 
       - name: Python syntax & unit/security tests
         run: |
-          python3 -m py_compile mac/bin/cc-ssh-dial.py mac/bin/cc-mac-bridge.py mac/bin/cc-cua-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py mac/bin/cc-vps-link iac/configs/cc-safe-write.py vps/bin/cc-cua-mcp vps/bin/cc-x11-clip-sync.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py vps/bin/cc-tool-guard.py tests/check_repo_hygiene.py
+          python3 -m py_compile mac/bin/cc-ssh-dial.py mac/bin/cc-mac-bridge.py mac/bin/cc-cua-bridge.py mac/bin/cc-port-watcher.py mac/bin/cc-pty-wrap.py mac/bin/cc-vps-link iac/configs/cc-safe-write.py vps/bin/cc-cua-mcp vps/bin/cc-x11-clip-sync.py vps/bin/cc-session-relay.py vps/bin/xdg-open vps/bin/code vps/bin/pbcopy vps/bin/cc-notify vps/bin/cc-prompt-guard.py vps/bin/cc-tool-guard.py tests/check_repo_hygiene.py
           python3 mac/bin/cc-ssh-dial.py --self-test
           python3 mac/bin/cc-pty-wrap.py --self-test
           python3 mac/bin/cc-cua-bridge.py --self-test
           python3 mac/bin/cc-vps-link --self-test
           python3 vps/bin/cc-x11-clip-sync.py --self-test
+          python3 vps/bin/cc-session-relay.py --self-test
           python3 tests/test_hygiene_and_bridge.py
 
       - name: Validate Linux workstation setup & one-command installer (dry-run)
@@ -144,3 +145,4 @@ jobs:
           /usr/bin/python3 mac/bin/cc-pty-wrap.py --self-test
           /usr/bin/python3 mac/bin/cc-cua-bridge.py --self-test
           /usr/bin/python3 mac/bin/cc-vps-link --self-test
+          /usr/bin/python3 vps/bin/cc-session-relay.py --self-test

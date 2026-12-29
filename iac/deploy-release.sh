@@ -261,6 +261,7 @@ install -m 755 "$REL_DIR/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-ins
 install -m 755 "$REL_DIR/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 [[ -f "$REL_DIR/vps/bin/cc-cua-mcp" ]] && install -m 755 "$REL_DIR/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
 [[ -f "$REL_DIR/vps/bin/cc-x11-clip-sync.py" ]] && install -m 755 "$REL_DIR/vps/bin/cc-x11-clip-sync.py" /usr/local/bin/cc-x11-clip-sync
+[[ -f "$REL_DIR/vps/bin/cc-session-relay.py" ]] && install -m 755 "$REL_DIR/vps/bin/cc-session-relay.py" /usr/local/bin/cc-session-relay
 install -m 755 "$REL_DIR/iac/cc-hygiene.sh" /usr/local/bin/cc-hygiene
 [[ -f "$REL_DIR/iac/configs/cc-safe-write.py" ]] && install -m 755 -o root -g root "$REL_DIR/iac/configs/cc-safe-write.py" /usr/local/libexec/cc-safe-write
 

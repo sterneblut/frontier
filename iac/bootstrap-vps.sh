@@ -643,6 +643,7 @@ install -m 755 "$STAGE/vps/bin/cc-visual-inspect" /usr/local/bin/cc-visual-inspe
 install -m 755 "$STAGE/vps/bin/cc-e2e-audit" /usr/local/bin/cc-e2e-audit
 install -m 755 "$STAGE/vps/bin/cc-cua-mcp" /usr/local/bin/cc-cua-mcp
 [[ -f "$STAGE/vps/bin/cc-x11-clip-sync.py" ]] && install -m 755 "$STAGE/vps/bin/cc-x11-clip-sync.py" /usr/local/bin/cc-x11-clip-sync
+[[ -f "$STAGE/vps/bin/cc-session-relay.py" ]] && install -m 755 "$STAGE/vps/bin/cc-session-relay.py" /usr/local/bin/cc-session-relay
 rm -f /etc/tmpfiles.d/frontier-inbox.conf
 python3 -I - <<'FIXCFG_PY'
 import os, pwd, stat

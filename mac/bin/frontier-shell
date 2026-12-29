@@ -658,6 +658,24 @@ run_interactive_roaming_ssh() {
   fi
 }
 
+run_interactive_session_relay() {
+  local tab_tok="$1" ssh_alias="$2" tty_alias="$3" remote_term="$4" staged_entry="$5" entry_file="$6"
+  local pty_wrap=""
+  if [[ -t 0 && -t 1 && "${FRONTIER_NO_PTY_WRAP:-0}" != "1" && "${FRONTIER_NO_SESSION_RELAY:-0}" != "1" ]] && pty_wrap="$(resolve_pty_wrapper)"; then
+    local extra=()
+    [[ -n "$staged_entry" ]] && extra+=(--staged-entry "$staged_entry")
+    [[ -n "$entry_file" && -r "$entry_file" ]] && extra+=(--entry-script-file "$entry_file")
+    python3 "$pty_wrap" --session-relay \
+      --tab-token "$tab_tok" \
+      --ssh-alias "$ssh_alias" \
+      --tty-alias "$tty_alias" \
+      --remote-term "$remote_term" \
+      "${extra[@]+"${extra[@]}"}"
+    return $?
+  fi
+  return 126
+}
+
 run_interactive_cmd_timeout() {
   local timeout_s="$1"
   shift
@@ -1183,9 +1201,9 @@ env "${PRELOAD_ARGS[@]+"${PRELOAD_ARGS[@]}"}" MOSH_SERVER_NETWORK_TMOUT=1800 MOS
       if [[ -n "$l_staged" && "$l_tty_alias" != "$SSH_ALIAS" ]]; then
         run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -t "$l_tty_alias" "bash ${l_staged}"
       elif [[ -n "$l_staged" ]]; then
-        run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "bash ${l_staged}"
+        run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o IPQoS=none -o ConnectTimeout=14 -t "$SSH_ALIAS" "bash ${l_staged}"
       else
-        run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "$remote_login_cmd"
+        run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o IPQoS=none -o ConnectTimeout=14 -t "$SSH_ALIAS" "$remote_login_cmd"
       fi
       l_rc=$?
       set -e
@@ -1418,7 +1436,7 @@ HELP
     [[ -r "$WATCHER_PY" ]] || WATCHER_PY="$HOME/.local/bin/cc-port-watcher.py"
     [[ -r "$WATCHER_PY" ]] || WATCHER_PY="$SCRIPT_DIR/cc-port-watcher.py"
     python3 - "$SSH_ALIAS" "$SOCKS_PORT" "$UPSTREAM_SOCKS_PORT" "$FORCE" "$NO_RESTART_WATCHER" "$WATCHER_PY" <<'PY'
-import fcntl, glob, os, platform, shutil, socket, subprocess, sys, time
+import fcntl, glob, json, os, platform, shutil, signal, socket, subprocess, sys, time
 from pathlib import Path
 
 alias, socks_s, up_s, force_s, no_watcher_s, watcher_py = sys.argv[1:7]
@@ -1440,10 +1458,37 @@ def check_cm(target_alias: str = alias) -> bool:
         if r.returncode != 0:
             return False
         r2 = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", target_alias, "true"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8.0,
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=12", target_alias, "true"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=14.0,
         )
         return r2.returncode == 0
+    except Exception:
+        return False
+
+def poke_vps_link_sigusr1() -> bool:
+    if not hasattr(signal, "SIGUSR1"):
+        return False
+    hp = fdir / "vps-link-health.json"
+    try:
+        if not hp.is_file() or hp.is_symlink():
+            return False
+        data = json.loads(hp.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        pid = data.get("pid")
+        if not isinstance(pid, int) or pid <= 1:
+            return False
+        upd = float(data.get("updatedEpoch") or 0.0)
+        if upd > 0.0 and (time.time() - upd) > 90.0:
+            return False
+        ps = subprocess.run(
+            ["ps", "-ww", "-o", "args=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1.5,
+        )
+        if ps.returncode != 0 or "cc-vps-link" not in ps.stdout:
+            return False
+        os.kill(pid, signal.SIGUSR1)
+        return True
     except Exception:
         return False
 
@@ -1490,8 +1535,11 @@ def evict_stale_tty_mux(force_evict: bool) -> None:
             )
             if chk.returncode == 0:
                 return
+        except (subprocess.TimeoutExpired, OSError):
+            # Never assassinate live interactive terminals on a transient local timeout
+            return
         except Exception:
-            pass
+            return
     evict_control_path_for("frontier-vps-tty")
     for p in glob.glob(str(fdir / "cm-tty-*")):
         try:
@@ -1516,9 +1564,10 @@ try:
     cm_ok = False if force else check_cm()
     bridge_socks_ok = False if force else check_port(socks_port)
     up_socks_ok = False if force else check_port(up_port)
-    # Give launchd's ThrottleInterval=1 auto-restart time to finish SSH KEX (~1.2s) before double-kicking vps-link
+    # Give persistent cc-vps-link time to self-heal in-process (poke SIGUSR1 first, never double-kick!)
     if not force and not up_socks_ok:
-        for _ in range(5):
+        poke_vps_link_sigusr1()
+        for _ in range(6):
             time.sleep(0.5)
             if check_port(up_port):
                 up_socks_ok = True
@@ -1529,8 +1578,8 @@ try:
 
     if force or not cm_ok:
         evict_control_path_for(alias)
-        evict_stale_tty_mux(True)
         if force:
+            evict_stale_tty_mux(True)
             for p in set(glob.glob(str(fdir / "cm-*")) + glob.glob(str(fdir / "cm-tty-*"))):
                 try:
                     os.unlink(p)
@@ -2050,6 +2099,7 @@ mkdir -p "$CLIENT_LEASE_DIR" && chmod 700 "$CLIENT_LEASE_DIR"
 CLIENT_LEASE_FILE="$CLIENT_LEASE_DIR/$$.lease"
 CLIENT_CONNECTED_FLAG="$CLIENT_LEASE_DIR/conn-$$.ok"
 CLIENT_MOSH_TOMBSTONE="$CLIENT_LEASE_DIR/$$.mosh"
+CLIENT_ENTRY_FILE="$CLIENT_LEASE_DIR/entry-$$.sh"
 CLIENT_TAB_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
 CLIENT_TERM_BID="${__CFBundleIdentifier:-}"
 if [[ -z "$CLIENT_TERM_BID" ]]; then
@@ -2071,7 +2121,7 @@ chmod 600 "$CLIENT_LEASE_FILE" 2>/dev/null || true
 rm -f "$CLIENT_CONNECTED_FLAG"
 ACTIVE_MOSH_SPID=""
 cleanup_client_session() {
-  rm -f "$CLIENT_LEASE_FILE" "$CLIENT_CONNECTED_FLAG" 2>/dev/null || true
+  rm -f "$CLIENT_LEASE_FILE" "$CLIENT_CONNECTED_FLAG" "$CLIENT_ENTRY_FILE" 2>/dev/null || true
   if [[ "${ACTIVE_MOSH_SPID:-}" =~ ^[0-9]+$ ]]; then
     local _spid="$ACTIVE_MOSH_SPID"
     local _tomb="${CLIENT_MOSH_TOMBSTONE:-}"
@@ -2586,16 +2636,38 @@ if [[ "$TTY_SSH_ALIAS" != "$SSH_ALIAS" ]]; then
   fi
 fi
 STAGED_TCP_ENTRY="$(stage_or_load_cached_entry "$REMOTE_ENTRY_HASH" "$REMOTE_SESSION_CMD" 2>/dev/null || true)"
+(
+  umask 077
+  printf '%s\n' "$REMOTE_SESSION_CMD" > "$CLIENT_ENTRY_FILE"
+) 2>/dev/null || true
+if (( PTY_WRAP_ACTIVE == 1 )) && [[ "${FRONTIER_NO_SESSION_RELAY:-0}" != "1" ]]; then
+  set +e
+  FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" \
+    run_interactive_session_relay "$CLIENT_TAB_TOKEN" "$SSH_ALIAS" "$TTY_SSH_ALIAS" "$REMOTE_TERM" "$STAGED_TCP_ENTRY" "$CLIENT_ENTRY_FILE"
+  RELAY_RC=$?
+  set -e
+  if (( RELAY_RC != 126 )); then
+    if (( RELAY_RC == 255 && CLAUDE_PASSTHROUGH == 1 )) && [[ ! -f "$CLIENT_CONNECTED_FLAG" ]]; then
+      if [[ "${CLI_LANG:-$USER_OS_LANG}" == ru* || "${CLI_LANG:-$USER_OS_LANG}" == RU* ]]; then
+        echo "Сервер (${CC_EXPECTED_IPV4:-$SSH_ALIAS}) недоступен — локальный claude не запущен (FAIL-CLOSED). Попробуйте: frontier reconnect или FRONTIER_LOCAL=1 claude." >&2
+      else
+        echo "Frontier FAIL-CLOSED: server (${CC_EXPECTED_IPV4:-$SSH_ALIAS}) is unreachable — refusing to run local claude. Run 'frontier reconnect' or 'FRONTIER_LOCAL=1 claude'." >&2
+      fi
+      exit 77
+    fi
+    exit "$RELAY_RC"
+  fi
+fi
 RE_STAGE_TRIES=0
 while true; do
   set +e
   if [[ -n "$STAGED_TCP_ENTRY" && "$TTY_SSH_ALIAS" != "$SSH_ALIAS" ]]; then
     FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -t "$TTY_SSH_ALIAS" "[ -r '${STAGED_TCP_ENTRY}' ] && exec bash '${STAGED_TCP_ENTRY}' '${CLIENT_TAB_TOKEN}' || exit 254"
   elif [[ -n "$STAGED_TCP_ENTRY" ]]; then
-    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "[ -r '${STAGED_TCP_ENTRY}' ] && exec bash '${STAGED_TCP_ENTRY}' '${CLIENT_TAB_TOKEN}' || exit 254"
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o IPQoS=none -o ConnectTimeout=14 -t "$SSH_ALIAS" "[ -r '${STAGED_TCP_ENTRY}' ] && exec bash '${STAGED_TCP_ENTRY}' '${CLIENT_TAB_TOKEN}' || exit 254"
   else
     REMOTE_FALLBACK_Q="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$REMOTE_SESSION_CMD")"
-    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o ConnectTimeout=14 -t "$SSH_ALIAS" "bash -c ${REMOTE_FALLBACK_Q} _ '${CLIENT_TAB_TOKEN}'"
+    FRONTIER_CONNECTED_FLAG="$CLIENT_CONNECTED_FLAG" run_interactive_roaming_ssh env TERM="$REMOTE_TERM" ssh -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o IPQoS=none -o ConnectTimeout=14 -t "$SSH_ALIAS" "bash -c ${REMOTE_FALLBACK_Q} _ '${CLIENT_TAB_TOKEN}'"
   fi
   RC=$?
   set -e

@@ -175,8 +175,36 @@ PY
 # 3. Pin VPS Ed25519 host key into ~/.frontier/known_hosts (preserve existing pin unless FRONTIER_REFRESH_HOST_KEY=1)
 KNOWN_HOSTS="$HOME/.frontier/known_hosts"
 touch "$KNOWN_HOSTS" && chmod 600 "$KNOWN_HOSTS"
+DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
 if (( DRY_RUN == 0 )) && ([[ "${FRONTIER_REFRESH_HOST_KEY:-0}" == "1" ]] || ! ssh-keygen -F "$VPS_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1); then
-  SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null | grep -E '^[^#[:space:]]+[[:space:]]+ssh-ed25519[[:space:]]+' || true)
+  SCANNED_KEY=""
+  if [[ -r "$DIAL_PY" ]]; then
+    DIAL_PY_PROXY="$(python3 -I -c 'import shlex,sys; print(shlex.quote(sys.argv[1]).replace("%", "%%"))' "$DIAL_PY")"
+    TMP_KH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/frontier-kh.XXXXXX")"
+    chmod 700 "$TMP_KH_DIR"
+    TMP_KH="${TMP_KH_DIR}/known_hosts"
+    ssh -F /dev/null \
+      -o "ProxyCommand=/usr/bin/python3 -I ${DIAL_PY_PROXY} %h %p" \
+      -o HashKnownHosts=no \
+      -o GlobalKnownHostsFile=/dev/null \
+      -o StrictHostKeyChecking=accept-new \
+      -o "UserKnownHostsFile=${TMP_KH}" \
+      -o BatchMode=yes \
+      -o PreferredAuthentications=none \
+      -o HostKeyAlgorithms=ssh-ed25519 \
+      -o ConnectTimeout=10 \
+      "scan@${VPS_IP}" true >/dev/null 2>&1 || true
+    if [[ -r "$TMP_KH" ]]; then
+      SCANNED_KEY=$(grep -E "^${VPS_IP//./\\.}[[:space:]]+ssh-ed25519[[:space:]]+" "$TMP_KH" | head -n 1 || true)
+    fi
+    rm -rf "$TMP_KH_DIR"
+  fi
+  if [[ -z "$SCANNED_KEY" ]]; then
+    SCANNED_KEY=$(ssh-keyscan -4 -T 5 -t ed25519 "$VPS_IP" 2>/dev/null | grep -E '^[^#[:space:]]+[[:space:]]+ssh-ed25519[[:space:]]+' | head -n 1 || true)
+  fi
+  if [[ -z "$SCANNED_KEY" ]]; then
+    SCANNED_KEY=$(ssh-keyscan -4 -T 5 -p 443 -t ed25519 "$VPS_IP" 2>/dev/null | sed -E 's/^\[([^]]+)\]:443[[:space:]]+/\1 /' | grep -E '^[^#[:space:]]+[[:space:]]+ssh-ed25519[[:space:]]+' | head -n 1 || true)
+  fi
   if [[ -n "$SCANNED_KEY" ]]; then
     ssh-keygen -R "$VPS_IP" -f "$KNOWN_HOSTS" >/dev/null 2>&1 || true
     printf '%s\n' "$SCANNED_KEY" >> "$KNOWN_HOSTS"
@@ -184,7 +212,6 @@ if (( DRY_RUN == 0 )) && ([[ "${FRONTIER_REFRESH_HOST_KEY:-0}" == "1" ]] || ! ss
 fi
 
 SSH_CFG="$HOME/.ssh/config"
-DIAL_PY="$HOME/.frontier/bin/cc-ssh-dial.py"
 touch "$SSH_CFG" && chmod 600 "$SSH_CFG"
 python3 - "$SSH_CFG" "$VPS_IP" "$SSH_KEY" "$KNOWN_HOSTS" "$ADMIN_USER" "$DIAL_PY" <<'PY'
 import re, sys
@@ -208,10 +235,10 @@ Host frontier-vps
     ControlPath ~/.frontier/cm-%r@%h:%p
     ControlPersist 24h
     ConnectTimeout 14
-    ServerAliveInterval 3
-    ServerAliveCountMax 2
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
     TCPKeepAlive yes
-    IPQoS ef
+    IPQoS none
 
 Host frontier-vps-tty
     HostName {ip}
@@ -228,10 +255,10 @@ Host frontier-vps-tty
     ControlPath ~/.frontier/cm-tty-%r@%h:%p
     ControlPersist 24h
     ConnectTimeout 14
-    ServerAliveInterval 3
-    ServerAliveCountMax 2
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
     TCPKeepAlive yes
-    IPQoS ef
+    IPQoS none
 
 Host frontier-vps-sync
     HostName {ip}
@@ -267,7 +294,7 @@ Host frontier-vps-admin
     ConnectTimeout 14
     ServerAliveInterval 15
     ServerAliveCountMax 3
-    IPQoS ef
+    IPQoS none
 # <<< FRONTIER VPS END <<<
 """
 pattern = re.compile(r"\n?# >>> FRONTIER VPS START >>>.*?# <<< FRONTIER VPS END <<<\n?", re.S)
@@ -291,6 +318,7 @@ cat > "$UNIT_DIR/frontier-mac-bridge.service" <<UNIT
 Description=Frontier Push-Only Client Bridge
 After=graphical-session.target
 PartOf=graphical-session.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -308,6 +336,7 @@ cat > "$UNIT_DIR/frontier-cua-bridge.service" <<UNIT
 Description=Frontier Filtered Local Computer Use MCP Bridge
 After=graphical-session.target
 PartOf=graphical-session.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -325,6 +354,7 @@ cat > "$UNIT_DIR/frontier-vps-link.service" <<UNIT
 Description=Frontier VPS Reverse Bridges & Upstream SOCKS5 Tunnel
 After=network-online.target frontier-mac-bridge.service frontier-cua-bridge.service
 Wants=frontier-mac-bridge.service frontier-cua-bridge.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -343,6 +373,7 @@ cat > "$UNIT_DIR/frontier-port-watcher.service" <<UNIT
 [Unit]
 Description=Frontier VPS Status & Automatic Port Forwarder
 After=network-online.target frontier-vps-link.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
