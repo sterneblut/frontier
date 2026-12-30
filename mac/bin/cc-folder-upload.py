@@ -151,14 +151,23 @@ def ensure_client_id(fdir: Path | None = None) -> str:
         if len(cur) == 16:
             return cur
     cid = secrets.token_hex(8)
+    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=".client.id.", suffix=".tmp")
     try:
-        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(cid + "\n")
-        return cid
-    except FileExistsError:
-        cur = re.sub(r"[^0-9a-f]", "", p.read_text(encoding="utf-8", errors="ignore"))[:16]
-        return cur if len(cur) == 16 else cid
+            f.flush()
+        try:
+            os.link(tmp_name, str(p))
+            return cid
+        except FileExistsError:
+            cur = re.sub(r"[^0-9a-f]", "", p.read_text(encoding="utf-8", errors="ignore"))[:16]
+            return cur if len(cur) == 16 else cid
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
 
 
 def translit_slug(name: str) -> str:

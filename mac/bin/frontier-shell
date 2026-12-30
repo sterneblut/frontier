@@ -17,25 +17,34 @@ ensure_client_id() {
   local py_bin="python3"
   [[ -x /usr/bin/python3 ]] && py_bin="/usr/bin/python3"
   "$py_bin" -I - "$HOME/.frontier/client.id" <<'PY'
-import os, re, secrets, sys
+import os, re, secrets, sys, tempfile
 from pathlib import Path
 
 p = Path(sys.argv[1])
 p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-if p.is_file():
+if p.is_file() and not p.is_symlink():
     cur = re.sub(r"[^0-9a-f]", "", p.read_text(encoding="utf-8", errors="ignore"))[:16]
     if len(cur) == 16:
         sys.stdout.write(cur)
         sys.exit(0)
 cid = secrets.token_hex(8)
+fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=".client.id.", suffix=".tmp")
 try:
-    fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(cid + "\n")
-    sys.stdout.write(cid)
-except FileExistsError:
-    cur = re.sub(r"[^0-9a-f]", "", p.read_text(encoding="utf-8", errors="ignore"))[:16]
-    sys.stdout.write(cur if len(cur) == 16 else cid)
+        f.flush()
+    try:
+        os.link(tmp_name, str(p))
+        sys.stdout.write(cid)
+    except FileExistsError:
+        cur = re.sub(r"[^0-9a-f]", "", p.read_text(encoding="utf-8", errors="ignore"))[:16]
+        sys.stdout.write(cur if len(cur) == 16 else cid)
+finally:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
 PY
 }
 

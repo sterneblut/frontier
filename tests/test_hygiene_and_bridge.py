@@ -5438,27 +5438,36 @@ elif args and args[0] == "kill-session":
                 "FRONTIER_LANG": "en",
             }
 
-            # 2a. Launch two TRULY CONCURRENT --start processes simultaneously (tests start.lock serialization)
-            p_s1 = subprocess.Popen(
-                [sys.executable, "-I", str(uploader_py), "--start", str(proj)],
-                env=env16, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            p_s2 = subprocess.Popen(
-                [sys.executable, "-I", str(uploader_py), "--start", str(proj)],
-                env=env16, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            out1, err1 = p_s1.communicate(timeout=15)
-            out2, err2 = p_s2.communicate(timeout=15)
-            self.assertEqual(p_s1.returncode, 0, err1)
-            self.assertEqual(p_s2.returncode, 0, err2)
-            d1 = json.loads(out1.strip())
-            d2 = json.loads(out2.strip())
-            self.assertTrue(d1["ok"] and d2["ok"])
-            self.assertEqual(d1["slug"], "bolshoy-proekt")
-            self.assertEqual(d2["slug"], "bolshoy-proekt")
-            self.assertEqual(sorted([bool(d1["reusedRunning"]), bool(d2["reusedRunning"])]), [False, True], (d1, d2))
-            self.assertGreater(int(d1["pid"]), 1)
-            self.assertEqual(int(d1["pid"]), int(d2["pid"]))
+            # 2a. Launch two TRULY CONCURRENT --start processes simultaneously in a brand-new HOME
+            #     (exercises both atomic `client.id` creation via os.link and `start.lock` serialization)
+            try:
+                p_s1 = subprocess.Popen(
+                    [sys.executable, "-I", str(uploader_py), "--start", str(proj)],
+                    env=env16, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                p_s2 = subprocess.Popen(
+                    [sys.executable, "-I", str(uploader_py), "--start", str(proj)],
+                    env=env16, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                out1, err1 = p_s1.communicate(timeout=15)
+                out2, err2 = p_s2.communicate(timeout=15)
+                self.assertEqual(p_s1.returncode, 0, err1)
+                self.assertEqual(p_s2.returncode, 0, err2)
+                d1 = json.loads(out1.strip())
+                d2 = json.loads(out2.strip())
+                self.assertTrue(d1["ok"] and d2["ok"])
+                self.assertEqual(d1["slug"], "bolshoy-proekt")
+                self.assertEqual(d2["slug"], "bolshoy-proekt")
+                self.assertEqual(sorted([bool(d1["reusedRunning"]), bool(d2["reusedRunning"])]), [False, True], (d1, d2))
+                self.assertGreater(int(d1["pid"]), 1)
+                self.assertEqual(int(d1["pid"]), int(d2["pid"]))
+            except Exception:
+                for sl_cleanup in ("bolshoy-proekt", "bolshoy-proekt-2"):
+                    subprocess.run(
+                        [sys.executable, "-I", str(uploader_py), "--cancel", sl_cleanup],
+                        env=env16, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                    )
+                raise
 
             # 2b. Attach --watch --allow-bg-continue, then SIGHUP it (simulating Terminal.app crash)
             pw = subprocess.Popen(
